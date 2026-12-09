@@ -94,6 +94,14 @@ public final class LiveCatalog {
         }
     }
 
+    /** 内置直播源（不可删除）。 */
+    public static final String[] BUILTIN_LIVE_URLS = {
+        "https://gh-proxy.com/raw.githubusercontent.com/vbskycn/iptv/refs/heads/master/tv/iptv4.m3u",
+        "https://raw.githubusercontent.com/Guovin/iptv-api/gd/output/result.m3u"
+    };
+
+    public static final String[] BUILTIN_LIVE_NAMES = {"内置 · IPTV4", "内置 · Guovin"};
+
     public static List<Source> sourcesFor(
             String configRaw, String configOrigin, String customUrl, String customName) {
         return sourcesFor(configRaw, configOrigin, "", customUrl, customName);
@@ -117,6 +125,17 @@ public final class LiveCatalog {
             custom.origin = item.url;
             custom.headers.put("User-Agent", Cms.USER_AGENT);
             out.add(custom);
+        }
+        java.util.Set<String> seenUrls = new java.util.HashSet<>();
+        for (Source s : out) seenUrls.add(s.url);
+        for (int i = 0; i < BUILTIN_LIVE_URLS.length; i++) {
+            if (!seenUrls.add(BUILTIN_LIVE_URLS[i])) continue;
+            Source b = new Source();
+            b.name = BUILTIN_LIVE_NAMES[i];
+            b.url = BUILTIN_LIVE_URLS[i];
+            b.origin = b.url;
+            b.headers.put("User-Agent", Cms.USER_AGENT);
+            out.add(i, b);
         }
         if (configRaw != null && !configRaw.isEmpty()) {
             try {

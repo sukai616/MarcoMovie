@@ -144,8 +144,11 @@ final class ConfigLibrary {
             }
             String digest = hash(newRaw);
             long stamp = Math.max(1L, updatedAt);
+            String builtinName = SourceController.builtinNameFor(source);
             String keptName =
-                    (existing.name != null && !existing.name.isEmpty())
+                    !builtinName.isEmpty()
+                            ? builtinName
+                            : (existing.name != null && !existing.name.isEmpty())
                             ? existing.name
                             : (fallbackName == null ? "我的订阅" : fallbackName);
             String keptSelected = existing.selected == null ? "" : existing.selected;
@@ -203,7 +206,9 @@ final class ConfigLibrary {
             for (int i = 0; i < items.length(); i++) {
                 JSONObject obj = items.getJSONObject(i);
                 Entry entry = new Entry(obj);
-                if (targetIds.contains(entry.id)) {
+                // 内置订阅源不可删除
+                if (targetIds.contains(entry.id)
+                        && !SourceController.isBuiltinOrigin(entry.origin)) {
                     removed.add(entry);
                 } else {
                     kept.put(obj);
@@ -229,7 +234,8 @@ final class ConfigLibrary {
             Set<String> activeFiles = new HashSet<>();
             for (int i = 0; i < items.length(); i++) {
                 Entry entry = new Entry(items.getJSONObject(i));
-                if (id.equals(entry.id)) {
+                // 内置订阅源不可删除
+                if (id.equals(entry.id) && !SourceController.isBuiltinOrigin(entry.origin)) {
                     removed.add(entry);
                 } else {
                     kept.put(items.getJSONObject(i));

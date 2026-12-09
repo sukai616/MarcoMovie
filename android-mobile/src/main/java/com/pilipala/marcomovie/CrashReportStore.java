@@ -338,8 +338,8 @@ final class CrashReportStore {
         r.kind = kind;
         r.id = "crash_" + now + "_" + String.format(Locale.US, "%04x", (int) (now & 0xffff));
         try {
-            r.appVersion = UpdateManager.installedVersion(activity);
-            r.appVersionCode = UpdateManager.installedCode(activity);
+            r.appVersion = AppVersion.installedVersion(activity);
+            r.appVersionCode = AppVersion.installedCode(activity);
             r.edition = activity.isTvDevice() ? "android-tv" : "android-mobile";
         } catch (Throwable ignored) {
         }

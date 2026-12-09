@@ -427,6 +427,13 @@ final class MobileHomePage {
      */
     static Cms.Listing resolveHomeListing(
             SourceEngine eng, String homeRaw, List<Cms.Category> parsedCats) throws Exception {
+        return resolveHomeListing(eng, homeRaw, parsedCats, new String[1]);
+    }
+
+    static Cms.Listing resolveHomeListing(
+            SourceEngine eng, String homeRaw, List<Cms.Category> parsedCats, String[] usedCat)
+            throws Exception {
+        usedCat[0] = "";
         Cms.Listing cand = HomeScreen.parseHomeListing(homeRaw);
         boolean hasPosters = hasAnyPoster(cand.videos);
         Throwable homeVideosError = null;
@@ -453,6 +460,7 @@ final class MobileHomePage {
                 if (!byCat.videos.isEmpty()
                         && (cand.videos.isEmpty() || hasAnyPoster(byCat.videos))) {
                     cand = byCat;
+                    usedCat[0] = parsedCats.get(0).id;
                 }
             } catch (Throwable err) {
                 categoryError = err;
@@ -1281,6 +1289,8 @@ final class MobileHomePage {
         LinearLayout.LayoutParams moreLp = new LinearLayout.LayoutParams(-1, -2);
         moreLp.setMargins(a.dp(16), a.dp(14), a.dp(16), a.dp(8));
         body.addView(moreBtn, moreLp);
+        final LoadMoreFooter footer = new LoadMoreFooter(a);
+        body.addView(footer.view, new LinearLayout.LayoutParams(-1, -2));
 
         final List<Cms.Category> categories = new ArrayList<>();
         final List<Cms.Video> currentVideos = new ArrayList<>();
@@ -1290,6 +1300,12 @@ final class MobileHomePage {
         final int[] reqId = {0};
         final int[] lastFilterBadgeCount = {0};
         final Runnable[] fetchListing = new Runnable[1];
+        // 无限滚动：列表加载中/加载失败的守卫，以及触底自动加载下一页的入口
+        final boolean[] loadingMore = {false};
+        final boolean[] pageFailed = {false};
+        final Runnable[] autoLoadNext = new Runnable[1];
+        // 首页推荐翻页用的分类：仅当首页回退到首个分类取数时有值；为空表示首页数据不可翻页
+        final String[] homePageCat = {""};
 
         final Runnable rebuildChips =
                 new Runnable() {
@@ -1470,6 +1486,11 @@ final class MobileHomePage {
                 () -> {
                     final int myReq = ++reqId[0];
                     final int pageToLoad = curPage[0];
+                    if (pageToLoad <= 1) {
+                        loadingMore[0] = false;
+                        pageFailed[0] = false;
+                        footer.hide();
+                    }
                     final String catId = selectedCategoryId;
                     boolean heroAllowed =
                             MobileHomeSections.isVisible(a, MobileHomeSections.ID_HERO_BILLBOARD);
@@ -1641,7 +1662,8 @@ final class MobileHomePage {
                         statusView.setVisibility(View.VISIBLE);
                         statusView.setText("正在加载片单…");
                     } else {
-                        moreBtn.setText("正在加载第 " + pageToLoad + " 页…");
+                        moreBtn.setVisibility(View.GONE);
+                        footer.loading();
                     }
 
                     final int ticket = a.generation;
@@ -1650,6 +1672,7 @@ final class MobileHomePage {
                     final List<VideoFilters.Definition> defsSnapshot =
                             VideoFilters.definitions(
                                     filterSchemaHolder[0], targetCatForDefs, currentVideos);
+                    loadingMore[0] = true;
                     a.submitPage(
                             () -> {
                                 final long loadingGuardToken =
@@ -1663,18 +1686,28 @@ final class MobileHomePage {
                                     if (catId.isEmpty() && pageToLoad == 1) {
                                         homeRaw = eng.home();
                                         parsedCats = Cms.categories(homeRaw);
-                                        listing = resolveHomeListing(eng, homeRaw, parsedCats);
+                                        String[] usedCat = {""};
+                                        listing =
+                                                resolveHomeListing(
+                                                        eng, homeRaw, parsedCats, usedCat);
+                                        homePageCat[0] = usedCat[0];
                                     } else {
                                         homeRaw = null;
                                         parsedCats = null;
-                                        listing =
-                                                Cms.listing(
-                                                        eng.category(
-                                                                catId,
-                                                                pageToLoad,
-                                                                VideoFilters.remoteValues(
-                                                                        defsSnapshot,
-                                                                        selectedFilters)));
+                                        String pageCat = catId.isEmpty() ? homePageCat[0] : catId;
+                                        if (pageCat.isEmpty()) {
+                                            // 首页推荐数据不支持翻页，绝不能用空分类请求源站
+                                            listing = new Cms.Listing();
+                                        } else {
+                                            listing =
+                                                    Cms.listing(
+                                                            eng.category(
+                                                                    pageCat,
+                                                                    pageToLoad,
+                                                                    VideoFilters.remoteValues(
+                                                                            defsSnapshot,
+                                                                            selectedFilters)));
+                                        }
                                     }
                                     final List<Cms.Video> displayList =
                                             VideoFilters.apply(
@@ -1707,6 +1740,8 @@ final class MobileHomePage {
                                                 if (a.isFinishing()
                                                         || ticket != a.generation
                                                         || myReq != reqId[0]) return;
+                                                loadingMore[0] = false;
+                                                pageFailed[0] = false;
                                                 if (catId.isEmpty()
                                                         && pageToLoad == 1
                                                         && freshSnap != null) {
@@ -1720,17 +1755,12 @@ final class MobileHomePage {
                                                         filterSchemaHolder[0] = homeRaw;
                                                     }
                                                     totalPages[0] = Math.max(1, listing.pageCount);
-                                                    boolean hasMore = pageToLoad < totalPages[0];
-                                                    moreBtn.setVisibility(
-                                                            hasMore ? View.VISIBLE : View.GONE);
-                                                    if (hasMore) {
-                                                        moreBtn.setText(
-                                                                "加载更多 ("
-                                                                        + pageToLoad
-                                                                        + " / "
-                                                                        + totalPages[0]
-                                                                        + ")");
-                                                    }
+                                                    moreBtn.setVisibility(View.GONE);
+                                                    sv.post(
+                                                            () -> {
+                                                                if (autoLoadNext[0] != null)
+                                                                    autoLoadNext[0].run();
+                                                            });
                                                     return;
                                                 }
                                                 if (pageToLoad == 1) {
@@ -1768,6 +1798,8 @@ final class MobileHomePage {
                                                     rebuildChips.run();
                                                 }
                                                 totalPages[0] = Math.max(1, listing.pageCount);
+                                                if (catId.isEmpty() && homePageCat[0].isEmpty())
+                                                    totalPages[0] = 1;
                                                 boolean emptyFirst =
                                                         displayList.isEmpty() && pageToLoad == 1;
                                                 statusView.setVisibility(
@@ -1798,17 +1830,15 @@ final class MobileHomePage {
                                                         heroHeightRef[0],
                                                         applyHeroLayoutMode[0]);
                                                 applyHeroLayoutMode[0].run();
-                                                boolean hasMore = pageToLoad < totalPages[0];
-                                                moreBtn.setVisibility(
-                                                        hasMore ? View.VISIBLE : View.GONE);
-                                                if (hasMore) {
-                                                    moreBtn.setText(
-                                                            "加载更多 ("
-                                                                    + pageToLoad
-                                                                    + " / "
-                                                                    + totalPages[0]
-                                                                    + ")");
-                                                }
+                                                // 空页说明来源没有更多数据，避免自动加载死循环
+                                                if (displayList.isEmpty() && pageToLoad > 1)
+                                                    totalPages[0] = pageToLoad;
+                                                moreBtn.setVisibility(View.GONE);
+                                                sv.post(
+                                                        () -> {
+                                                            if (autoLoadNext[0] != null)
+                                                                autoLoadNext[0].run();
+                                                        });
                                             });
                                 } catch (Throwable e) {
                                     if (isBenignLoadCancellation(
@@ -1818,6 +1848,11 @@ final class MobileHomePage {
                                                     || myReq != reqId[0]
                                                     || MobileRootShell.activeTab
                                                             != MobileRootShell.TAB_HOME)) {
+                                        // 请求被新请求/页面切换取代时不清守卫，避免误放行重复加载
+                                        a.ui.post(
+                                                () -> {
+                                                    if (myReq == reqId[0]) loadingMore[0] = false;
+                                                });
                                         return;
                                     }
                                     AppLog.w("MobileHomePage", "home/category load failed", e);
@@ -1826,6 +1861,15 @@ final class MobileHomePage {
                                                 if (a.isFinishing()
                                                         || ticket != a.generation
                                                         || myReq != reqId[0]) return;
+                                                loadingMore[0] = false;
+                                                pageFailed[0] = true;
+                                                if (pageToLoad > 1) {
+                                                    // 翻页失败只在列表底部提示，不覆盖顶部已展示的内容
+                                                    footer.failed(
+                                                            SourceController.stageMessage("加载失败", e)
+                                                                    .replaceAll("[。.]+$", ""));
+                                                    return;
+                                                }
                                                 if (displayedColdCache) {
                                                     a.toast("已展示上次缓存片单，后台刷新失败");
                                                     return;
@@ -1846,11 +1890,46 @@ final class MobileHomePage {
                             });
                 };
 
+        // 重试按钮：失败后点击只重试当前页，不跳页
         moreBtn.setOnClickListener(
                 v -> {
-                    curPage[0]++;
+                    if (loadingMore[0]) return;
+                    pageFailed[0] = false;
                     fetchListing[0].run();
                 });
+
+        // 触底自动加载下一页：滚动接近底部时追加，不再显示「加载更多」按钮
+        footer.setRetry(
+                () -> {
+                    if (loadingMore[0]) return;
+                    pageFailed[0] = false;
+                    fetchListing[0].run();
+                });
+        autoLoadNext[0] =
+                () -> {
+                    if (!loadingMore[0] && !pageFailed[0]) {
+                        if (totalPages[0] > 1 && curPage[0] >= totalPages[0]) footer.end();
+                        else footer.hide();
+                    }
+                    View child = sv.getChildAt(0);
+                    if (child == null) return;
+                    if (!shouldAutoLoadNextPage(
+                            child.getBottom(),
+                            sv.getHeight(),
+                            sv.getScrollY(),
+                            a.dp(600),
+                            loadingMore[0],
+                            pageFailed[0],
+                            curPage[0],
+                            totalPages[0])) return;
+                    curPage[0]++;
+                    fetchListing[0].run();
+                };
+        sv.getViewTreeObserver()
+                .addOnScrollChangedListener(
+                        () -> {
+                            if (autoLoadNext[0] != null) autoLoadNext[0].run();
+                        });
 
         HomeScreen.Snapshot initialSnap = a.homeData.get(site.key);
         if (initialSnap == null
@@ -2090,6 +2169,23 @@ final class MobileHomePage {
         }
         int maxCols = Math.max(2, (int) ((Math.max(240f, contentWidthDp) - 32f) / 76f));
         return Math.max(2, Math.min(target, maxCols));
+    }
+
+    /**
+     * 首页海报列表无限滚动判定：内容剩余可滚动距离不超过阈值、且没有正在加载/加载失败/已到末页时返回
+     * true。抽成纯函数以便单测覆盖「触底自动加载下一页」。
+     */
+    static boolean shouldAutoLoadNextPage(
+            int contentBottom,
+            int viewportHeight,
+            int scrollY,
+            int thresholdPx,
+            boolean loading,
+            boolean failed,
+            int page,
+            int totalPages) {
+        if (loading || failed || page >= totalPages) return false;
+        return contentBottom - (viewportHeight + scrollY) <= thresholdPx;
     }
 
     private static void applyFirstShelfInk(

@@ -2083,7 +2083,11 @@ final class SourcePicker {
             vh.boundRec = rec;
             vh.boundCurrent = rec.enabled && rec.id.equals(currentSubId);
             vh.card.setTag("sub-card:" + rec.id);
-            vh.titleView.setText(rec.name.isEmpty() ? "未命名订阅" : rec.name);
+            vh.titleView.setText(
+                    (SourceController.isBuiltinOrigin(rec.origin) ? "内置 · " : "外部 · ")
+                            + (!SourceController.builtinNameFor(rec.origin).isEmpty()
+                                    ? SourceController.builtinNameFor(rec.origin)
+                                    : rec.name.isEmpty() ? "未命名订阅" : rec.name));
 
             StringBuilder meta = new StringBuilder();
             String recoveryHint =
@@ -4137,8 +4141,10 @@ final class SourcePicker {
         final org.json.JSONArray finalSubDepots = subDepots;
         actionLabels.add("重命名");
         actionKeys.add("rename");
-        actionLabels.add("删除订阅");
-        actionKeys.add("delete");
+        if (!SourceController.isBuiltinOrigin(rec.origin)) {
+            actionLabels.add("删除订阅");
+            actionKeys.add("delete");
+        }
 
         String statusDesc =
                 (rec.enabled ? (isCurrentSub ? "状态：已启用 · 当前浏览" : "状态：已启用") : "状态：已停用")
@@ -4686,7 +4692,7 @@ final class SourcePicker {
             final String activeId) {
         final java.util.List<ConfigLibrary.Entry> deletable = new java.util.ArrayList<>();
         for (ConfigLibrary.Entry e : entries) {
-            if (!e.id.equals(activeId)) {
+            if (!e.id.equals(activeId) && !SourceController.isBuiltinOrigin(e.origin)) {
                 deletable.add(e);
             }
         }

@@ -302,7 +302,6 @@ final class MobileSettingsIndex {
                 "存储、备份与关于",
                 "支持项目捐赠",
                 "捐赠 赞赏 打赏 支持 咖啡 免费 开源 作者 官网 donate sponsor");
-        add(SUB_STORAGE, "ms-updates", "存储、备份与关于", "检查软件更新", "更新 升级 版本 android-mobile");
         add(SUB_STORAGE, "ms-crash-reports", "存储、备份与关于", "历史异常退出报告", "闪退 崩溃 crash 报告");
         add(SUB_STORAGE, "ms-logs", "存储、备份与关于", "运行诊断日志", "日志 报错 调试 诊断");
         add(SUB_STORAGE, "ms-replay-onboarding", "存储、备份与关于", "重新查看新手引导", "新手引导 引导 导览 极光");

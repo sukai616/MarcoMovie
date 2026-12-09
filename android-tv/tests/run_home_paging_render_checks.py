@@ -22,7 +22,9 @@ with tempfile.TemporaryDirectory(prefix='home-render-gate-') as folder:
 public class PagingCheck {
  static class View {}
  static class State {boolean ready=true,categoryFailed,library=true; int windowStart,page=1,pages=5; List<Object> videos=new ArrayList<>();}
+ static class Footer {int ends; void end(){ends++;} void hide(){} void loading(){}}
  State state=new State(); boolean busy; Object snapshot=new Object(),homeHost; int loads,moves;
+ Footer loadFooter=new Footer();
  List<List<View>> rows=new ArrayList<>();
  boolean active(){return true;} int windowSize(){return 360;}
  int windowEnd(){return Math.min(state.videos.size(),state.windowStart+360);}

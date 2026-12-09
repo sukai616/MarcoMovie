@@ -255,7 +255,7 @@ final class SettingsScreen {
         brandFoot.setPadding(a.dp(14), a.dp(12), a.dp(14), a.dp(12));
         brandFoot.setBackground(TvV17Surface.rounded(0x4d141822, a.dp(16), 0x1cffffff, a.dp(1)));
         TextView brandTitle =
-                a.text("Marco Movie  " + UpdateManager.installedVersion(a), 12.5f, 0xd8f5f5f7);
+                a.text("Marco Movie  " + AppVersion.installedVersion(a), 12.5f, 0xd8f5f5f7);
         brandTitle.setTypeface(null, Typeface.BOLD);
         brandTitle.setSingleLine(true);
         brandTitle.setEllipsize(android.text.TextUtils.TruncateAt.END);
@@ -710,7 +710,7 @@ final class SettingsScreen {
                 });
         a.paragraph(
                 "Marco Movie "
-                        + UpdateManager.installedVersion(a)
+                        + AppVersion.installedVersion(a)
                         + " · 作者 Pilipala · 各社媒同名「"
                         + TvOfficialNotice.AUTHOR_SOCIAL_NAME
                         + "」（小红书/B站/抖音/公众号/视频号）· 唯一官网 "
@@ -920,7 +920,7 @@ final class SettingsScreen {
                 () -> SourceController.runDailyAutoUpdateIfNeeded(a, true));
         link(
                 "电视直播源",
-                "导入或管理多份 M3U / TXT / JSON 直播源",
+                SourceController.liveSourcesSummary(a),
                 "settings-live-import",
                 () -> SourceController.showLiveImportDialog(a));
         String epgAddr = a.prefs.getString(Prefs.LIVE_EPG_URL, "");
@@ -3863,7 +3863,7 @@ final class SettingsScreen {
                 () -> SourceController.runDailyAutoUpdateIfNeeded(a, true));
         link(
                 "导入或管理电视直播源",
-                "支持叠加多份 M3U / TXT / JSON 源与组播单播配置",
+                SourceController.liveSourcesSummary(a),
                 "settings-live-import",
                 () -> SourceController.showLiveImportDialog(a));
         String udpxyAddr = a.prefs.getString(Prefs.LIVE_UDPXY_URL, "");
@@ -4058,7 +4058,7 @@ final class SettingsScreen {
                                 }));
         a.paragraph(
                 "Marco Movie "
-                        + UpdateManager.installedVersion(a)
+                        + AppVersion.installedVersion(a)
                         + " · 作者 Pilipala · 各社媒同名「"
                         + TvOfficialNotice.AUTHOR_SOCIAL_NAME
                         + "」（小红书/B站/抖音/公众号/视频号）· 官网 "

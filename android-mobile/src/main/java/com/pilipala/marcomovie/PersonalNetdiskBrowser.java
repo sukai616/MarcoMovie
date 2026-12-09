@@ -1019,6 +1019,20 @@ final class PersonalNetdiskBrowser {
                 };
         loadPageFn[0] = loadNextOrFirst;
 
+        // 无限滚动：滚动接近底部时自动加载下一页（失败后暂停，等横幅里的重试按钮）
+        final Runnable autoLoadNext =
+                () -> {
+                    if (loadPageFn[0] == null
+                            || !state.hasMore
+                            || state.loading
+                            || !state.inlineError.isEmpty()) return;
+                    View child = sv.getChildAt(0);
+                    if (child == null) return;
+                    int remaining = child.getBottom() - (sv.getHeight() + sv.getScrollY());
+                    if (remaining <= a.dp(480)) loadPageFn[0].run();
+                };
+        sv.getViewTreeObserver().addOnScrollChangedListener(autoLoadNext::run);
+
         renderList[0] =
                 () -> {
                     FolderBreadcrumb cur = stack.get(stack.size() - 1);
@@ -1225,19 +1239,16 @@ final class PersonalNetdiskBrowser {
                     }
                     listBody.addView(card, new LinearLayout.LayoutParams(-1, -2));
 
-                    if (state.hasMore) {
-                        a.gap(listBody, 12);
-                        TextView moreBtn =
-                                buildPillBtn(
-                                        a,
-                                        state.loading
-                                                ? "正在加载第 " + (state.page + 1) + " 页…"
-                                                : "加载下一页（当前第 " + state.page + " 页）",
-                                        false);
-                        moreBtn.setEnabled(!state.loading);
-                        moreBtn.setOnClickListener(v -> loadPageFn[0].run());
-                        listBody.addView(moreBtn, new LinearLayout.LayoutParams(-1, a.dp(42)));
+                    if (state.loading || (!state.hasMore && state.page > 1)) {
+                        LoadMoreFooter footer = new LoadMoreFooter(a);
+                        if (state.loading) footer.loading();
+                        else if (state.inlineError.isEmpty()) footer.end();
+                        if (footer.state() != LoadMoreFooter.HIDDEN)
+                            listBody.addView(
+                                    footer.view, new LinearLayout.LayoutParams(-1, -2));
                     }
+                    // 列表不足一屏时也要能继续加载
+                    sv.post(autoLoadNext);
                 };
 
         backBtn.setOnClickListener(

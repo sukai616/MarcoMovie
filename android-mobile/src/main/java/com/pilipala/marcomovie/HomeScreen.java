@@ -2331,16 +2331,32 @@ final class HomeScreen {
         }
     }
 
-    /** Shows an explicit "继续筛选下一页" action when active filtering has more server pages. */
+    /** 筛选后结果较少时自动续载下一页（不再显示「继续筛选下一页」按钮）。 */
+    private int filterAutoPage = -1;
+    private int filterAutoVideos = -1;
+    private int filterAutoTries;
+
     void updateFilterContinueButton() {
         if (state == null || more == null || state.categoryFailed) return;
-        if (state.ready
-                && !state.selectedFilters.isEmpty()
-                && state.page < state.pages
-                && state.videos.size() < Math.max(COLUMNS, Math.min(12, COLUMNS * 2))) {
-            more.setText("继续筛选下一页");
-            more.setVisibility(View.VISIBLE);
+        if (!state.ready
+                || state.selectedFilters.isEmpty()
+                || state.page >= state.pages
+                || state.videos.size()
+                        >= Math.max(COLUMNS, Math.min(12, COLUMNS * 2))) {
+            filterAutoPage = -1;
+            filterAutoTries = 0;
+            return;
         }
+        if (state.videos.size() != filterAutoVideos) {
+            filterAutoVideos = state.videos.size();
+            filterAutoTries = 0;
+        }
+        // 同一页只触发一次，且连续多页无匹配时停下，避免死循环刷源站
+        if (state.page == filterAutoPage) return;
+        if (filterAutoTries >= 3) return;
+        filterAutoPage = state.page;
+        filterAutoTries++;
+        maybeAutoLoadMore();
     }
 
     boolean renderedWindowComplete() {

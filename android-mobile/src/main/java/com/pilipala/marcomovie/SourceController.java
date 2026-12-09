@@ -31,6 +31,45 @@ final class SourceController {
         "https://8.163.122.228/ysc"
     };
 
+    /** 内置订阅源名称，与 BUILTIN_CONFIG_URLS 一一对应。 */
+    static final String[] BUILTIN_CONFIG_NAMES = {"无邪多仓", "鸟叔多仓"};
+
+    /** 内置订阅源（按 origin 识别），不可删除。 */
+    static boolean isBuiltinOrigin(String origin) {
+        return !builtinNameFor(origin).isEmpty();
+    }
+
+    static String builtinNameFor(String origin) {
+        if (origin == null) return "";
+        String o = origin.trim();
+        for (int i = 0; i < BUILTIN_CONFIG_URLS.length; i++) {
+            if (BUILTIN_CONFIG_URLS[i].equals(o)) return BUILTIN_CONFIG_NAMES[i];
+        }
+        return "";
+    }
+
+    /** 设置页用：内置直播源 + 已添加外部源摘要。 */
+    static String liveSourcesSummary(MainActivity a) {
+        StringBuilder sb = new StringBuilder("内置：");
+        for (int i = 0; i < LiveCatalog.BUILTIN_LIVE_NAMES.length; i++) {
+            if (i > 0) sb.append(" · ");
+            sb.append(LiveCatalog.BUILTIN_LIVE_NAMES[i].replace("内置 · ", ""));
+        }
+        java.util.List<LiveQualityPolicy.CustomLiveSource> list =
+                LiveQualityPolicy.parseCustomSources(
+                        a.prefs.getString(Prefs.LIVE_SOURCES_JSON, ""),
+                        a.prefs.getString(Prefs.LIVE_URL, ""),
+                        a.prefs.getString(Prefs.LIVE_NAME, ""));
+        sb.append("；外部添加：");
+        if (list.isEmpty()) sb.append("无");
+        for (int i = 0; i < Math.min(3, list.size()); i++) {
+            if (i > 0) sb.append(" · ");
+            sb.append(list.get(i).name);
+        }
+        if (list.size() > 3) sb.append(" 等 ").append(list.size()).append(" 个");
+        return sb.toString();
+    }
+
     static String builtinConfigText() {
         return String.join("\n", BUILTIN_CONFIG_URLS);
     }
@@ -44,58 +83,60 @@ final class SourceController {
      * 单个地址失败不影响后续地址，全部失败时给出轻提示。
      */
     static void autoImportBuiltinIfEmpty(final MainActivity a) {
-        if (a == null || a.privateMode || a.config != null) return;
-        String origin = a.prefs.getString(Prefs.ORIGIN, "");
-        if (origin != null && !origin.isEmpty()) return;
-        if (new java.io.File(a.getFilesDir(), "config.json").exists()) return;
+        if (a == null || a.privateMode) return;
         if (!BUILTIN_IMPORT_STARTED.compareAndSet(false, true)) return;
-        importBuiltinSource(a, 0);
+        String origin = a.prefs.getString(Prefs.ORIGIN, "");
+        boolean hasConfig =
+                a.config != null
+                        || (origin != null && !origin.isEmpty())
+                        || new java.io.File(a.getFilesDir(), "config.json").exists();
+        importBuiltinSource(a, 0, !hasConfig);
     }
 
     private static boolean activityDead(MainActivity a) {
         return a.isFinishing() || (android.os.Build.VERSION.SDK_INT >= 17 && a.isDestroyed());
     }
 
-    private static void importBuiltinSource(final MainActivity a, final int index) {
+    /**
+     * 逐个确保内置源存在于订阅库（各自独立、使用固定名称）。activate=true 时第一个成功的
+     * 内置源会成为当前配置；其余只写入订阅库，不切换用户当前片源。
+     */
+    private static void importBuiltinSource(
+            final MainActivity a, final int index, final boolean activate) {
         if (index >= BUILTIN_CONFIG_URLS.length) return;
         final String url = BUILTIN_CONFIG_URLS[index];
+        final String name = BUILTIN_CONFIG_NAMES[index];
         a.worker.execute(
                 () -> {
                     try {
-                        if (index == 0) {
-                            final Cms.Config config =
-                                    Cms.parseConfig(fetchImport(a, url), importOrigin(url));
-                            a.ui.post(
-                                    () -> {
-                                        if (activityDead(a)) return;
-                                        try {
-                                            saveConfig(a, config, importOrigin(url));
-                                        } catch (Throwable err) {
-                                            AppLog.w(
-                                                    "SourceController",
-                                                    "内置片源保存失败",
-                                                    err);
-                                        }
-                                        importBuiltinSource(a, index + 1);
-                                    });
+                        final ConfigLibrary library =
+                                a.configStore != null
+                                        ? new ConfigLibrary(a.configStore.directory)
+                                        : null;
+                        if (!activate && library != null) {
+                            for (ConfigLibrary.Entry e : library.entries()) {
+                                if (url.equals(e.origin)) {
+                                    a.ui.post(() -> importBuiltinSource(a, index + 1, false));
+                                    return;
+                                }
+                            }
+                        }
+                        final Cms.Config fetched =
+                                Cms.parseConfig(fetchImport(a, url), importOrigin(url));
+                        if (!activate) {
+                            if (library != null) library.remember(fetched.raw, url, name, "");
+                            a.ui.post(() -> importBuiltinSource(a, index + 1, false));
                             return;
                         }
-                        final List<SubscriptionManager.ImportSpec> specs =
-                                SubscriptionManager.parseImportSpecsStrict(url);
-                        final SubscriptionManager.MergedResult merged =
-                                fetchAndMergeImportSpecs(a, specs, true);
                         a.ui.post(
                                 () -> {
                                     if (activityDead(a)) return;
                                     try {
-                                        saveConfig(a, merged.config, merged.origin);
+                                        saveConfig(a, fetched, url, null, name, null);
                                     } catch (Throwable err) {
-                                        AppLog.w(
-                                                "SourceController",
-                                                "内置片源保存失败",
-                                                err);
+                                        AppLog.w("SourceController", "内置片源保存失败", err);
                                     }
-                                    importBuiltinSource(a, index + 1);
+                                    importBuiltinSource(a, index + 1, false);
                                 });
                     } catch (Throwable err) {
                         AppLog.w("SourceController", "内置源导入失败: " + url, err);
@@ -106,7 +147,7 @@ final class SourceController {
                                             && a.config == null) {
                                         a.toast("内置片源暂时无法连接，可在“导入配置”中重试（地址已预填）");
                                     }
-                                    importBuiltinSource(a, index + 1);
+                                    importBuiltinSource(a, index + 1, activate && a.config == null);
                                 });
                     }
                 });
@@ -1919,10 +1960,6 @@ final class SourceController {
     }
 
     static void onActivityResult(MainActivity a, int request, int result, Intent data) {
-        if (request == UpdateScreen.INSTALL) {
-            UpdateScreen.result(a);
-            return;
-        }
         if (request >= 44 && request <= 46) {
             if (result == Activity.RESULT_OK && data != null && data.getData() != null)
                 SettingsScreen.result(a, request, data.getData());
@@ -2341,17 +2378,9 @@ final class SourceController {
                         tv ? MainActivity.MUTED : p.textSecondary);
         if (!tv) tip.setLineSpacing(a.dp(3), 1f);
         panel.addView(tip);
-        if (!savedList.isEmpty()) {
-            a.gap(panel, 6);
-            StringBuilder summary =
-                    new StringBuilder("已添加自定义源（").append(savedList.size()).append("）：");
-            for (int i = 0; i < Math.min(3, savedList.size()); i++) {
-                if (i > 0) summary.append(" · ");
-                summary.append(savedList.get(i).name);
-            }
-            if (savedList.size() > 3) summary.append(" …");
-            panel.addView(a.text(summary.toString(), 12, tv ? 0xff60a5fa : p.accent));
-        }
+        a.gap(panel, 6);
+        final Runnable[] closeRef = new Runnable[1];
+        addLiveSourceCards(a, panel, p, savedList, closeRef);
         a.gap(panel, 10);
 
         final AppDialog[] holder = new AppDialog[1];
@@ -2361,6 +2390,7 @@ final class SourceController {
                     if (holder[0] != null) holder[0].dismiss();
                     if (sheetHolder[0] != null) sheetHolder[0].dismiss();
                 };
+        closeRef[0] = dismissSelf;
         final android.widget.EditText input = new android.widget.EditText(a);
         input.setHint("https://…/ipv6.m3u 或 #EXTM3U…（添加新直播源）");
         input.setHintTextColor(tv ? 0xff6b7280 : p.textTertiary);
@@ -2517,6 +2547,121 @@ final class SourceController {
         }
         holder[0] = builder.create();
         holder[0].show();
+    }
+
+    /** 直播源弹窗：参考点播源，按「内置直播源」「外部添加」分组显示卡片。 */
+    private static void addLiveSourceCards(
+            MainActivity a,
+            LinearLayout panel,
+            Object palette,
+            java.util.List<LiveQualityPolicy.CustomLiveSource> savedList,
+            Runnable[] closeRef) {
+        liveGroupHeader(a, panel, "内置直播源", true);
+        for (int i = 0; i < LiveCatalog.BUILTIN_LIVE_NAMES.length; i++) {
+            panel.addView(
+                    liveSourceCard(a, palette, LiveCatalog.BUILTIN_LIVE_NAMES[i].replace("内置 · ", ""),
+                            "内置 · " + liveHostOf(LiveCatalog.BUILTIN_LIVE_URLS[i]), null));
+        }
+        liveGroupHeader(a, panel, "外部添加" + (savedList.isEmpty() ? "" : "（" + savedList.size() + "）"), false);
+        if (savedList.isEmpty()) {
+            panel.addView(a.text("暂无，可在下方输入网址或内容添加", 12, 0xff8e8e93));
+        }
+        for (int i = 0; i < savedList.size(); i++) {
+            final int idx = i;
+            LiveQualityPolicy.CustomLiveSource s = savedList.get(i);
+            panel.addView(
+                    liveSourceCard(a, palette, s.name, "外部 · " + liveHostOf(s.url),
+                            () -> {
+                                if (closeRef[0] != null) closeRef[0].run();
+                                removeCustomLiveAt(a, savedList, idx);
+                                a.ui.post(() -> showLiveImportDialog(a));
+                            }));
+        }
+    }
+
+    private static void liveGroupHeader(MainActivity a, LinearLayout panel, String title, boolean first) {
+        android.widget.TextView h = a.text(title, 12.5f, 0xff8e8e93);
+        h.setTypeface(null, android.graphics.Typeface.BOLD);
+        h.setPadding(a.dp(4), a.dp(first ? 4 : 10), a.dp(4), a.dp(6));
+        panel.addView(h);
+    }
+
+    private static String liveHostOf(String url) {
+        try {
+            String h = android.net.Uri.parse(url).getHost();
+            return h == null || h.isEmpty() ? "本地内容" : h;
+        } catch (Throwable e) {
+            return "本地内容";
+        }
+    }
+
+    static void removeCustomLiveAt(
+            MainActivity a, java.util.List<LiveQualityPolicy.CustomLiveSource> savedList, int idx) {
+        if (idx < 0 || idx >= savedList.size()) return;
+        java.util.List<LiveQualityPolicy.CustomLiveSource> next = new java.util.ArrayList<>(savedList);
+        LiveQualityPolicy.CustomLiveSource removed = next.remove(idx);
+        android.content.SharedPreferences.Editor ed = a.prefs.edit();
+        if (next.isEmpty()) {
+            ed.remove(Prefs.LIVE_SOURCES_JSON).remove(Prefs.LIVE_URL).remove(Prefs.LIVE_NAME);
+        } else {
+            ed.putString(Prefs.LIVE_SOURCES_JSON, LiveQualityPolicy.encodeCustomSources(next))
+                    .putString(Prefs.LIVE_URL, next.get(0).url)
+                    .putString(Prefs.LIVE_NAME, next.get(0).name);
+        }
+        ed.apply();
+        LiveController.clearCatalogCache();
+        a.toast("已移除：" + removed.name);
+    }
+
+    /** TV 风格卡片（可聚焦），onDelete 为空表示内置不可删除。 */
+    private static View liveTvCard(MainActivity a, String title, String sub, Runnable onDelete) {
+        LinearLayout row = new LinearLayout(a);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(android.view.Gravity.CENTER_VERTICAL);
+        row.setPadding(a.dp(12), a.dp(9), a.dp(10), a.dp(9));
+        row.setBackground(a.bg(0xff1e2623, 12));
+        LinearLayout col = new LinearLayout(a);
+        col.setOrientation(LinearLayout.VERTICAL);
+        android.widget.TextView t = a.text(title, 14.5f, MainActivity.WHITE);
+        t.setTypeface(null, android.graphics.Typeface.BOLD);
+        t.setSingleLine(true);
+        t.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        col.addView(t);
+        col.addView(a.text(sub, 12, MainActivity.MUTED));
+        row.addView(col, new LinearLayout.LayoutParams(0, -2, 1f));
+        final View focusTarget;
+        if (onDelete != null) {
+            android.widget.TextView del = a.text("移除", 13, 0xfff87171);
+            del.setPadding(a.dp(12), a.dp(6), a.dp(12), a.dp(6));
+            del.setBackground(a.bg(0x33f87171, 10));
+            del.setFocusable(true);
+            del.setOnClickListener(v -> onDelete.run());
+            row.addView(del);
+            focusTarget = del;
+        } else {
+            row.setFocusable(true);
+            focusTarget = row;
+        }
+        focusTarget.setOnFocusChangeListener(
+                (v, f) -> {
+                    android.graphics.drawable.GradientDrawable g = a.bg(0xff1e2623, 12);
+                    if (f) g.setStroke(a.dp(2), 0xff60a5fa);
+                    row.setBackground(g);
+                });
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
+        lp.bottomMargin = a.dp(6);
+        row.setLayoutParams(lp);
+        return row;
+    }
+
+    private static View liveSourceCard(MainActivity a, Object palette, String title, String sub, Runnable onDelete) {
+        if (a.isTvDevice() || !(palette instanceof MobileTheme.Palette)) return liveTvCard(a, title, sub, onDelete);
+        LinearLayout card = SourcePicker.buildCompactDepotCard(
+                a, (MobileTheme.Palette) palette, title, sub, false, false, false, null, onDelete, null);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
+        lp.bottomMargin = a.dp(6);
+        card.setLayoutParams(lp);
+        return card;
     }
 
     private static void showManageCustomLiveSourcesDialog(

@@ -420,11 +420,10 @@ def verify_apk_idsig_delivery_checks(apk: Path):
     """Test P2-1: delivery verifier passes matching .idsig (v4=true) and rejects old/missing .idsig."""
     from android_build_common import ENV, JDK as BUILD_JDK, SDK, exe
 
-    alias_apk = apk.with_name(f'MarcoMovie-{_mobile_version()}-mobile.apk')
     idsig = apk.with_name(apk.name + '.idsig')
 
-    # Case 1: Matching bundle (.apk + alias + .sha256 + matching .idsig) -> PASS with v4=true
-    sig_text, signer_sha, digest = verify_mobile_delivery_bundle(apk, alias_apk, idsig=idsig)
+    # Case 1: Matching bundle (.apk + .sha256 + matching .idsig) -> PASS with v4=true
+    sig_text, signer_sha, digest = verify_mobile_delivery_bundle(apk, idsig=idsig)
     if 'Verified using v4 scheme (APK Signature Scheme v4): true' not in sig_text:
         raise AssertionError('Expected matching .idsig verification to report v4=true')
     sig_record = ROOT / 'android-mobile/build/apk-signature.txt'
@@ -503,7 +502,7 @@ def verify_apk_idsig_delivery_checks(apk: Path):
         if not mismatched_idsig.is_file():
             raise AssertionError('Expected apksigner sign to emit mismatched test .idsig')
         try:
-            verify_mobile_delivery_bundle(apk, alias_apk, idsig=mismatched_idsig)
+            verify_mobile_delivery_bundle(apk, idsig=mismatched_idsig)
             raise AssertionError('Expected old/mismatched .idsig to fail verify_mobile_delivery_bundle')
         except RuntimeError as expected_err:
             if 'v4 scheme' not in str(expected_err):
@@ -513,7 +512,7 @@ def verify_apk_idsig_delivery_checks(apk: Path):
         # Case 3: Missing .idsig -> MUST FAIL
         missing_idsig = tmp_dir / 'nonexistent.apk.idsig'
         try:
-            verify_mobile_delivery_bundle(apk, alias_apk, idsig=missing_idsig)
+            verify_mobile_delivery_bundle(apk, idsig=missing_idsig)
             raise AssertionError('Expected missing .idsig to fail verify_mobile_delivery_bundle')
         except RuntimeError as expected_err:
             if 'Missing required APK v4 signature file' not in str(expected_err):

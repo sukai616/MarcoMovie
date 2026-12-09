@@ -968,6 +968,30 @@ public final class MobileUiRedesignChecks {
                     "Pillar 8 static: " + f + " uses unified MobileBottomSheet.showConfirm(");
         }
 
+        // 1b. 首页/网盘列表统一无限滚动：成功路径不再显示「加载更多 / 下一页」按钮
+        String homeAutoSrc = readUtf8(root, javaBase + "MobileHomePage.java");
+        check(
+                !homeAutoSrc.contains("hasMore ? View.VISIBLE")
+                        && homeAutoSrc.contains("addOnScrollChangedListener")
+                        && homeAutoSrc.contains("shouldAutoLoadNextPage("),
+                "Pillar 8 static: MobileHomePage auto-loads the next page on scroll instead of showing a load-more button");
+        String netdiskAutoSrc = readUtf8(root, javaBase + "PersonalNetdiskBrowser.java");
+        check(
+                !netdiskAutoSrc.contains("加载下一页（当前第")
+                        && netdiskAutoSrc.contains("addOnScrollChangedListener"),
+                "Pillar 8 static: PersonalNetdiskBrowser auto-loads the next folder page on scroll");
+        check(
+                MobileHomePage.shouldAutoLoadNextPage(2000, 1000, 600, 600, false, false, 1, 3)
+                        && !MobileHomePage.shouldAutoLoadNextPage(
+                                2000, 1000, 0, 600, false, false, 1, 3)
+                        && !MobileHomePage.shouldAutoLoadNextPage(
+                                2000, 1000, 600, 600, true, false, 1, 3)
+                        && !MobileHomePage.shouldAutoLoadNextPage(
+                                2000, 1000, 600, 600, false, true, 1, 3)
+                        && !MobileHomePage.shouldAutoLoadNextPage(
+                                2000, 1000, 600, 600, false, false, 3, 3),
+                "Pillar 7: MobileHomePage.shouldAutoLoadNextPage triggers at the bottom only when idle");
+
         // 2. Zero legacy emojis & zero "60fps" in redesigned mobile UI / HUD files
         String[] emojiCleanFiles = {
             "MobileDownloads.java",

@@ -1326,7 +1326,7 @@ final class ConfigLibrary {
             Set<String> activeFiles = new HashSet<>();
             for (int i = 0; i < items.length(); i++) {
                 Entry entry = new Entry(items.getJSONObject(i));
-                if (id.equals(entry.id)) {
+                if (id.equals(entry.id) && !SourceController.isBuiltinOrigin(entry.origin)) {
                     removed.add(entry);
                 } else {
                     kept.put(items.getJSONObject(i));

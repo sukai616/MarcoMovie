@@ -36,6 +36,8 @@ public final class GlobalSearchScreen implements AutoCloseable {
     boolean contextDiscarded;
     final TvSearchPageSlot pageRequests = new TvSearchPageSlot();
     String pageFailureSource = "", pageFailureReason = "";
+    /** 底部「更多结果」是否可自动触发（失败来源的重试需用户手动点）。 */
+    boolean moreAutoReady = true;
     final List<Cms.Site> searchSites = new ArrayList<>();
     final Map<String, Integer> sourceScroll = new HashMap<>(), sourceLimits = new HashMap<>();
     final Map<String, String> sourceFocus = new HashMap<>();
@@ -1465,6 +1467,22 @@ public final class GlobalSearchScreen implements AutoCloseable {
         return null;
     }
 
+    /** 底部「显示更多结果 / 读取来源下一页」的统一入口（按钮与触底自动加载共用）。 */
+    void triggerMoreResults() {
+        if (!current()) return;
+        int available = 0;
+        for (SourceResult r : results.values())
+            if (activeFilter.isEmpty() || activeFilter.equals(r.site.key))
+                available += r.videos.size();
+        if (available <= shownLimit) loadNextPage();
+        else {
+            shownLimit =
+                    shownLimit > Integer.MAX_VALUE - 24 ? Integer.MAX_VALUE : shownLimit + 24;
+            focusNewResults = true;
+            renderResults();
+        }
+    }
+
     void loadNextPage() {
         if (!current() || pageRequests.get() != null) return;
         final SourceResult source = nextPageSource();
@@ -1854,24 +1872,25 @@ public final class GlobalSearchScreen implements AutoCloseable {
                 a.navButton(
                         "显示更多结果",
                         "search-more-results",
-                        () -> {
-                            if (!current()) return;
-                            int available = 0;
-                            for (SourceResult r : results.values())
-                                if (activeFilter.isEmpty() || activeFilter.equals(r.site.key))
-                                    available += r.videos.size();
-                            if (available <= shownLimit) loadNextPage();
-                            else {
-                                shownLimit =
-                                        shownLimit > Integer.MAX_VALUE - 24
-                                                ? Integer.MAX_VALUE
-                                                : shownLimit + 24;
-                                focusNewResults = true;
-                                renderResults();
-                            }
-                        });
+                        this::triggerMoreResults);
         moreResults.setVisibility(View.GONE);
         a.addButton(resultBody, moreResults);
+        // 滚动到底部自动读取下一页/更多已取得结果，不再依赖按钮
+        resultScroll
+                .getViewTreeObserver()
+                .addOnScrollChangedListener(
+                        () -> {
+                            if (moreResults.getVisibility() != View.VISIBLE
+                                    || !moreResults.isEnabled()
+                                    || !moreAutoReady) return;
+                            View child = resultScroll.getChildAt(0);
+                            if (child == null) return;
+                            int remaining =
+                                    child.getBottom()
+                                            - (resultScroll.getHeight() + resultScroll.getScrollY());
+                            if (remaining > a.dp(600)) return;
+                            triggerMoreResults();
+                        });
         resultHint = a.text("已显示当前取得的结果。", 12, MainActivity.MUTED);
         resultHint.setVisibility(View.GONE);
         resultBody.addView(resultHint);
@@ -1957,6 +1976,7 @@ public final class GlobalSearchScreen implements AutoCloseable {
         retrySource.setEnabled(retryCoordinator == null);
         boolean localMore = available > shownLimit;
         SourceResult next = nextPageSource();
+        moreAutoReady = !(next != null && next.site.key.equals(pageFailureSource));
         moreResults.setVisibility(
                 localMore || next != null || pageRequests.get() != null ? View.VISIBLE : View.GONE);
         moreResults.setEnabled(pageRequests.get() == null || localMore);

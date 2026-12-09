@@ -298,21 +298,19 @@ final class CatalogScreen {
                     final TextView moreStatus = a.text("", 12.5f, TvV17Theme.MUTED);
                     moreStatus.setPadding(a.dp(12), a.dp(8), a.dp(12), a.dp(8));
                     paging.addView(moreStatus);
+                    moreStatus.setVisibility(View.GONE);
+                    final LoadMoreFooter footer = new LoadMoreFooter(a);
                     a.body.addView(paging);
+                    a.body.addView(footer.view, new LinearLayout.LayoutParams(-1, -2));
 
                     final Runnable[] updateStatus = new Runnable[1];
                     final Runnable[] loadMore = new Runnable[1];
                     updateStatus[0] =
                             () -> {
-                                if (pager[0] >= pager[1]) {
-                                    moreStatus.setVisibility(View.GONE);
-                                    return;
-                                }
-                                moreStatus.setVisibility(View.VISIBLE);
-                                moreStatus.setText(
-                                        loadingMore[0]
-                                                ? "正在加载第 " + (pager[0] + 1) + " 页…"
-                                                : "滑动到底部自动加载下一页");
+                                moreStatus.setVisibility(View.GONE);
+                                if (loadingMore[0]) footer.loading();
+                                else if (pager[0] >= pager[1] && pager[1] > 1) footer.end();
+                                else footer.hide();
                             };
                     loadMore[0] =
                             () -> {
@@ -370,6 +368,7 @@ final class CatalogScreen {
                                                                     || ticket != a.generation)
                                                                 return;
                                                             loadingMore[0] = false;
+                                                            footer.hide();
                                                             moreStatus.setVisibility(View.VISIBLE);
                                                             moreStatus.setText(
                                                                     "加载失败，点按重试");

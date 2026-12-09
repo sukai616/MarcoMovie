@@ -1359,6 +1359,16 @@ final class MobileSearchPage {
                             filterContainerRef[0] = leftCol;
                             listContainerRef[0] = rightCol;
                             listScrollRef[0] = rightSv;
+                            attachAutoLoadNextPage(
+                                    a,
+                                    rightSv,
+                                    rightCol,
+                                    gridCols,
+                                    session,
+                                    pagerRowRef,
+                                    renderedPageIdx,
+                                    renderedPageItemCount,
+                                    this);
                         } else {
                             LinearLayout vBox = a.vertical();
                             resultsStage.addView(vBox, new FrameLayout.LayoutParams(-1, -1));
@@ -1420,6 +1430,16 @@ final class MobileSearchPage {
                             filterContainerRef[0] = chipRow;
                             listContainerRef[0] = listCol;
                             listScrollRef[0] = listSv;
+                            attachAutoLoadNextPage(
+                                    a,
+                                    listSv,
+                                    listCol,
+                                    gridCols,
+                                    session,
+                                    pagerRowRef,
+                                    renderedPageIdx,
+                                    renderedPageItemCount,
+                                    this);
                         }
                         renderedQuerySeq[0] = session.querySeq;
                         renderedFilterKey[0] = curFilter;
@@ -2078,35 +2098,69 @@ final class MobileSearchPage {
         LinearLayout controls = a.row();
         controls.setGravity(Gravity.CENTER);
         controls.setPadding(0, a.dp(8), 0, a.dp(8));
-        if (page > 0) {
-            addPlatformFilterItem(
-                    a,
-                    controls,
-                    "上一页",
-                    false,
-                    false,
-                    () -> {
-                        session.resultPage = page - 1;
-                        redraw.run();
-                    });
-        }
+        // 只保留页数提示，下一页由滚动到底部自动追加
         TextView pageTv =
-                a.text((page + 1) + " / " + (lastPage + 1), 13, MobileTheme.of(a).textSecondary);
+                a.text(
+                        "第 " + (page + 1) + " / " + (lastPage + 1) + " 页",
+                        13,
+                        MobileTheme.of(a).textSecondary);
         pageTv.setPadding(a.dp(10), 0, a.dp(10), 0);
         controls.addView(pageTv);
-        if (page < lastPage) {
-            addPlatformFilterItem(
-                    a,
-                    controls,
-                    "下一页",
-                    false,
-                    false,
-                    () -> {
-                        session.resultPage = page + 1;
-                        redraw.run();
-                    });
-        }
         return controls;
+    }
+
+    /** 滚动接近底部时自动追加下一页搜索结果，替代「下一页」按钮。 */
+    private static void attachAutoLoadNextPage(
+            MainActivity a,
+            ScrollView scroll,
+            LinearLayout container,
+            int columns,
+            SearchSession session,
+            LinearLayout[] pagerRowRef,
+            int[] renderedPageIdx,
+            int[] renderedPageItemCount,
+            Runnable redraw) {
+        scroll.getViewTreeObserver()
+                .addOnScrollChangedListener(
+                        () -> {
+                            if (!session.canRenderResults(
+                                    a.privateMode, a.config, a.engineEpoch)) return;
+                            View child = scroll.getChildAt(0);
+                            if (child == null) return;
+                            int remaining =
+                                    child.getBottom() - (scroll.getHeight() + scroll.getScrollY());
+                            if (remaining > a.dp(600)) return;
+                            List<Hit> matches =
+                                    filteredHits(
+                                            session.snapshotHits(),
+                                            session.selectedSiteFilter());
+                            int lastPage = Math.max(0, (matches.size() - 1) / RESULTS_PER_PAGE);
+                            if (session.resultPage >= lastPage) return;
+                            int next = session.resultPage + 1;
+                            if (pagerRowRef[0] != null) {
+                                container.removeView(pagerRowRef[0]);
+                                pagerRowRef[0] = null;
+                            }
+                            int start = next * RESULTS_PER_PAGE;
+                            int end = Math.min(start + RESULTS_PER_PAGE, matches.size());
+                            int appended =
+                                    populateHitRowsRange(
+                                            a, container, matches.subList(start, end), 0, "", columns);
+                            session.resultPage = next;
+                            renderedPageIdx[0] = next;
+                            renderedPageItemCount[0] += appended;
+                            updatePaginationFooterInPlace(
+                                    a, container, pagerRowRef, matches.size(), session, redraw);
+                        });
+    }
+
+    private static List<Hit> filteredHits(List<Hit> ranked, String filter) {
+        if (filter == null || filter.isEmpty()) return ranked;
+        List<Hit> matches = new ArrayList<>();
+        for (Hit hit : ranked) {
+            if (filter.equals(hit.site.key)) matches.add(hit);
+        }
+        return matches;
     }
 
     private static int populateResultPage(

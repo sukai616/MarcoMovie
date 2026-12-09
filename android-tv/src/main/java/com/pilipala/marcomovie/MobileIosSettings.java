@@ -224,7 +224,7 @@ final class MobileIosSettings {
 
             a.gap(rootCol, 6);
 
-            String verText = "Marco Movie · v" + UpdateManager.installedVersion(a);
+            String verText = "Marco Movie · v" + AppVersion.installedVersion(a);
             if (a.privateMode) verText += " · 隐私空间";
             TextView verLabel = a.text(verText, 13f, a.privateMode ? COLOR_GREEN : 0xffd1d1da);
             verLabel.setOnClickListener(v -> PrivacySpace.logoTap(a));
@@ -1345,7 +1345,7 @@ final class MobileIosSettings {
                                     ICON_PLAY_CIRCLE,
                                     COLOR_ORANGE,
                                     "导入或管理电视直播源",
-                                    "支持 M3U、TXT (#genre#) 与 JSON 直播订阅地址",
+                                    SourceController.liveSourcesSummary(a),
                                     () -> SourceController.showLiveImportDialog(a));
 
                             addActionCapsule(
@@ -1748,7 +1748,7 @@ final class MobileIosSettings {
                             a.gap(brandCard, 4);
                             TextView ver =
                                     a.text(
-                                            "当前版本 v" + UpdateManager.installedVersion(a),
+                                            "当前版本 v" + AppVersion.installedVersion(a),
                                             13f,
                                             0xffd1d1da);
                             brandCard.addView(ver);

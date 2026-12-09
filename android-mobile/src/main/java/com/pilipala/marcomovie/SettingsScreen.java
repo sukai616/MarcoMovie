@@ -74,7 +74,6 @@ final class SettingsScreen {
         if (title.equals("播放与字幕") || title.equals("解码组件")) return TV_CAT_PLAYBACK;
         if (title.equals("内容与连接") || title.equals("片源与直播")) return TV_CAT_CONTENT;
         if (title.equals("数据与备份") || title.equals("运行日志")) return TV_CAT_BACKUP;
-        if (title.equals("软件更新")) return TV_CAT_UPDATES;
         return TV_CAT_APPEARANCE;
     }
 
@@ -163,7 +162,7 @@ final class SettingsScreen {
         brandFoot.setPadding(a.dp(16), a.dp(14), a.dp(16), a.dp(14));
         brandFoot.setBackground(TvV17Surface.rounded(0x4d141822, a.dp(16), 0x1cffffff, a.dp(1)));
         TextView brandTitle =
-                a.text("Marco Movie  " + UpdateManager.installedVersion(a), 13, 0xd8f5f5f7);
+                a.text("Marco Movie  " + AppVersion.installedVersion(a), 13, 0xd8f5f5f7);
         brandTitle.setTypeface(null, Typeface.BOLD);
         brandFoot.addView(brandTitle);
         TextView hint = a.text("↑↓ 即时切换 · → 进入右侧 · 返回退出", 11.5f, 0x99ebebf5);
@@ -278,10 +277,6 @@ final class SettingsScreen {
                     renderTvRightHeader(pane, "数据与备份", "管理同步、备份和本机记录。");
                     backupRows();
                     break;
-                case TV_CAT_UPDATES:
-                    renderTvRightHeader(pane, "软件更新", "镜像站优先加速检查与下载，安装前自动校验 SHA-256 与应用签名。");
-                    tvUpdateInlineRows();
-                    break;
                 default:
                     renderTvRightHeader(pane, "外观与壁纸", "界面按屏幕分辨率自动适配，支持首页封面自适应柔光、自定义柔光渐变与扫码上传壁纸。");
                     appearanceRows();
@@ -338,9 +333,6 @@ final class SettingsScreen {
                 break;
             case TV_CAT_BACKUP:
                 a.current.render = () -> new SettingsScreen(a).backup();
-                break;
-            case TV_CAT_UPDATES:
-                a.current.render = () -> new SettingsScreen(a).updatesCategory();
                 break;
             default:
                 a.current.render = () -> new SettingsScreen(a).appearance();
@@ -493,19 +485,6 @@ final class SettingsScreen {
         size.bottomMargin = a.dp(12);
         parent.addView(row, size);
         if (catIndex == tvSelectedCategory) tvActiveCategoryButton = row;
-    }
-
-    void updatesCategory() {
-        page("软件更新", "镜像站优先加速检查与下载，安装前自动校验 SHA-256 与应用签名。");
-        tvUpdateInlineRows();
-    }
-
-    private void tvUpdateInlineRows() {
-        link(
-                "软件更新已关闭",
-                "当前为自编译版本，不检查官方更新，避免覆盖本机版本。",
-                "settings-update-action",
-                () -> a.toast("此版本已关闭软件更新"));
     }
 
     void link(String title, String detail, String key, Runnable action) {
@@ -2596,7 +2575,7 @@ final class SettingsScreen {
                 () -> SourceController.runDailyAutoUpdateIfNeeded(a, true));
         link(
                 "导入或管理电视直播源",
-                "支持叠加多份 M3U / TXT / JSON 源与组播单播配置",
+                SourceController.liveSourcesSummary(a),
                 "settings-live-import",
                 () -> SourceController.showLiveImportDialog(a));
         String udpxyAddr = a.prefs.getString(Prefs.LIVE_UDPXY_URL, "");
@@ -2764,7 +2743,7 @@ final class SettingsScreen {
                                 }));
         a.paragraph(
                 "Marco Movie "
-                        + UpdateManager.installedVersion(a)
+                        + AppVersion.installedVersion(a)
                         + " · 作者 Pilipala · github.com/Pilipala9919/MarcoMovie。本产品仅为工具，不含任何影视资源；内容与配置请自行合法获取。播放能力取决于服务授权和设备支持。");
     }
 

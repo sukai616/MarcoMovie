@@ -21,7 +21,7 @@ from android_build_common import (
     run,
 )
 from prepare_android_tv_platform import prepare as tv_compile_sdk
-from android_package_names import compatibility_alias, package_name
+from android_package_names import package_name
 from build_catpaw_android import assets_for_package, build as build_catpaw, toolchain
 from build_python_android import TARGETS as PYTHON_TARGETS, build_for_module as build_python_module
 from build_quickjs_deadline import build as build_quickjs_deadline
@@ -270,7 +270,6 @@ def main():
             pass
 
     (DIST / (apk.name + '.sha256')).write_text(digest + '  ' + apk.name + '\n', encoding='ascii')
-    compatibility_alias(apk, version, 'tv')
     (BUILD / 'apk-signature.txt').write_text(signature, encoding='utf-8')
     (BUILD / 'apk-badging.txt').write_text(badging, encoding='utf-8')
 

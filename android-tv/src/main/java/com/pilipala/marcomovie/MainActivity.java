@@ -71,27 +71,6 @@ public final class MainActivity extends Activity {
         SourceController.learnPendingTitles(this);
     }
 
-    UpdateScreen updateScreen;
-    final Runnable automaticUpdate =
-            new Runnable() {
-                public void run() {
-                    if (!foreground) return;
-                    if (!layoutReady
-                            || isOwnModalDialogShowing()
-                            || (lastUserInteractionUptimeMs > 0L
-                                    && SystemClock.uptimeMillis() - lastUserInteractionUptimeMs
-                                            < 3500L)) {
-                        ui.postDelayed(this, 4000);
-                        return;
-                    }
-                    if (current != null && current.home && appDialog == null) {
-                        UpdateManager updates = UpdateManager.get(MainActivity.this);
-                        updates.automatic();
-                        if (updates.consumeNotice()) toast("发现新版，可在设置 → 软件更新查看");
-                    }
-                    ui.postDelayed(this, 60000);
-                }
-            };
     PlaybackLoading playbackLoading;
     View playbackLoadingFocus;
     int playbackResolveSerial;
@@ -4617,19 +4596,6 @@ public final class MainActivity extends Activity {
             syncCastService();
             syncSpiderGateway();
         }
-        UpdateManager.get(this)
-                .listen(
-                        () -> {
-                            if (updateScreen != null) updateScreen.refresh();
-                            if (foreground
-                                    && current != null
-                                    && current.home
-                                    && appDialog == null
-                                    && UpdateManager.get(this).consumeNotice())
-                                toast("发现新版，可在设置 → 软件更新查看");
-                        });
-        ui.removeCallbacks(automaticUpdate);
-        ui.postDelayed(automaticUpdate, 4000);
     }
 
     @Override
@@ -4691,8 +4657,6 @@ public final class MainActivity extends Activity {
             cancelPageRequests();
             stopWeb();
         }
-        UpdateManager.get(this).listen(null);
-        ui.removeCallbacks(automaticUpdate);
         if (phoneConfig != null) {
             PhoneConfigDialog session = phoneConfig;
             session.close();

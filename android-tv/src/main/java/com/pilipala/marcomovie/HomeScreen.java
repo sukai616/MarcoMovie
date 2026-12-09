@@ -566,6 +566,8 @@ final class HomeScreen {
         footer.setPadding(0, a.dp(14), 0, a.dp(8));
         footer.addView(more, new LinearLayout.LayoutParams(a.dp(180), a.dp(40)));
         libraryParent.addView(footer);
+        loadFooter = new LoadMoreFooter(a);
+        libraryParent.addView(loadFooter.view, new LinearLayout.LayoutParams(-1, -2));
         more.setVisibility(View.GONE);
         final int[] lastHomeScrollY = {Integer.MIN_VALUE};
         final android.view.ViewTreeObserver.OnScrollChangedListener homeScrollListener =
@@ -4335,6 +4337,9 @@ final class HomeScreen {
         } else loadCategory(true);
     }
 
+    /** 底部加载动效（翻页时转圈，到底提示）。 */
+    LoadMoreFooter loadFooter;
+
     void loadCategory(boolean first) {
         if (busy || snapshot == null) return;
         final Cms.Site reqSite = site;
@@ -4345,6 +4350,10 @@ final class HomeScreen {
         state.categoryFailed = false;
         int token = ++request;
         int page = first ? 1 : state.page + 1;
+        if (loadFooter != null) {
+            if (first) loadFooter.hide();
+            else loadFooter.loading();
+        }
         List<VideoFilters.Definition> definitions = filterDefinitions();
         Map<String, String> selections = new LinkedHashMap<>(state.selectedFilters);
         final VideoFilters.SubCategoryMatch subMatch =
@@ -4483,6 +4492,7 @@ final class HomeScreen {
                                 () -> {
                                     if (!active() || token != request || reqSite != site) return;
                                     busy = false;
+                                    if (loadFooter != null) loadFooter.hide();
                                     int previous = state.videos.size();
                                     boolean focusMore = more.hasFocus();
                                     Set<String> ids = new HashSet<>();
@@ -4541,6 +4551,7 @@ final class HomeScreen {
                                 () -> {
                                     if (!active() || token != request || reqSite != site) return;
                                     busy = false;
+                                    if (loadFooter != null) loadFooter.hide();
                                     state.categoryFailed = true;
                                     status.setVisibility(View.VISIBLE);
                                     status.setText(a.message(e));
@@ -4699,16 +4710,32 @@ final class HomeScreen {
         }
     }
 
-    /** Shows an explicit "继续筛选下一页" action when active filtering has more server pages. */
+    /** 筛选后结果较少时自动续载下一页（不再显示「继续筛选下一页」按钮）。 */
+    private int filterAutoPage = -1;
+    private int filterAutoVideos = -1;
+    private int filterAutoTries;
+
     void updateFilterContinueButton() {
         if (state == null || more == null || state.categoryFailed) return;
-        if (state.ready
-                && !state.selectedFilters.isEmpty()
-                && state.page < state.pages
-                && state.videos.size() < Math.max(COLUMNS, Math.min(12, COLUMNS * 2))) {
-            more.setText("继续筛选下一页");
-            more.setVisibility(View.VISIBLE);
+        if (!state.ready
+                || state.selectedFilters.isEmpty()
+                || state.page >= state.pages
+                || state.videos.size()
+                        >= Math.max(COLUMNS, Math.min(12, COLUMNS * 2))) {
+            filterAutoPage = -1;
+            filterAutoTries = 0;
+            return;
         }
+        if (state.videos.size() != filterAutoVideos) {
+            filterAutoVideos = state.videos.size();
+            filterAutoTries = 0;
+        }
+        // 同一页只触发一次，且连续多页无匹配时停下，避免死循环刷源站
+        if (state.page == filterAutoPage) return;
+        if (filterAutoTries >= 3) return;
+        filterAutoPage = state.page;
+        filterAutoTries++;
+        maybeAutoLoadMore();
     }
 
     boolean renderedWindowComplete() {
@@ -4731,6 +4758,8 @@ final class HomeScreen {
         }
         if (state.page < state.pages) {
             loadCategory(false);
+        } else if (loadFooter != null && state.pages > 1 && !state.videos.isEmpty()) {
+            loadFooter.end();
         }
     }
 

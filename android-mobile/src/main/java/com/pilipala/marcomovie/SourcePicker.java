@@ -1603,7 +1603,7 @@ final class SourcePicker {
             final String activeId) {
         final java.util.List<ConfigLibrary.Entry> deletable = new java.util.ArrayList<>();
         for (ConfigLibrary.Entry e : entries) {
-            if (!e.id.equals(activeId)) {
+            if (!e.id.equals(activeId) && !SourceController.isBuiltinOrigin(e.origin)) {
                 deletable.add(e);
             }
         }
@@ -3057,13 +3057,35 @@ final class SourcePicker {
                         emptyTv.setPadding(a.dp(4), a.dp(16), a.dp(4), a.dp(16));
                         bodyHost.addView(emptyTv);
                     } else {
-                        for (int i = 0; i < loadedEntries.size(); i++) {
-                            final ConfigLibrary.Entry entry = loadedEntries.get(i);
+                        // 内置源排在前面，外部添加的在后
+                        final java.util.List<ConfigLibrary.Entry> ordered =
+                                new java.util.ArrayList<>();
+                        for (ConfigLibrary.Entry en : loadedEntries)
+                            if (SourceController.isBuiltinOrigin(en.origin)) ordered.add(en);
+                        for (ConfigLibrary.Entry en : loadedEntries)
+                            if (!SourceController.isBuiltinOrigin(en.origin)) ordered.add(en);
+                        final boolean[] lastBuiltin = {false};
+                        for (int i = 0; i < ordered.size(); i++) {
+                            final ConfigLibrary.Entry entry = ordered.get(i);
                             final boolean isCur = entry.id.equals(activeEntryId[0]);
                             final boolean checked = chosenSubIds.contains(entry.id);
                             String stamp = SourceController.formatShortTimestamp(entry.updated);
+                            final boolean builtin = SourceController.isBuiltinOrigin(entry.origin);
+                            if (builtin != lastBuiltin[0] || i == 0) {
+                                lastBuiltin[0] = builtin;
+                                TextView groupTv =
+                                        a.text(builtin ? "内置订阅源" : "外部添加", 12.5f, p.textSecondary);
+                                groupTv.setTypeface(null, Typeface.BOLD);
+                                groupTv.setPadding(a.dp(4), a.dp(i == 0 ? 2 : 10), a.dp(4), a.dp(6));
+                                bodyHost.addView(groupTv);
+                                row = null;
+                            }
                             String kindTag =
-                                    ConfigLibrary.isLocalFileOrigin(entry.origin) ? "本地 · " : "";
+                                    builtin
+                                            ? "内置 · "
+                                            : ConfigLibrary.isLocalFileOrigin(entry.origin)
+                                                    ? "本地 · "
+                                                    : "";
                             String subText =
                                     (isCur ? "当前 · " : kindTag)
                                             + (stamp.isEmpty()
@@ -3104,7 +3126,10 @@ final class SourcePicker {
                                                                             }))
                                             : null;
                             Runnable onDelete =
-                                    (!isCur && loadedEntries.size() > 1 && !multiMode[0])
+                                    (!isCur
+                                                    && !builtin
+                                                    && loadedEntries.size() > 1
+                                                    && !multiMode[0])
                                             ? () ->
                                                     MobileBottomSheet.showConfirm(
                                                             a,
@@ -3177,7 +3202,9 @@ final class SourcePicker {
                                     buildCompactDepotCard(
                                             a,
                                             p,
-                                            entry.name,
+                                            builtin
+                                                    ? SourceController.builtinNameFor(entry.origin)
+                                                    : entry.name,
                                             subText,
                                             isCur,
                                             multiMode[0],
@@ -3285,9 +3312,14 @@ final class SourcePicker {
                                         final java.util.List<ConfigLibrary.Entry> targets =
                                                 new java.util.ArrayList<>();
                                         for (ConfigLibrary.Entry en : loadedEntries) {
-                                            if (chosenSubIds.contains(en.id)) targets.add(en);
+                                            if (chosenSubIds.contains(en.id)
+                                                    && !SourceController.isBuiltinOrigin(en.origin))
+                                                targets.add(en);
                                         }
-                                        if (targets.isEmpty()) return;
+                                        if (targets.isEmpty()) {
+                                            a.toast("内置订阅源不能删除");
+                                            return;
+                                        }
                                         MobileBottomSheet.showConfirm(
                                                 a,
                                                 "批量删除 " + targets.size() + " 个订阅？",
@@ -3680,7 +3712,7 @@ final class SourcePicker {
                         a, "重命名订阅", "自定义订阅在列表中的显示名称", null, null, panel, false);
     }
 
-    private static LinearLayout buildCompactDepotCard(
+    static LinearLayout buildCompactDepotCard(
             MainActivity a,
             MobileTheme.Palette p,
             String title,

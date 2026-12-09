@@ -21,7 +21,7 @@ from android_build_common import (
     resolve_signing_key,
     run,
 )
-from android_package_names import compatibility_alias, package_name
+from android_package_names import package_name
 from build_catpaw_android import assets_for_package, build as build_catpaw, toolchain
 import build_python_android
 from build_python_android import TARGETS as PYTHON_TARGETS, build_for_module as build_python_module
@@ -261,37 +261,24 @@ def verify_mobile_apk_signature(apk: Path, idsig: Path | None = None, *, expecte
 
 def verify_mobile_delivery_bundle(
     mobile_apk: Path,
-    alias_apk: Path,
     *,
     idsig: Path | None = None,
     expected_signer: str = '',
 ):
-    """Read back and verify single-build coherence for primary APK, alias, .sha256 files, and .idsig."""
+    """Read back and verify single-build coherence for the primary APK, its .sha256 file, and .idsig."""
     mobile_apk = Path(mobile_apk)
-    alias_apk = Path(alias_apk)
     mobile_sha_file = mobile_apk.with_name(mobile_apk.name + '.sha256')
-    alias_sha_file = alias_apk.with_name(alias_apk.name + '.sha256')
     if not mobile_apk.is_file():
         raise RuntimeError(f'Missing primary APK: {mobile_apk}')
-    if not alias_apk.is_file():
-        raise RuntimeError(f'Missing compatibility alias APK: {alias_apk}')
     if not mobile_sha_file.is_file():
         raise RuntimeError(f'Missing primary .sha256 file: {mobile_sha_file}')
-    if not alias_sha_file.is_file():
-        raise RuntimeError(f'Missing alias .sha256 file: {alias_sha_file}')
 
     main_disk_bytes = mobile_apk.read_bytes()
-    alias_disk_bytes = alias_apk.read_bytes()
-    if main_disk_bytes != alias_disk_bytes:
-        raise RuntimeError('Primary APK and compatibility alias differ on disk')
     mobile_digest = hashlib.sha256(main_disk_bytes).hexdigest()
     if mobile_sha_file.read_text(encoding='ascii').strip() != f'{mobile_digest}  {mobile_apk.name}':
         raise RuntimeError('Primary .sha256 mismatch on disk')
-    if alias_sha_file.read_text(encoding='ascii').strip() != f'{mobile_digest}  {alias_apk.name}':
-        raise RuntimeError('Alias .sha256 mismatch on disk')
 
     run(exe(SDK, 'zipalign'), '-c', '-P', '16', '4', mobile_apk, capture=True)
-    run(exe(SDK, 'zipalign'), '-c', '-P', '16', '4', alias_apk, capture=True)
     signature, signer_sha256 = verify_mobile_apk_signature(
         mobile_apk, idsig=idsig, expected_signer=expected_signer
     )
@@ -497,11 +484,10 @@ def main():
 
     mobile_sha_file = DIST / (mobile_apk.name + '.sha256')
     mobile_sha_file.write_text(mobile_digest + '  ' + mobile_apk.name + '\n', encoding='ascii')
-    alias_apk = compatibility_alias(mobile_apk, mobile_version, 'mobile')
 
     # Read back all emitted artifacts and require explicit v1/v2/v3/v4 (.idsig) verification.
     signature, signer_sha256, mobile_digest = verify_mobile_delivery_bundle(
-        mobile_apk, alias_apk, expected_signer=expected_signer
+        mobile_apk, expected_signer=expected_signer
     )
 
     (BUILD / 'apk-signature.txt').write_text(signature, encoding='utf-8')

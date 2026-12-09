@@ -71,6 +71,8 @@ public final class GlobalSearchScreen implements AutoCloseable {
     boolean contextDiscarded;
     final TvSearchPageSlot pageRequests = new TvSearchPageSlot();
     String pageFailureSource = "", pageFailureReason = "";
+    /** 底部「读取更多」是否可自动触发（失败来源的重试需用户手动点）。 */
+    boolean moreAutoReady = true;
     final List<Cms.Site> searchSites = new ArrayList<>();
     private int excludedBySourceCheck;
     final Map<String, Integer> sourceScroll = new HashMap<>(), sourceLimits = new HashMap<>();
@@ -1626,6 +1628,22 @@ public final class GlobalSearchScreen implements AutoCloseable {
         tvResultRecycler.setLayoutManager(tvResultLayout);
         tvResultAdapter = new TvSearchPosterAdapter();
         tvResultRecycler.setAdapter(tvResultAdapter);
+        tvResultRecycler.addOnScrollListener(
+                new RecyclerView.OnScrollListener() {
+                    @Override
+                    public void onScrolled(RecyclerView rv, int dx, int dy) {
+                        // 滑到底部自动读取下一页，不再依赖底部按钮
+                        if (dy <= 0
+                                || tvResultLayout == null
+                                || moreResults == null
+                                || moreResults.getVisibility() != View.VISIBLE
+                                || !moreResults.isEnabled()) return;
+                        int last = tvResultLayout.findLastVisibleItemPosition();
+                        if (last < tvResultLayout.getItemCount() - 3) return;
+                        if (!moreAutoReady) return;
+                        triggerMoreResults();
+                    }
+                });
         tvResultRecycler.setVisibility(View.GONE);
         resultBody.addView(tvResultRecycler, new LinearLayout.LayoutParams(-1, 0, 1));
 
@@ -6215,6 +6233,7 @@ public final class GlobalSearchScreen implements AutoCloseable {
         boolean localMore = available > shownLimit;
         boolean allTabBudgetExhausted = isCurrentAllTabBudgetExhausted(available);
         SourceResult next = nextPageSource(available);
+        moreAutoReady = !(next != null && next.site.key.equals(pageFailureSource));
         boolean showMoreBtn = localMore || next != null || pageRequests.get() != null;
         moreResults.setVisibility(showMoreBtn ? View.VISIBLE : View.GONE);
         moreResults.setEnabled(pageRequests.get() == null || localMore);
@@ -6384,6 +6403,7 @@ public final class GlobalSearchScreen implements AutoCloseable {
         boolean localMore = available > shownLimit;
         boolean allTabBudgetExhausted = isCurrentAllTabBudgetExhausted(available);
         SourceResult next = nextPageSource(available);
+        moreAutoReady = !(next != null && next.site.key.equals(pageFailureSource));
         moreResults.setVisibility(
                 localMore || next != null || pageRequests.get() != null ? View.VISIBLE : View.GONE);
         moreResults.setEnabled(pageRequests.get() == null || localMore);

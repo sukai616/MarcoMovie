@@ -1902,6 +1902,8 @@ final class TvMultiSourceStore {
             while (it.hasNext()) {
                 SubscriptionRecord r = it.next();
                 if (r.id.equals(subscriptionId)) {
+                    // 内置订阅源不可删除
+                    if (SourceController.isBuiltinOrigin(r.origin)) return st.copy();
                     removed = r;
                     it.remove();
                     break;

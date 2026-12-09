@@ -86,14 +86,14 @@ final class TvOfficialNotice {
 
     static boolean shouldShowOnLaunch(Context context) {
         if (context == null) return false;
-        int code = UpdateManager.installedCode(context);
+        int code = AppVersion.installedCode(context);
         if (code == Integer.MAX_VALUE) code = 1;
         return Controller.shouldShowOnLaunch(new OnboardingScreen.SharedPrefsStore(context), code);
     }
 
     static void markSeen(Context context) {
         if (context == null) return;
-        int code = UpdateManager.installedCode(context);
+        int code = AppVersion.installedCode(context);
         if (code == Integer.MAX_VALUE) code = 1;
         Controller.markSeen(new OnboardingScreen.SharedPrefsStore(context), code);
     }
@@ -111,7 +111,7 @@ final class TvOfficialNotice {
 
         LinearLayout content =
                 buildPostUpdateNoticeBody(a, qrSize, qrViewRef, qrTitleRef, qrUrlRef);
-        String ver = UpdateManager.installedVersion(a);
+        String ver = AppVersion.installedVersion(a);
         String dlgTitle =
                 (ver != null && !ver.trim().isEmpty())
                         ? "欢迎使用 Marco Movie " + ver.trim()

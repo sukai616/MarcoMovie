@@ -435,7 +435,7 @@ final class MobileSettingsScreen {
 
         // Cluster 3 — 互联与系统
         String syncVal = CloudSyncDialog.compactSettingsBadge(a);
-        String verVal = "v" + UpdateManager.installedVersion(a);
+        String verVal = "v" + AppVersion.installedVersion(a);
         addSection(
                 a,
                 groupsBox,
@@ -907,7 +907,7 @@ final class MobileSettingsScreen {
                                 MobileIcons.IC_LIVE,
                                 TINT_CORAL,
                                 "电视直播源管理",
-                                "M3U / TXT",
+                                SourceController.liveSourcesSummary(a),
                                 () -> SourceController.showLiveImportDialog(a)),
                         "ms-live-import"));
         liveRows.add(
@@ -2451,19 +2451,6 @@ final class MobileSettingsScreen {
                         tagged(
                                 MobileSectionGroup.navRow(
                                         a,
-                                        MobileIcons.IC_CLOUD_SYNC,
-                                        TINT_BLUE,
-                                        "检查软件更新",
-                                        "v" + UpdateManager.installedVersion(a),
-                                        () ->
-                                                a.open(
-                                                        new MainActivity.Screen(
-                                                                () -> new UpdateScreen(a).show()),
-                                                        true)),
-                                "ms-updates"),
-                        tagged(
-                                MobileSectionGroup.navRow(
-                                        a,
                                         MobileIcons.IC_INFO,
                                         TINT_CORAL,
                                         "历史异常退出报告",
@@ -2634,7 +2621,7 @@ final class MobileSettingsScreen {
         name.setTypeface(null, Typeface.BOLD);
         titleRow.addView(name, new LinearLayout.LayoutParams(-2, -2));
 
-        TextView badge = a.text("MOBILE · v" + UpdateManager.installedVersion(a), 11f, Color.WHITE);
+        TextView badge = a.text("MOBILE · v" + AppVersion.installedVersion(a), 11f, Color.WHITE);
         badge.setTypeface(null, Typeface.BOLD);
         badge.setPadding(a.dp(9), a.dp(3), a.dp(9), a.dp(3));
         badge.setBackground(a.bg(0x30FFFFFF, 999));
@@ -2889,7 +2876,7 @@ final class MobileSettingsScreen {
 
         TextView ver =
                 a.text(
-                        "Marco Movie Mobile v" + UpdateManager.installedVersion(a),
+                        "Marco Movie Mobile v" + AppVersion.installedVersion(a),
                         15f,
                         p.textPrimary);
         ver.setTypeface(null, Typeface.BOLD);

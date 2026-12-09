@@ -450,7 +450,9 @@ public final class CatPawHost {
             }
             if (status == 422
                     && result.length() == 1
-                    && "guard_artifact_unsupported".equals(result.optString("error")))
+                    && ("guard_artifact_unsupported".equals(result.optString("error"))
+                            || "guard_artifact_invalid".equals(result.optString("error"))
+                            || "guard_artifact_integrity".equals(result.optString("error"))))
                 throw new UnsupportedGuardArtifactException();
             if (status == 429
                     && result.length() == 1

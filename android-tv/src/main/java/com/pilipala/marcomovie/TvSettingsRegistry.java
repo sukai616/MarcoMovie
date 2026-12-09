@@ -125,9 +125,9 @@ final class TvSettingsRegistry {
                             new CategorySpec(
                                     IDX_UPDATES_DIAG,
                                     CAT_UPDATES_DIAG,
-                                    "更新与诊断",
+                                    "诊断与反馈",
                                     "settings-updates",
-                                    "检查应用版本更新、运行日志与问题反馈（刷新片源请前往「片源与直播」）。")));
+                                    "运行日志、崩溃日志与问题反馈（刷新片源请前往「片源与直播」）。")));
 
     private static final Map<String, String> LEGACY_TO_CATEGORY_ID;
     private static final Map<String, String> ROW_TAG_TO_CATEGORY_ID;
@@ -165,7 +165,6 @@ final class TvSettingsRegistry {
 
         m.put(CAT_UPDATES_DIAG, CAT_UPDATES_DIAG);
         m.put("更新与诊断", CAT_UPDATES_DIAG);
-        m.put("软件更新", CAT_UPDATES_DIAG);
         m.put("运行日志", CAT_UPDATES_DIAG);
         m.put("settings-updates", CAT_UPDATES_DIAG);
         LEGACY_TO_CATEGORY_ID = Collections.unmodifiableMap(m);
@@ -295,13 +294,10 @@ final class TvSettingsRegistry {
         // Updates & Diagnostics
         for (String tag :
                 new String[] {
-                    "settings-update-action",
-                    "settings-update-mode",
                     "settings-logs",
                     "settings-crash-feedback",
                     TvOfficialNotice.SETTINGS_ROW_TAG,
                     TvOfficialNotice.DONATE_ROW_TAG,
-                    "settings-update-full",
                     "settings-replay-onboarding"
                 }) {
             r.put(tag, CAT_UPDATES_DIAG);

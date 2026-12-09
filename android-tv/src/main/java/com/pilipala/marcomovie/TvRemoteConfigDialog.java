@@ -267,7 +267,7 @@ final class TvRemoteConfigDialog {
         @Override
         public JSONObject buildStateJson() throws Exception {
             JSONObject root = new JSONObject();
-            root.put("version", UpdateManager.installedVersion(a));
+            root.put("version", AppVersion.installedVersion(a));
             String selectedKey = a.prefs != null ? a.prefs.getString(Prefs.SELECTED_SITE, "") : "";
             String currentSiteName = "";
             if (a.config != null && a.config.sites != null) {
@@ -492,7 +492,6 @@ final class TvRemoteConfigDialog {
             s.put("webdav_user", safeStr(all, Prefs.WEBDAV_USER, ""));
             s.put("webdav_auto", safeBool(all, Prefs.WEBDAV_AUTO, false));
             s.put("webdav_sync_subs", safeBool(all, Prefs.WEBDAV_SYNC_SUBS, true));
-            s.put("update_mode", UpdateManager.get(a).mode());
             return s;
         }
 
@@ -654,6 +653,11 @@ final class TvRemoteConfigDialog {
                 return okMsg(updated ? "已刷新订阅 ✓" : "订阅已是最新 ✓");
             }
             if ("delete".equals(action)) {
+                TvMultiSourceStore.SubscriptionRecord target = store.readState().findById(subId);
+                if (target == null) throw new Exception("未找到该订阅");
+                if (SourceController.isBuiltinOrigin(target.origin)) {
+                    throw new Exception("内置源「" + target.name + "」不能删除");
+                }
                 store.deleteSubscription(lib, subId);
                 applyMultiSourceBuild(store, lib, "已删除订阅");
                 return okMsg("已删除订阅 ✓");
@@ -1091,12 +1095,6 @@ final class TvRemoteConfigDialog {
                             TvCacheManager.setCacheLimitMb(
                                     a,
                                     body.optInt("cache_limit_mb", TvCacheManager.DEFAULT_LIMIT_MB));
-                        }
-                        if (body.has("update_mode")) {
-                            String m = body.optString("update_mode", "notify").trim();
-                            if ("notify".equals(m) || "download".equals(m) || "off".equals(m)) {
-                                UpdateManager.get(a).setMode(m);
-                            }
                         }
 
                         a.reduced = a.prefs.getBoolean(Prefs.REDUCED, false);

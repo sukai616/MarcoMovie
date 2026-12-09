@@ -1578,6 +1578,78 @@ public final class CspEngine implements SourceEngine {
         String run() throws Exception;
     }
 
+    /**
+     * 插件常在内部 catch 后 printStackTrace 并返回空列表，界面会误显示“暂无内容”。
+     * 这里在调用期间按线程收集 System.err，若列表为空且插件打印过异常，就当作接口请求失败。
+     */
+    static final class PluginErrCapture {
+        private static final ThreadLocal<StringBuilder> BUF = new ThreadLocal<>();
+        private static volatile boolean installed;
+
+        private static synchronized void install() {
+            if (installed) return;
+            final PrintStream original = System.err;
+            System.setErr(
+                    new PrintStream(
+                            new OutputStream() {
+                                @Override
+                                public void write(int b) {
+                                    original.write(b);
+                                    StringBuilder sb = BUF.get();
+                                    if (sb != null && sb.length() < 8192) sb.append((char) b);
+                                }
+
+                                @Override
+                                public void write(byte[] b, int off, int len) {
+                                    original.write(b, off, len);
+                                    StringBuilder sb = BUF.get();
+                                    if (sb != null && sb.length() < 8192)
+                                        sb.append(new String(b, off, Math.min(len, 8192 - sb.length())));
+                                }
+                            },
+                            true));
+            installed = true;
+        }
+
+        static void begin() {
+            try {
+                install();
+            } catch (Throwable ignored) {
+            }
+            BUF.set(new StringBuilder());
+        }
+
+        static String end() {
+            StringBuilder sb = BUF.get();
+            BUF.remove();
+            return sb == null ? "" : sb.toString();
+        }
+
+        static String swallowedException(String err) {
+            if (err == null || err.isEmpty()) return null;
+            java.util.regex.Matcher m =
+                    java.util.regex.Pattern.compile(
+                                    "([A-Za-z_$][\\w$.]*(?:Exception|Error))(?::\\s*([^\\r\\n]*))?")
+                            .matcher(err);
+            if (!m.find()) return null;
+            String name = m.group(1);
+            int dot = name.lastIndexOf('.');
+            return dot >= 0 ? name.substring(dot + 1) : name;
+        }
+
+        static void rejectSwallowedFailure(String operation, JSONObject parsed, String err)
+                throws IOException {
+            if (!"category".equals(operation)
+                    && !"recommendations".equals(operation)
+                    && !"search".equals(operation)) return;
+            JSONArray list = parsed.optJSONArray("list");
+            if (list != null && list.length() > 0) return;
+            String ex = swallowedException(err);
+            if (ex == null) return;
+            throw new IOException("片源接口请求失败（插件内部 " + ex + "）");
+        }
+    }
+
     private String call(String operation, Call c) throws Exception {
         return call(operation, c, true);
     }
@@ -1586,14 +1658,27 @@ public final class CspEngine implements SourceEngine {
         synchronized (pluginLock) {
             try {
                 ensurePluginActivitiesSynced(MainActivity.activeActivity);
-                String result = c.run();
+                String result;
+                String swallowed;
+                PluginErrCapture.begin();
+                try {
+                    result = c.run();
+                } finally {
+                    swallowed = PluginErrCapture.end();
+                }
                 if (result == null || result.trim().isEmpty()) throw new IOException("插件返回空结果");
-                if (cmsObject) new JSONObject(result);
+                if (cmsObject) {
+                    JSONObject parsed = new JSONObject(result);
+                    PluginErrCapture.rejectSwallowedFailure(operation, parsed, swallowed);
+                }
                 diagnostic(operation + "_ok", site.api, null);
                 return result;
             } catch (Throwable t) {
                 Throwable error = unwrap(t);
                 diagnostic(operation + "_failed", site.api, error);
+                String own = error.getMessage();
+                if (error instanceof IOException && own != null && own.startsWith("片源接口请求失败"))
+                    throw new EngineException(own + "，可重试或切换其他片源", error);
                 String detail = safePluginErrorDetail(error);
                 throw new EngineException(
                         "扩展来源请求失败："
