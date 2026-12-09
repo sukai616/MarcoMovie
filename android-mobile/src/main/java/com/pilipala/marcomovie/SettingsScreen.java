@@ -155,7 +155,6 @@ final class SettingsScreen {
         tvCategory(navigation, TV_CAT_PLAYBACK, "播放与字幕", "settings-playback");
         tvCategory(navigation, TV_CAT_CONTENT, "片源与直播", "settings-content");
         tvCategory(navigation, TV_CAT_BACKUP, "数据与备份", "settings-backup-page");
-        tvCategory(navigation, TV_CAT_UPDATES, "软件更新", "settings-updates");
 
         View navSpacer = new View(a);
         navigation.addView(navSpacer, new LinearLayout.LayoutParams(1, 0, 1f));
@@ -502,58 +501,11 @@ final class SettingsScreen {
     }
 
     private void tvUpdateInlineRows() {
-        final UpdateManager updates = UpdateManager.get(a);
-        String installed = UpdateManager.installedVersion(a);
-        UpdateManager.Release rel = updates.available;
-        String statusDetail =
-                updates.busy
-                        ? (updates.message
-                                + (updates.percent >= 0 ? " · " + updates.percent + "%" : ""))
-                        : (rel != null
-                                ? ("发现新版 " + rel.version + " · " + updates.message)
-                                : ("当前版本 " + installed + " · " + updates.message));
         link(
-                rel != null
-                        ? (updates.ready() ? "立即安装新版 " + rel.version : "下载并更新至 " + rel.version)
-                        : "检查软件更新",
-                statusDetail,
+                "软件更新已关闭",
+                "当前为自编译版本，不检查官方更新，避免覆盖本机版本。",
                 "settings-update-action",
-                () -> {
-                    if (updates.busy) {
-                        updates.cancel();
-                        a.refresh();
-                    } else if (updates.ready() || rel != null) {
-                        open(() -> new UpdateScreen(a).show());
-                    } else {
-                        updates.check(true);
-                        a.toast("正在检查新版…");
-                        open(() -> new UpdateScreen(a).show());
-                    }
-                });
-        link(
-                "自动更新策略",
-                UpdateScreen.modeName(updates.mode()),
-                "settings-update-mode",
-                () -> {
-                    String[] modes = {"notify", "download", "off"};
-                    new AppDialog.Builder(a)
-                            .setTitle("更新方式")
-                            .setMessage("自动检查至少间隔六小时，仅在应用首页运行时发起。播放过程中不弹出更新窗口；安装始终由你确认。")
-                            .setSingleChoiceItems(
-                                    new String[] {"自动检查并提醒", "自动下载后提醒", "仅手动检查"},
-                                    java.util.Arrays.asList(modes).indexOf(updates.mode()),
-                                    (d, n) -> {
-                                        updates.setMode(modes[n]);
-                                        a.refresh();
-                                    })
-                            .setNegativeButton("返回", null)
-                            .show();
-                });
-        link(
-                "打开完整软件更新中心",
-                "查看版本更新说明、下载进度与安装包校验",
-                "settings-update-full",
-                () -> open(() -> new UpdateScreen(a).show()));
+                () -> a.toast("此版本已关闭软件更新"));
     }
 
     void link(String title, String detail, String key, Runnable action) {
@@ -682,7 +634,6 @@ final class SettingsScreen {
         link("首页与壁纸", "", "settings-appearance", () -> open(this::appearance));
         link("播放与字幕", "", "settings-playback", () -> open(this::playback));
         link("搜索与数据", "", "settings-data", () -> open(this::data));
-        link("软件更新", "", "settings-updates", () -> open(() -> new UpdateScreen(a).show()));
     }
 
     void decoders() {

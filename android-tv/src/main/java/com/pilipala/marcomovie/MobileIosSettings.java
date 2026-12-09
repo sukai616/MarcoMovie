@@ -1761,19 +1761,6 @@ final class MobileIosSettings {
                             addActionCapsule(
                                     a,
                                     body,
-                                    ICON_INFO,
-                                    COLOR_INDIGO,
-                                    "检查软件更新",
-                                    "在线检测新版本说明、校验签名并下载安装包",
-                                    () ->
-                                            a.open(
-                                                    new MainActivity.Screen(
-                                                            () -> new UpdateScreen(a).show()),
-                                                    true));
-
-                            addActionCapsule(
-                                    a,
-                                    body,
                                     ICON_SPARKLES,
                                     COLOR_INDIGO,
                                     "重新查看新手引导",

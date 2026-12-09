@@ -3872,6 +3872,7 @@ public final class Cms {
     public static Listing listing(String json) throws Exception {
         if (json != null && json.trim().startsWith("<")) {
             Listing l = new Listing();
+            boolean declaredPageCount = false;
             java.util.regex.Matcher listM =
                     java.util.regex.Pattern.compile(
                                     "<list\\b([^>]*)>", java.util.regex.Pattern.CASE_INSENSITIVE)
@@ -3895,6 +3896,7 @@ public final class Cms {
                                         java.util.regex.Pattern.CASE_INSENSITIVE)
                                 .matcher(attrs);
                 if (pcM.find()) {
+                    declaredPageCount = true;
                     try {
                         l.pageCount = Math.max(l.page, Integer.parseInt(pcM.group(1)));
                     } catch (Exception ignored) {
@@ -3911,6 +3913,10 @@ public final class Cms {
                 Video v = videoXml(vidM.group(1));
                 if (v.id != null && !v.id.isEmpty()) l.videos.add(v);
             }
+            // 来源未声明总页数时允许继续翻页，直到返回空页
+            if (!declaredPageCount && !l.videos.isEmpty()) {
+                l.pageCount = Math.max(l.pageCount, l.page + 1);
+            }
             return l;
         }
         JSONObject o = new JSONObject(json);
@@ -3919,6 +3925,7 @@ public final class Cms {
         }
         Listing l = new Listing();
         l.page = Math.max(1, o.optInt("page", 1));
+        boolean declaredPageCount = o.has("pagecount");
         l.pageCount = Math.max(l.page, o.optInt("pagecount", l.page));
         JSONArray a = o.optJSONArray("list");
         if (a == null) throw new IOException("来源没有返回 JSON list");
@@ -3926,6 +3933,10 @@ public final class Cms {
         for (int i = 0; i < a.length(); i++) {
             JSONObject j = a.optJSONObject(i);
             if (j != null) l.videos.add(video(j));
+        }
+        // 来源未声明总页数时允许继续翻页，直到返回空页
+        if (!declaredPageCount && !l.videos.isEmpty()) {
+            l.pageCount = Math.max(l.pageCount, l.page + 1);
         }
         return l;
     }

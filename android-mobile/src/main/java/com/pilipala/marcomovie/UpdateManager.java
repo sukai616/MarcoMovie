@@ -14,6 +14,9 @@ import org.json.JSONObject;
 
 /** Separate network queue; installs only an official same-signed newer APK after explicit user action. */
 final class UpdateManager {
+    /** 自编译版本关闭官方更新检查，避免被官方发行包覆盖。 */
+    static final boolean DISABLED = true;
+
     static final class Release extends UpdateRelease {
         Release(JSONObject o, String channel, boolean mobile) throws Exception {
             super(o, channel, mobile);
@@ -121,6 +124,7 @@ final class UpdateManager {
                             mobileEdition());
         } catch (Exception ignored) {
         }
+        if (DISABLED) available = null;
         if (available != null
                 && (available.code <= code || available.minSdk > Build.VERSION.SDK_INT))
             available = null;
@@ -219,6 +223,7 @@ final class UpdateManager {
     }
 
     boolean ready() {
+        if (DISABLED) return false;
         Release r = available;
         return r != null
                 && r.code > installedCode(context)
@@ -228,6 +233,7 @@ final class UpdateManager {
     }
 
     boolean consumeNotice() {
+        if (DISABLED) return false;
         Release r = available;
         if (r == null
                 || r.code <= installedCode(context)
@@ -263,12 +269,18 @@ final class UpdateManager {
     }
 
     void automatic() {
+        if (DISABLED) return;
         if (!"off".equals(mode())
                 && System.currentTimeMillis() - prefs.getLong("last_attempt", 0)
                         >= 6 * 60 * 60 * 1000L) check(false);
     }
 
     synchronized void check(boolean manual) {
+        if (DISABLED) {
+            message = "此版本已关闭软件更新";
+            changed();
+            return;
+        }
         if (busy) return;
         busy = true;
         cancel = false;
@@ -312,6 +324,7 @@ final class UpdateManager {
     }
 
     synchronized void download() {
+        if (DISABLED) return;
         if (busy || available == null) return;
         Release r = available;
         if (r.minSdk > Build.VERSION.SDK_INT || r.code <= installedCode(context)) return;

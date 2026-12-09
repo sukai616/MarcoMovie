@@ -675,57 +675,6 @@ final class SettingsScreen {
     }
 
     private void tvUpdatesDiagRows() {
-        final UpdateManager updates = UpdateManager.get(a);
-        String installed = UpdateManager.installedVersion(a);
-        UpdateManager.Release rel = updates.available;
-        String statusDetail =
-                updates.busy
-                        ? (updates.message
-                                + (updates.percent >= 0 ? " · " + updates.percent + "%" : ""))
-                        : (rel != null
-                                ? ("发现应用新版 " + rel.version + " · " + updates.message)
-                                : ("当前应用版本 "
-                                        + installed
-                                        + " · "
-                                        + updates.message
-                                        + "（刷新片源请去「片源与直播」）"));
-        link(
-                rel != null
-                        ? (updates.ready() ? "立即安装新版 " + rel.version : "下载并更新至 " + rel.version)
-                        : "检查软件更新",
-                statusDetail,
-                "settings-update-action",
-                () -> {
-                    if (updates.busy) {
-                        updates.cancel();
-                        a.refresh();
-                    } else if (updates.ready() || rel != null) {
-                        open(() -> new UpdateScreen(a).show());
-                    } else {
-                        updates.check(true);
-                        a.toast("正在检查软件新版…");
-                        open(() -> new UpdateScreen(a).show());
-                    }
-                });
-        link(
-                "自动更新策略",
-                UpdateScreen.modeName(updates.mode()),
-                "settings-update-mode",
-                () -> {
-                    String[] modes = {"notify", "download", "off"};
-                    new AppDialog.Builder(a)
-                            .setTitle("软件更新方式")
-                            .setMessage("自动检查至少间隔六小时，仅在应用首页运行时发起。播放过程中不弹出更新窗口；安装始终由你确认。")
-                            .setSingleChoiceItems(
-                                    new String[] {"自动检查并提醒", "自动下载后提醒", "仅手动检查"},
-                                    java.util.Arrays.asList(modes).indexOf(updates.mode()),
-                                    (d, n) -> {
-                                        updates.setMode(modes[n]);
-                                        a.refresh();
-                                    })
-                            .setNegativeButton("返回", null)
-                            .show();
-                });
         link("运行日志", "查看本机最近异常与诊断记录", "settings-logs", this::diagnostics);
         if (!a.privateMode) {
             int pendingCrashes = CrashReportStore.loadUnsubmittedReports(a.getFilesDir()).size();
@@ -752,11 +701,6 @@ final class SettingsScreen {
         donateLp.bottomMargin = a.dp(14);
         a.body.addView(donateBanner, donateLp);
         link(
-                "打开完整软件更新中心",
-                "查看更新通道、版本信息、下载进度与安装包校验",
-                "settings-update-full",
-                () -> open(() -> new UpdateScreen(a).show()));
-        link(
                 "重新查看新手引导",
                 "重温功能导览并重新启用首播手势提示",
                 "settings-replay-onboarding",
@@ -766,7 +710,7 @@ final class SettingsScreen {
                 });
         a.paragraph(
                 "Marco Movie "
-                        + installed
+                        + UpdateManager.installedVersion(a)
                         + " · 作者 Pilipala · 各社媒同名「"
                         + TvOfficialNotice.AUTHOR_SOCIAL_NAME
                         + "」（小红书/B站/抖音/公众号/视频号）· 唯一官网 "
@@ -904,7 +848,6 @@ final class SettingsScreen {
         link("首页与壁纸", "", "settings-appearance", () -> open(this::appearance));
         link("播放与字幕", "", "settings-playback", () -> open(this::playback));
         link("搜索与数据", "", "settings-data", () -> open(this::data));
-        link("软件更新", "", "settings-updates", () -> open(() -> new UpdateScreen(a).show()));
     }
 
     /** Direct entry to a TV settings category/row (Back returns to actual caller). */

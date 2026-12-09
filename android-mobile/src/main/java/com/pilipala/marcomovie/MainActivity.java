@@ -1608,6 +1608,14 @@ public final class MainActivity extends Activity {
                                     } else if (layoutIntro && isTvDevice()) {
                                         StartupIntro.show(MainActivity.this);
                                     }
+                                    if (qaPending == null
+                                            && priorBootCrashes == 0
+                                            && !(recoveredFromCrash && resetSelectedOnCrash)
+                                            && !bootGuardResetSite
+                                            && activeOnboarding == null) {
+                                        SourceController.autoImportBuiltinIfEmpty(
+                                                MainActivity.this);
+                                    }
                                 });
                     }
                 });
@@ -2532,6 +2540,8 @@ public final class MainActivity extends Activity {
                                             if (current != null) {
                                                 restore(current);
                                             }
+                                            SourceController.autoImportBuiltinIfEmpty(
+                                                    MainActivity.this);
                                         });
                             }
                         });

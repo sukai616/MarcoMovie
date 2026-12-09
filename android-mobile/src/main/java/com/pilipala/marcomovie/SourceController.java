@@ -25,6 +25,93 @@ final class SourceController {
         return com.pilipala.emby.CheckedScript.matches(address) ? "" : address;
     }
 
+    /** 内置多仓地址：无配置时自动依次导入，导入对话框也会预填。 */
+    static final String[] BUILTIN_CONFIG_URLS = {
+        "https://gh-proxy.org/https://raw.githubusercontent.com/wxrjck/-YSC-/refs/heads/main/wx.json",
+        "https://8.163.122.228/ysc"
+    };
+
+    static String builtinConfigText() {
+        return String.join("\n", BUILTIN_CONFIG_URLS);
+    }
+
+    /** 同一进程内只自动尝试一次，避免页面重建时重复请求。 */
+    private static final java.util.concurrent.atomic.AtomicBoolean BUILTIN_IMPORT_STARTED =
+            new java.util.concurrent.atomic.AtomicBoolean();
+
+    /**
+     * 本机没有任何片源时，在后台依次导入内置源：第一个走普通导入，其余以追加方式合并。
+     * 单个地址失败不影响后续地址，全部失败时给出轻提示。
+     */
+    static void autoImportBuiltinIfEmpty(final MainActivity a) {
+        if (a == null || a.privateMode || a.config != null) return;
+        String origin = a.prefs.getString(Prefs.ORIGIN, "");
+        if (origin != null && !origin.isEmpty()) return;
+        if (new java.io.File(a.getFilesDir(), "config.json").exists()) return;
+        if (!BUILTIN_IMPORT_STARTED.compareAndSet(false, true)) return;
+        importBuiltinSource(a, 0);
+    }
+
+    private static boolean activityDead(MainActivity a) {
+        return a.isFinishing() || (android.os.Build.VERSION.SDK_INT >= 17 && a.isDestroyed());
+    }
+
+    private static void importBuiltinSource(final MainActivity a, final int index) {
+        if (index >= BUILTIN_CONFIG_URLS.length) return;
+        final String url = BUILTIN_CONFIG_URLS[index];
+        a.worker.execute(
+                () -> {
+                    try {
+                        if (index == 0) {
+                            final Cms.Config config =
+                                    Cms.parseConfig(fetchImport(a, url), importOrigin(url));
+                            a.ui.post(
+                                    () -> {
+                                        if (activityDead(a)) return;
+                                        try {
+                                            saveConfig(a, config, importOrigin(url));
+                                        } catch (Throwable err) {
+                                            AppLog.w(
+                                                    "SourceController",
+                                                    "内置片源保存失败",
+                                                    err);
+                                        }
+                                        importBuiltinSource(a, index + 1);
+                                    });
+                            return;
+                        }
+                        final List<SubscriptionManager.ImportSpec> specs =
+                                SubscriptionManager.parseImportSpecsStrict(url);
+                        final SubscriptionManager.MergedResult merged =
+                                fetchAndMergeImportSpecs(a, specs, true);
+                        a.ui.post(
+                                () -> {
+                                    if (activityDead(a)) return;
+                                    try {
+                                        saveConfig(a, merged.config, merged.origin);
+                                    } catch (Throwable err) {
+                                        AppLog.w(
+                                                "SourceController",
+                                                "内置片源保存失败",
+                                                err);
+                                    }
+                                    importBuiltinSource(a, index + 1);
+                                });
+                    } catch (Throwable err) {
+                        AppLog.w("SourceController", "内置源导入失败: " + url, err);
+                        a.ui.post(
+                                () -> {
+                                    if (activityDead(a)) return;
+                                    if (index + 1 >= BUILTIN_CONFIG_URLS.length
+                                            && a.config == null) {
+                                        a.toast("内置片源暂时无法连接，可在“导入配置”中重试（地址已预填）");
+                                    }
+                                    importBuiltinSource(a, index + 1);
+                                });
+                    }
+                });
+    }
+
     static String fetchImport(android.content.Context context, String address) throws Exception {
         if (!com.pilipala.emby.CheckedScript.matches(address)) return Cms.fetchImport(address);
         com.pilipala.emby.CheckedScript script = com.pilipala.emby.CheckedScript.read(address);
@@ -1232,7 +1319,11 @@ final class SourceController {
         String existingOrigin = a.prefs.getString(Prefs.ORIGIN, "");
         if (SubscriptionManager.isMergedOrigin(existingOrigin)) existingOrigin = "";
         AddressInput input =
-                new AddressInput(a, "https://…/config.json（支持每行一个，多源自动分组）", existingOrigin, true);
+                new AddressInput(
+                        a,
+                        "https://…/config.json（支持每行一个，多源自动分组）",
+                        existingOrigin.isEmpty() ? builtinConfigText() : existingOrigin,
+                        true);
         LinearLayout container = a.vertical();
         container.addView(input, new LinearLayout.LayoutParams(-1, -2));
         final android.widget.CheckBox appendCheck = new android.widget.CheckBox(a);

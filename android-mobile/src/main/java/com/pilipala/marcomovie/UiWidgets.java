@@ -234,6 +234,8 @@ final class UiWidgets {
         input.setPadding(a.dp(14), a.dp(12), a.dp(14), a.dp(12));
         input.setBackground(MobileTheme.subtleBg(a, 14));
         String savedOrigin = a.prefs.getString(Prefs.ORIGIN, "");
+        if (savedOrigin.isEmpty())
+            savedOrigin = SourceController.builtinConfigText().replace("\n", "; ");
         if (!savedOrigin.isEmpty()) {
             input.setText(savedOrigin);
             input.setSelection(savedOrigin.length());

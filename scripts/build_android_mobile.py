@@ -32,7 +32,7 @@ import io
 MODULE = ROOT / 'android-mobile'
 SRC = MODULE / 'src/main'
 BUILD = MODULE / 'build'
-ABIS = ('armeabi-v7a', 'arm64-v8a')
+ABIS = ('arm64-v8a',)
 
 REQUIRED_PYTHON_DYNLOAD_MODULES = (
     '_ssl.cpython-311.so',
@@ -141,6 +141,7 @@ def verify_mobile_python_apk(apk: Path):
         'armeabi-v7a': (32, 40, False),  # ELF32, EM_ARM
         'arm64-v8a': (64, 183, True),    # ELF64, EM_AARCH64, 16 KB aligned
     }
+    expected_specs = {abi: spec for abi, spec in expected_specs.items() if abi in ABIS}
     readelf = toolchain() / 'bin' / ('llvm-readelf.exe' if os.name == 'nt' else 'llvm-readelf')
     with zipfile.ZipFile(apk) as archive:
         members = archive.namelist()
@@ -337,9 +338,10 @@ def main():
                     packages.append(pkg)
                 has_arm64 = any(n.startswith('jni/arm64-v8a/') and n.endswith('.so') for n in z.namelist())
                 for name in z.namelist():
-                    if name.startswith('jni/armeabi-v7a/') and name.endswith('.so') and has_arm64:
-                        native_files['lib/' + name[4:]] = z.read(name)
-                    if name.startswith('jni/arm64-v8a/') and name.endswith('.so'):
+                    if name.startswith('jni/') and name.endswith('.so'):
+                        abi = name.split('/')[1]
+                        if abi not in ABIS: continue
+                        if abi == 'armeabi-v7a' and not has_arm64: continue
                         native_files['lib/' + name[4:]] = z.read(name)
                     if name.startswith('res/') and not name.endswith('/'):
                         target = (unpack / name).resolve()
@@ -357,6 +359,7 @@ def main():
                     for name in item['native_members']:
                         if not (name.startswith('lib/armeabi-v7a/') or name.startswith('lib/arm64-v8a/')) or not name.endswith('.so'):
                             raise RuntimeError('Unexpected native dependency member')
+                        if name.split('/')[1] not in ABIS: continue
                         native_files[name] = z.read(name)
 
     deadline_files = build_quickjs_deadline(module_dir=MODULE, abis=ABIS)

@@ -1603,6 +1603,10 @@ public final class MainActivity extends Activity {
                 && TvOfficialNotice.shouldShowOnLaunch(MainActivity.this)) {
             TvOfficialNotice.showFirstLaunchDialog(MainActivity.this);
         }
+        if (priorBootCrashes == 0 && !recoveredFromCrash && activeOnboarding == null) {
+            // 无任何片源时后台尝试内置源；若引导页正在显示则等引导结束后再尝试。
+            SourceController.autoImportBuiltinIfEmpty(this);
+        }
     }
 
     static boolean startupHomeReady(
@@ -2982,6 +2986,10 @@ public final class MainActivity extends Activity {
                                         () -> {
                                             if (current != null) {
                                                 restore(current);
+                                            }
+                                            if (!isReplay) {
+                                                SourceController.autoImportBuiltinIfEmpty(
+                                                        MainActivity.this);
                                             }
                                             if (!isReplay
                                                     && !privateMode
