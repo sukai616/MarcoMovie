@@ -28,11 +28,13 @@ final class SourceController {
     /** 内置多仓地址：无配置时自动依次导入，导入对话框也会预填。 */
     static final String[] BUILTIN_CONFIG_URLS = {
         "https://gh-proxy.org/https://raw.githubusercontent.com/wxrjck/-YSC-/refs/heads/main/wx.json",
-        "https://8.163.122.228/ysc"
+        "https://8.163.122.228/ysc",
+        "https://tv.cc0cd.cc.cd",
+        "https://gh-proxy.com/https://raw.githubusercontent.com/noimank/tvbox/main/tvboxmuti.json"
     };
 
     /** 内置订阅源名称，与 BUILTIN_CONFIG_URLS 一一对应。 */
-    static final String[] BUILTIN_CONFIG_NAMES = {"无邪多仓", "鸟叔多仓"};
+    static final String[] BUILTIN_CONFIG_NAMES = {"无邪多仓", "鸟叔多仓", "TV源聚合", "Noimank多仓"};
 
     /** 内置订阅源（按 origin 识别），不可删除。 */
     static boolean isBuiltinOrigin(String origin) {
