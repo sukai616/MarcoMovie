@@ -18,6 +18,27 @@ import org.json.*;
 
 /** Experimental ordinary CSP host. Never unwraps, patches, or bypasses plugin protection. */
 public final class CspEngine implements SourceEngine {
+    /** 枚举插件类字段时，字段类型若引用插件未打包的类（如 XBPQ.z: PushAgent），ART 会抛 LinkageError；宿主自身的反射不能因此让 spider 加载失败。 */
+    static java.lang.reflect.Field[] safeDeclaredFields(Class<?> c) {
+        if (c == null) return new java.lang.reflect.Field[0];
+        try {
+            return c.getDeclaredFields();
+        } catch (LinkageError e) {
+            AppLog.w("CspEngine", "skip fields of " + c.getName() + ": " + e.getMessage());
+            return new java.lang.reflect.Field[0];
+        }
+    }
+
+    static java.lang.reflect.Method[] safeDeclaredMethods(Class<?> c) {
+        if (c == null) return new java.lang.reflect.Method[0];
+        try {
+            return c.getDeclaredMethods();
+        } catch (LinkageError e) {
+            AppLog.w("CspEngine", "skip methods of " + c.getName() + ": " + e.getMessage());
+            return new java.lang.reflect.Method[0];
+        }
+    }
+
     static final int MAX_PLUGIN_BYTES = 64 * 1024 * 1024;
     private static final long MAX_NATIVE_EXTRACT_BYTES = 128L * 1024 * 1024;
     static final Map<String, DexClassLoader> LOADERS =
@@ -523,7 +544,7 @@ public final class CspEngine implements SourceEngine {
                 && cbCl != CspEngine.class.getClassLoader()) {
             out.add(cbCl);
         }
-        for (Field f : cb.getClass().getDeclaredFields()) {
+        for (Field f : CspEngine.safeDeclaredFields(cb.getClass())) {
             try {
                 f.setAccessible(true);
                 Object innerCb = f.get(cb);
@@ -953,7 +974,7 @@ public final class CspEngine implements SourceEngine {
                     } catch (Throwable ignored) {
                     }
                 }
-                for (Field f : initClass.getDeclaredFields()) {
+                for (Field f : CspEngine.safeDeclaredFields(initClass)) {
                     try {
                         if (Modifier.isStatic(f.getModifiers())
                                 && ClassLoader.class.isAssignableFrom(f.getType())) {
@@ -965,7 +986,7 @@ public final class CspEngine implements SourceEngine {
                     }
                 }
                 for (Class<?> dc : initClass.getDeclaredClasses()) {
-                    for (Field f : dc.getDeclaredFields()) {
+                    for (Field f : CspEngine.safeDeclaredFields(dc)) {
                         try {
                             if (Modifier.isStatic(f.getModifiers())) {
                                 f.setAccessible(true);
@@ -973,7 +994,7 @@ public final class CspEngine implements SourceEngine {
                                 if (holder instanceof ClassLoader) {
                                     found.add((ClassLoader) holder);
                                 } else if (holder != null) {
-                                    for (Field hf : holder.getClass().getDeclaredFields()) {
+                                    for (Field hf : CspEngine.safeDeclaredFields(holder.getClass())) {
                                         try {
                                             hf.setAccessible(true);
                                             Object v = hf.get(holder);
@@ -998,7 +1019,7 @@ public final class CspEngine implements SourceEngine {
             for (Class<?> c = spiderInstance.getClass();
                     c != null && c != Object.class;
                     c = c.getSuperclass()) {
-                for (Field f : c.getDeclaredFields()) {
+                for (Field f : CspEngine.safeDeclaredFields(c)) {
                     try {
                         f.setAccessible(true);
                         Object val = f.get(spiderInstance);
@@ -1117,7 +1138,7 @@ public final class CspEngine implements SourceEngine {
         } catch (Throwable ignored) {
         }
         if (instance == null) {
-            for (Field f : initClass.getDeclaredFields()) {
+            for (Field f : CspEngine.safeDeclaredFields(initClass)) {
                 try {
                     if (Modifier.isStatic(f.getModifiers())
                             && initClass.isAssignableFrom(f.getType())) {
@@ -1131,7 +1152,7 @@ public final class CspEngine implements SourceEngine {
         }
         if (instance == null) {
             for (Class<?> inner : initClass.getDeclaredClasses()) {
-                for (Field f : inner.getDeclaredFields()) {
+                for (Field f : CspEngine.safeDeclaredFields(inner)) {
                     try {
                         if (Modifier.isStatic(f.getModifiers())
                                 && initClass.isAssignableFrom(f.getType())) {
@@ -1149,7 +1170,7 @@ public final class CspEngine implements SourceEngine {
         if (instance != null) {
             bindActivityFields(initClass, instance, activity);
         }
-        for (Method m : initClass.getDeclaredMethods()) {
+        for (Method m : CspEngine.safeDeclaredMethods(initClass)) {
             try {
                 Class<?>[] params = m.getParameterTypes();
                 if (params.length == 1
@@ -1170,7 +1191,7 @@ public final class CspEngine implements SourceEngine {
     private static void bindActivityFields(
             Class<?> clazz, Object target, android.app.Activity activity) {
         if (clazz == null || activity == null) return;
-        for (Field f : clazz.getDeclaredFields()) {
+        for (Field f : CspEngine.safeDeclaredFields(clazz)) {
             try {
                 boolean isStatic = Modifier.isStatic(f.getModifiers());
                 if (target == null && !isStatic) continue;
@@ -1240,7 +1261,7 @@ public final class CspEngine implements SourceEngine {
                     continue;
                 } catch (Throwable ignored) {
                 }
-                for (Field f : proxyClass.getDeclaredFields()) {
+                for (Field f : CspEngine.safeDeclaredFields(proxyClass)) {
                     if (Modifier.isStatic(f.getModifiers())
                             && (f.getType() == int.class || f.getType() == Integer.class)
                             && f.getName().toLowerCase(Locale.ROOT).contains("port")) {
@@ -1707,7 +1728,7 @@ public final class CspEngine implements SourceEngine {
             for (Class<?> c = current.getClass();
                     c != null && c != Object.class && c != Spider.class;
                     c = c.getSuperclass()) {
-                for (Field f : c.getDeclaredFields()) {
+                for (Field f : CspEngine.safeDeclaredFields(c)) {
                     if (Modifier.isStatic(f.getModifiers())) continue;
                     try {
                         f.setAccessible(true);

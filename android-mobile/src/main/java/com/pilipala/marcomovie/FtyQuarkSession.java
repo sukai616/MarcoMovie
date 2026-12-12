@@ -57,7 +57,7 @@ final class FtyQuarkSession {
                 return;
             }
             Class<?> cloud = null;
-            for (Field field : pan.getDeclaredFields()) {
+            for (Field field : CspEngine.safeDeclaredFields(pan)) {
                 if (!CLOUD.equals(field.getType().getName())) continue;
                 if (cloud != null) return;
                 cloud = field.getType();
@@ -166,7 +166,7 @@ final class FtyQuarkSession {
     private static Class<?> wrappedPanClass(Class<?> guard, Object wrapper)
             throws IllegalAccessException {
         Class<?> pan = null;
-        for (Field field : guard.getDeclaredFields()) {
+        for (Field field : CspEngine.safeDeclaredFields(guard)) {
             if (Modifier.isStatic(field.getModifiers())
                     || !Spider.class.isAssignableFrom(field.getType())) continue;
             field.setAccessible(true);
