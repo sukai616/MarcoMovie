@@ -93,8 +93,16 @@ public final class MainActivity extends Activity {
     CastScreen activeCastScreen;
     SpiderGatewayServer spiderGateway;
     LiveSession liveSession;
+    final LiveEpgService.Flights liveEpgFlights = new LiveEpgService.Flights();
+    LiveSession restoredLiveLine;
+    TvLiveChannelDrawer preparedLiveDrawer;
+    Runnable pendingLiveOrderSave;
     final Runnable tuneLiveNumber = this::commitLiveNumber;
     Runnable pendingLiveStep;
+    TvLiveOsd liveOsd;
+    TvLiveWatchdog liveWatchdog;
+    final TvLiveInputPolicy.Step liveStepInput = new TvLiveInputPolicy.Step();
+    long liveMenuLongDownTime = -1L;
     LocalProxy localProxy;
     WebResolver webResolver;
     PlaybackControls playbackControls;
@@ -3198,6 +3206,10 @@ public final class MainActivity extends Activity {
         }
         if (current != null && current.player) {
             if (!miniMode && playbackControls != null) {
+                if (liveOsd != null && liveOsd.terminalShowing()) {
+                    leavePlayback();
+                    return;
+                }
                 if (!prepared && playerChrome != null && playerChrome.terminalError) {
                     leavePlayback();
                     return;
@@ -4368,6 +4380,7 @@ public final class MainActivity extends Activity {
     }
 
     void releasePlayer() {
+        preparedLiveDrawer = null;
         if (player == null
                 && playbackControls == null
                 && playerChrome == null
@@ -4519,6 +4532,7 @@ public final class MainActivity extends Activity {
     public void onWindowFocusChanged(boolean focus) {
         super.onWindowFocusChanged(focus);
         if (!focus) {
+            if (liveOsd != null) LiveController.cancelLiveStep(this);
             if (markerHost != null) markerHost.abort();
             if (playerChrome != null) playerChrome.cancelEpisodeHoldSwitch();
             finishSeek(false);
@@ -4633,6 +4647,7 @@ public final class MainActivity extends Activity {
 
     @Override
     protected void onPause() {
+        if (pendingLiveOrderSave != null) pendingLiveOrderSave.run();
         codecWarmupAllowed = false;
         if (playbackControls != null) playbackControls.cancelCommittedSeekPreview();
         startupResumed = false;
