@@ -80,10 +80,50 @@ final class SourceController {
     }
 
     /** 已有配置时：把缺少的内置源补进多仓（不启用、不切换），已存在的改回固定名称。 */
+    /** 同一时刻只允许一轮补齐，避免并发重复导入。 */
+    private static final java.util.concurrent.atomic.AtomicBoolean BUILTIN_ENSURE_RUNNING =
+            new java.util.concurrent.atomic.AtomicBoolean();
+
+    private static volatile long builtinLastEnsureMs;
+    private static volatile int builtinRetryAttempt;
+
+    /** 首装激活首个内置源失败；补齐成功后需要自动启用一个内置源，否则用户看到空片源。 */
+    private static volatile boolean builtinNeedsActivation;
+
+    /**
+     * 回到前台时补齐缺失的内置源（节流 60 秒）。电视端常驻后台、极少冷启动，且启动守卫
+     * 判定异常退出时会跳过冷启动补齐，仅靠冷启动会让临时失败的内置源长期缺失。
+     */
+    static void ensureBuiltinOnResume(final MainActivity a) {
+        if (a == null || a.privateMode) return;
+        a.ui.postDelayed(
+                () -> {
+                    if (activityDead(a) || a.privateMode || a.activeOnboarding != null) return;
+                    if (System.currentTimeMillis() - builtinLastEnsureMs < 60_000L) return;
+                    if (!BUILTIN_IMPORT_STARTED.get()) autoImportBuiltinIfEmpty(a);
+                    else ensureBuiltinSubscriptions(a);
+                },
+                5000);
+    }
+
+    private static void scheduleBuiltinRetry(final MainActivity a) {
+        int attempt = builtinRetryAttempt++;
+        long delay = Math.min(600_000L, 30_000L << Math.min(attempt, 5));
+        a.ui.postDelayed(
+                () -> {
+                    if (!activityDead(a) && !a.privateMode) ensureBuiltinSubscriptions(a);
+                },
+                delay);
+    }
+
     static void ensureBuiltinSubscriptions(final MainActivity a) {
         if (a == null || a.multiSourceStore == null || a.configStore == null) return;
+        if (!BUILTIN_ENSURE_RUNNING.compareAndSet(false, true)) return;
+        builtinLastEnsureMs = System.currentTimeMillis();
         a.worker.execute(
                 () -> {
+                  boolean failed = false;
+                  try {
                     ConfigLibrary lib = new ConfigLibrary(a.configStore.directory);
                     for (int i = 0; i < BUILTIN_CONFIG_URLS.length; i++) {
                         String url = BUILTIN_CONFIG_URLS[i], name = BUILTIN_CONFIG_NAMES[i];
@@ -102,9 +142,51 @@ final class SourceController {
                             a.multiSourceStore.registerSubscription(
                                     lib, c.raw, url, name, false, System.currentTimeMillis());
                         } catch (Throwable err) {
+                            failed = true;
                             AppLog.w("SourceController", "内置源补齐失败: " + url, err);
                         }
                     }
+                    if (builtinNeedsActivation) {
+                        TvMultiSourceStore.State st = a.multiSourceStore.readState();
+                        boolean anyEnabled = false;
+                        for (TvMultiSourceStore.SubscriptionRecord r : st.subscriptions)
+                            if (r.enabled) anyEnabled = true;
+                        String pickId = null;
+                        if (!anyEnabled) {
+                            for (String u : BUILTIN_CONFIG_URLS) {
+                                TvMultiSourceStore.SubscriptionRecord r = st.findByOrigin(u);
+                                if (r != null) { pickId = r.id; break; }
+                            }
+                        }
+                        if (anyEnabled) {
+                            builtinNeedsActivation = false;
+                        } else if (pickId != null) {
+                            a.multiSourceStore.setSubscriptionEnabled(pickId, true);
+                            builtinNeedsActivation = false;
+                            final TvMultiSourceStore.EffectiveBuild built =
+                                    a.multiSourceStore.buildEffectiveConfig(
+                                            lib,
+                                            a.prefs.getString(Prefs.PREFERRED_SITE, ""),
+                                            (cfg, s) -> available(a, cfg, s));
+                            a.ui.post(
+                                    () -> {
+                                        if (activityDead(a)) return;
+                                        a.applyMultiSourceEffectiveBuild(
+                                                built, false, 0, 0, "内置片源已恢复");
+                                    });
+                        }
+                    }
+                  } catch (Throwable err) {
+                    failed = true;
+                    AppLog.w("SourceController", "内置源补齐异常", err);
+                  } finally {
+                    BUILTIN_ENSURE_RUNNING.set(false);
+                  }
+                  if (failed) {
+                      a.ui.post(() -> scheduleBuiltinRetry(a));
+                  } else {
+                      builtinRetryAttempt = 0;
+                  }
                 });
     }
 
@@ -217,6 +299,7 @@ final class SourceController {
                                     importBuiltinSource(a, index + 1);
                                 });
                     } catch (Throwable err) {
+                        if (index == 0) builtinNeedsActivation = true;
                         AppLog.w("SourceController", "内置源导入失败: " + url, err);
                         a.ui.post(
                                 () -> {

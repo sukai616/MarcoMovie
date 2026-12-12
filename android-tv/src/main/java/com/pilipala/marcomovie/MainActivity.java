@@ -4615,6 +4615,7 @@ public final class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        SourceController.ensureBuiltinOnResume(this);
         activeActivity = this;
         foreground = true;
         startupResumed = true;

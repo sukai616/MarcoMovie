@@ -103,9 +103,51 @@ final class SourceController {
      * 逐个确保内置源存在于订阅库（各自独立、使用固定名称）。activate=true 时第一个成功的
      * 内置源会成为当前配置；其余只写入订阅库，不切换用户当前片源。
      */
+    /** 一轮内置源补齐是否在进行中、是否有失败项，用于防并发与退避重试。 */
+    private static final java.util.concurrent.atomic.AtomicBoolean BUILTIN_CHAIN_RUNNING =
+            new java.util.concurrent.atomic.AtomicBoolean();
+
+    private static volatile boolean builtinChainFailed;
+    private static volatile long builtinLastEnsureMs;
+    private static volatile int builtinRetryAttempt;
+
+    /** 回到前台时补齐缺失的内置源（节流 60 秒），不只依赖冷启动，也不受启动守卫影响。 */
+    static void ensureBuiltinOnResume(final MainActivity a) {
+        if (a == null || a.privateMode) return;
+        a.ui.postDelayed(
+                () -> {
+                    if (activityDead(a) || a.privateMode || a.activeOnboarding != null) return;
+                    if (BUILTIN_CHAIN_RUNNING.get()) return;
+                    if (System.currentTimeMillis() - builtinLastEnsureMs < 60_000L) return;
+                    if (!BUILTIN_IMPORT_STARTED.get()) autoImportBuiltinIfEmpty(a);
+                    else importBuiltinSource(a, 0, a.config == null);
+                },
+                5000);
+    }
+
     private static void importBuiltinSource(
             final MainActivity a, final int index, final boolean activate) {
-        if (index >= BUILTIN_CONFIG_URLS.length) return;
+        if (index == 0) {
+            if (!BUILTIN_CHAIN_RUNNING.compareAndSet(false, true)) return;
+            builtinChainFailed = false;
+            builtinLastEnsureMs = System.currentTimeMillis();
+        }
+        if (index >= BUILTIN_CONFIG_URLS.length) {
+            BUILTIN_CHAIN_RUNNING.set(false);
+            if (builtinChainFailed) {
+                int attempt = builtinRetryAttempt++;
+                long delay = Math.min(600_000L, 30_000L << Math.min(attempt, 5));
+                a.ui.postDelayed(
+                        () -> {
+                            if (!activityDead(a) && !a.privateMode)
+                                importBuiltinSource(a, 0, a.config == null);
+                        },
+                        delay);
+            } else {
+                builtinRetryAttempt = 0;
+            }
+            return;
+        }
         final String url = BUILTIN_CONFIG_URLS[index];
         final String name = BUILTIN_CONFIG_NAMES[index];
         a.worker.execute(
@@ -141,6 +183,7 @@ final class SourceController {
                                     importBuiltinSource(a, index + 1, false);
                                 });
                     } catch (Throwable err) {
+                        builtinChainFailed = true;
                         AppLog.w("SourceController", "内置源导入失败: " + url, err);
                         a.ui.post(
                                 () -> {
