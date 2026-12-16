@@ -50,7 +50,7 @@ final class TvV17MineScreen {
             a.body.setPadding(a.dp(48), a.dp(22), a.dp(48), a.dp(40));
         }
 
-        List<WatchHistory.Entry> history = a.watchHistory();
+        List<WatchHistory.Entry> history = a.displayWatchHistory();
         boolean historyCorrupted =
                 WatchHistory.isCorrupted()
                         || a.prefs.getBoolean(WatchHistory.CORRUPTED_PREF, false);
@@ -233,7 +233,8 @@ final class TvV17MineScreen {
         for (int i = 0; i < tiles.length; i++) {
             final View tile = tiles[i];
             tile.setId(View.generateViewId());
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(minimum, height);
+            tile.setMinimumHeight(height);
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(minimum, -2);
             if (i + 1 < tiles.length) lp.rightMargin = gap;
             row.addView(tile, lp);
         }

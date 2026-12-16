@@ -192,6 +192,24 @@ public final class MobileArtworkClearLogoChecks {
         check(
                 !thinRes.accepted && "bad_aspect_ratio".equals(thinRes.reason),
                 "QA 10: distorted ultra-thin strip (ar > 10) rejected as bad_aspect_ratio");
+
+        // 11. Tightly-cropped w500 official Chinese logo (e.g. 《我的有罪之人》 500x76) whose
+        // outer strokes touch both bottom corners while keeping a clearly transparent border
+        // (>= 65%) must be accepted in authoritative mode (strict=false) and rejected in strict.
+        int[] tightCn = makeClearLogoBuffer(500, 76, 8, 8, 484, 60, 0xFFFFFFFF);
+        // Touch bottom-left and bottom-right corner patches with character strokes
+        fillRect(tightCn, 500, 76, 0, 72, 6, 76, 0xFFFFFFFF);
+        fillRect(tightCn, 500, 76, 494, 72, 500, 76, 0xFFFFFFFF);
+        MobileClearLogoAudit.AuditResult tightStrict =
+                MobileClearLogoAudit.inspectPixels(tightCn, 500, 76, true);
+        MobileClearLogoAudit.AuditResult tightAuth =
+                MobileClearLogoAudit.inspectPixels(tightCn, 500, 76, false);
+        check(
+                !tightStrict.accepted
+                        && "opaque_corners".equals(tightStrict.reason)
+                        && tightAuth.accepted
+                        && tightAuth.borderTransparentRatio >= 0.65f,
+                "QA 11: tightly-cropped 500x76 Chinese ClearLogo with 2 stroke-touched bottom corners accepted in authoritative mode");
     }
 
     private static void testOpticalClassificationAndTransforms() {
@@ -327,6 +345,168 @@ public final class MobileArtworkClearLogoChecks {
                 MobileClearLogoAudit.scoreTmdbLogoCandidate(
                         "zh", "CN", "/p_cn.png", 600, 200, 5.0, true, "zh-TW");
         check(prefTw > prefCn, "Lang 5: preferredLang=zh-TW ranks zh-TW above zh-CN");
+
+        // Simplified Mainland (zh-CN) strictly beats Singapore (zh-SG) > Traditional (zh-TW/zh-HK)
+        // even when Traditional has higher voteAvg and better aspect ratio, and double-region
+        // tags ("zh-CN" + "CN") still receive the exact preferredLang boost.
+        int cnWideNoVotes =
+                MobileClearLogoAudit.scoreTmdbLogoCandidate(
+                        "zh-CN", "CN", "/tcw6rQ33n0wmwPKRO462o3rfkGt.png", 1964, 298, 0.0, false, "zh-CN");
+        int cnInlineOnly =
+                MobileClearLogoAudit.scoreTmdbLogoCandidate(
+                        "zh-CN", "", "/tcw6rQ33n0wmwPKRO462o3rfkGt.png", 1964, 298, 0.0, false, "zh-CN");
+        int sgIdeal =
+                MobileClearLogoAudit.scoreTmdbLogoCandidate(
+                        "zh", "SG", "/sg.png", 1000, 300, 9.5, false, "zh-CN");
+        int twIdeal =
+                MobileClearLogoAudit.scoreTmdbLogoCandidate(
+                        "zh", "TW", "/oa2fEu1sOMqVQDeu2ewIsvs7ytf.png", 2200, 581, 9.5, false, "zh-CN");
+        int hkIdeal =
+                MobileClearLogoAudit.scoreTmdbLogoCandidate(
+                        "zh", "HK", "/hk.png", 1000, 300, 9.5, false, "zh-CN");
+        check(
+                cnWideNoVotes == cnInlineOnly
+                        && cnWideNoVotes > sgIdeal
+                        && sgIdeal > twIdeal
+                        && twIdeal >= hkIdeal - 100
+                        && cnWideNoVotes > twIdeal + 2000,
+                "Lang 6: zh-CN strictly beats zh-SG > zh-TW/zh-HK regardless of vote/aspect tie-breakers");
+    }
+
+    private static void testPublicGalleryRegionDisambiguation() throws Exception {
+        // 1. Parse current 2026 TMDB gallery HTML (<li data-image-kind="title_logo" data-language="zh-TW/zh-CN">)
+        // plus legacy <input data-kind="title_logo" data-region="CN">, while rejecting spoofed hosts & .jpg.
+        String sampleHtml =
+                "<section class='user_images'><div class='results'><ul class='images logos'>"
+                        + "<li data-image-kind='title_logo' data-language='zh-TW' data-image-width='2200' data-image-height='581' "
+                        + "data-image-url='https://image.tmdb.org/t/p/original/oa2fEu1sOMqVQDeu2ewIsvs7ytf.png'></li>"
+                        + "<li data-image-kind='title_logo' data-language='zh-CN' data-image-width='1964' data-image-height='298' "
+                        + "data-image-url='https://image.tmdb.org/t/p/original/tcw6rQ33n0wmwPKRO462o3rfkGt.png'></li>"
+                        + "<li><div class='image_content'><a class='image' href='https://image.tmdb.org/t/p/original/legacy_sg.png'></a></div>"
+                        + "<input data-kind='title_logo' data-language='zh' data-region='SG'></li>"
+                        + "<li data-image-kind='title_logo' data-language='zh-CN' data-image-url='https://image.tmdb.org.fixture.invalid/t/p/original/spoof.png'></li>"
+                        + "<li data-image-kind='title_logo' data-language='zh-CN' data-image-url='https://image.tmdb.org/t/p/original/opaque.jpg'></li>"
+                        + "</ul></div></section>";
+        org.json.JSONArray parsed = TmdbService.parsePublicLogoGalleryHtml(sampleHtml, "");
+        check(
+                parsed.length() == 3
+                        && "/oa2fEu1sOMqVQDeu2ewIsvs7ytf.png".equals(parsed.getJSONObject(0).getString("file_path"))
+                        && "TW".equals(parsed.getJSONObject(0).getString("iso_3166_1"))
+                        && "/tcw6rQ33n0wmwPKRO462o3rfkGt.png".equals(parsed.getJSONObject(1).getString("file_path"))
+                        && "CN".equals(parsed.getJSONObject(1).getString("iso_3166_1"))
+                        && "/legacy_sg.png".equals(parsed.getJSONObject(2).getString("file_path"))
+                        && "SG".equals(parsed.getJSONObject(2).getString("iso_3166_1")),
+                "Gallery 1: parses 2026 & legacy TMDB gallery region tags and rejects spoofed hosts / .jpg");
+
+        // 2. End-to-end 《我的有罪之人》 (tv/303745) scenario: TMDB v3 /images returns both logos as bare "zh"
+        // without iso_3166_1. Before disambiguation TW wins on aspect ratio; after merge CN wins #1.
+        org.json.JSONArray apiLogos =
+                new org.json.JSONArray()
+                        .put(
+                                new org.json.JSONObject()
+                                        .put("file_path", "/oa2fEu1sOMqVQDeu2ewIsvs7ytf.png")
+                                        .put("iso_639_1", "zh")
+                                        .put("width", 2200)
+                                        .put("height", 581)
+                                        .put("vote_average", 5.0))
+                        .put(
+                                new org.json.JSONObject()
+                                        .put("file_path", "/tcw6rQ33n0wmwPKRO462o3rfkGt.png")
+                                        .put("iso_639_1", "zh")
+                                        .put("width", 1964)
+                                        .put("height", 298)
+                                        .put("vote_average", 0.0));
+        check(
+                MobileClearLogoResolver.needsChineseRegionDisambiguation(apiLogos, "zh-CN"),
+                "Gallery 2a: detects unregionalized multi-Chinese TMDB v3 logo list");
+
+        org.json.JSONArray merged =
+                MobileClearLogoResolver.mergeGalleryLocaleMetadata(apiLogos, parsed);
+        check(
+                !MobileClearLogoResolver.needsChineseRegionDisambiguation(merged, "zh-CN"),
+                "Gallery 2b: skips extra lookup once CN region tag is present");
+
+        java.util.List<MobileClearLogoResolver.LogoCandidate> ranked =
+                MobileClearLogoResolver.rankTmdbLogos(merged, false, "zh-CN");
+        check(
+                ranked.size() == 3
+                        && "/tcw6rQ33n0wmwPKRO462o3rfkGt.png".equals(ranked.get(0).filePath)
+                        && "/legacy_sg.png".equals(ranked.get(1).filePath)
+                        && "/oa2fEu1sOMqVQDeu2ewIsvs7ytf.png".equals(ranked.get(2).filePath),
+                "Gallery 2c: 《我的有罪之人》 zh-CN ranks #1 > zh-SG #2 > Taiwan zh-TW 《偽裝戀愛》 #3");
+
+        // 3. Paginated regional fallback (image_region=CN) & cross-host redirect block
+        final java.util.List<String> requestedUrls = new java.util.ArrayList<>();
+        final String page1TwOnly =
+                "<section class='user_images'><div class='results'><ul class='images logos'>"
+                        + "<li data-image-kind='title_logo' data-language='zh-TW' data-image-url='https://image.tmdb.org/t/p/original/tw_only.png'></li>"
+                        + "</ul></div></section>"
+                        + "<a href='/tv/303745/images/logos?language=zh-CN&amp;image_language=zh&amp;image_region=CN'>中国</a>";
+        final String pageCn =
+                "<section class='user_images'><div class='results'><ul class='images logos'>"
+                        + "<li data-image-kind='title_logo' data-language='zh' data-image-url='https://image.tmdb.org/t/p/original/cn_paginated.png'></li>"
+                        + "</ul></div></section>";
+        okhttp3.OkHttpClient mockClient =
+                new okhttp3.OkHttpClient.Builder()
+                        .addInterceptor(
+                                chain -> {
+                                    okhttp3.Request req = chain.request();
+                                    requestedUrls.add(req.url().toString());
+                                    String body =
+                                            "CN".equals(req.url().queryParameter("image_region"))
+                                                    ? pageCn
+                                                    : page1TwOnly;
+                                    return new okhttp3.Response.Builder()
+                                            .request(req)
+                                            .protocol(okhttp3.Protocol.HTTP_1_1)
+                                            .code(200)
+                                            .message("OK")
+                                            .body(
+                                                    okhttp3.ResponseBody.create(
+                                                            okhttp3.MediaType.parse("text/html"),
+                                                            body))
+                                            .build();
+                                })
+                        .build();
+        org.json.JSONArray paginated =
+                TmdbService.fetchPublicLogoLocaleMetadataSync(mockClient, 303745, true, "zh-CN");
+        check(
+                requestedUrls.size() == 2
+                        && paginated != null
+                        && paginated.length() == 2
+                        && "/cn_paginated.png".equals(paginated.getJSONObject(1).getString("file_path"))
+                        && "CN".equals(paginated.getJSONObject(1).getString("iso_3166_1")),
+                "Gallery 3a: paginated gallery fetches image_region=CN and recovers Simplified logo");
+
+        final java.util.List<String> redirReqs = new java.util.ArrayList<>();
+        okhttp3.OkHttpClient redirClient =
+                new okhttp3.OkHttpClient.Builder()
+                        .addInterceptor(
+                                chain -> {
+                                    okhttp3.Request req = chain.request();
+                                    redirReqs.add(req.url().toString());
+                                    return new okhttp3.Response.Builder()
+                                            .request(req)
+                                            .protocol(okhttp3.Protocol.HTTP_1_1)
+                                            .code(302)
+                                            .message("Found")
+                                            .header("Location", "https://fixture.invalid/evil")
+                                            .body(
+                                                    okhttp3.ResponseBody.create(
+                                                            okhttp3.MediaType.parse("text/plain"),
+                                                            ""))
+                                            .build();
+                                })
+                        .build();
+        boolean blockedCrossHost = false;
+        try {
+            TmdbService.fetchPublicLogoLocaleMetadataSync(redirClient, 303745, true, "zh-CN");
+        } catch (IOException expected) {
+            blockedCrossHost = true;
+        }
+        check(
+                blockedCrossHost && redirReqs.size() == 1,
+                "Gallery 3b: cross-host redirect from TMDB gallery is strictly blocked");
     }
 
     private static void testIdentityWorkMatching() {
@@ -625,6 +805,33 @@ public final class MobileArtworkClearLogoChecks {
             server.stop(0);
         }
 
+        MobileDetailScreen.ArtworkBinding binding = new MobileDetailScreen.ArtworkBinding();
+        binding.begin(1, true);
+        check(
+                binding.previewGeneration() == 1
+                        && binding.accept(1, true)
+                        && binding.previewGeneration() < 0
+                        && !binding.accept(1, false),
+                "A portrait preview cannot cancel or overwrite the landscape response");
+        binding.begin(2, false);
+        check(
+                !binding.accept(1, true)
+                        && binding.previewGeneration() == 2
+                        && binding.accept(2, false),
+                "Rotation to compact rejects stale backdrop callbacks");
+        binding.begin(3, true);
+        check(
+                binding.accept(3, false) && binding.previewGeneration() == 3,
+                "Missing backdrop allows portrait fallback and subsequent HD preview");
+        MobileHeroArtworkResolver.HeroArtRequest before =
+                new MobileHeroArtworkResolver.HeroArtRequest(
+                        42, "tv", "Show", "2026", "poster", "", true, false, 800, 450);
+        MobileHeroArtworkResolver.HeroArtRequest after =
+                new MobileHeroArtworkResolver.HeroArtRequest(
+                        42, "tv", "Show", "2026", "poster", "wide", true, false, 800, 450);
+        check(
+                !before.cacheKey().equals(after.cacheKey()),
+                "Late explicit backdrop bypasses poster-only cache");
         String[] newFiles = {
             "android-mobile/src/main/java/com/pilipala/marcomovie/MobileClearLogoAudit.java",
             "android-mobile/src/main/java/com/pilipala/marcomovie/MobileClearLogoResolver.java",
@@ -666,15 +873,154 @@ public final class MobileArtworkClearLogoChecks {
                 "Hygiene: MobileArtisticTitleView always maintains screen-reader accessibility");
     }
 
+    private static void testPostureAwareHdArtworkSwitching() {
+        // Orientation auto-switching across phone, wide foldable, big foldable, and tablet
+        check(
+                !MobileHeroArtworkResolver.shouldPreferLandscapeForSlot(false, 1080, 1920)
+                        && !MobileHeroArtworkResolver.shouldPreferLandscapeForSlot(false, 1320, 1750)
+                        && MobileHeroArtworkResolver.shouldPreferLandscapeForSlot(false, 2120, 1180)
+                        && !MobileHeroArtworkResolver.shouldPreferLandscapeForSlot(true, 1020, 1500)
+                        && MobileHeroArtworkResolver.shouldPreferLandscapeForSlot(false, 1600, 1120)
+                        && MobileHeroArtworkResolver.shouldPreferLandscapeForSlot(true, 2360, 1040),
+                "Immersive Hero switches portrait/landscape artwork by live rendered slot geometry");
+
+        // Dynamic TMDB HD tier selection matched to physical slot size & RAM budget
+        check(
+                "original".equals(MobileHeroArtworkResolver.selectTmdbBackdropSize(2360, false))
+                        && "w1280".equals(MobileHeroArtworkResolver.selectTmdbBackdropSize(1280, false))
+                        && "w780".equals(MobileHeroArtworkResolver.selectTmdbBackdropSize(720, false))
+                        && "w780".equals(MobileHeroArtworkResolver.selectTmdbBackdropSize(2360, true))
+                        && "original".equals(MobileHeroArtworkResolver.selectTmdbPosterSize(1080, 1620, false))
+                        && "w780".equals(MobileHeroArtworkResolver.selectTmdbPosterSize(640, 960, false))
+                        && "w500".equals(MobileHeroArtworkResolver.selectTmdbPosterSize(400, 600, false))
+                        && "w500".equals(MobileHeroArtworkResolver.selectTmdbPosterSize(1080, 1620, true)),
+                "TMDB HD backdrop & poster size tiers scale cleanly from w500/w780 to w1280/original");
+
+        // Direct URL upgrading for tablets, foldables, and phones
+        String bdUrl = "https://image.tmdb.org/t/p/w780/backdrop_demo.jpg";
+        String psUrl = "https://image.tmdb.org/t/p/w500/poster_demo.jpg";
+        check(
+                "https://image.tmdb.org/t/p/original/backdrop_demo.jpg"
+                                .equals(
+                                        MobileHeroArtworkResolver.upgradeUrlForHeroSlot(
+                                                bdUrl, true, 2360, 1040, false))
+                        && "https://image.tmdb.org/t/p/w1280/backdrop_demo.jpg"
+                                .equals(
+                                        MobileHeroArtworkResolver.upgradeUrlForHeroSlot(
+                                                bdUrl, true, 1280, 720, false))
+                        && "https://image.tmdb.org/t/p/original/poster_demo.jpg"
+                                .equals(
+                                        MobileHeroArtworkResolver.upgradeUrlForHeroSlot(
+                                                psUrl, false, 1320, 1750, false))
+                        && "https://image.tmdb.org/t/p/w780/poster_demo.jpg"
+                                .equals(
+                                        MobileHeroArtworkResolver.upgradeUrlForHeroSlot(
+                                                psUrl, false, 600, 900, false)),
+                "upgradeUrlForHeroSlot upgrades direct TMDB backdrop/poster URLs to exact device HD tier");
+
+        // Fold/unfold/rotate cache keys stay cleanly isolated by orientation & slot size bucket
+        MobileHeroArtworkResolver.HeroArtRequest phonePort =
+                new MobileHeroArtworkResolver.HeroArtRequest(
+                        550, "movie", "Fight Club", "1999", psUrl, bdUrl, false, false, 1080, 1620);
+        MobileHeroArtworkResolver.HeroArtRequest tabletLand =
+                new MobileHeroArtworkResolver.HeroArtRequest(
+                        550, "movie", "Fight Club", "1999", psUrl, bdUrl, true, false, 2360, 1040);
+        check(
+                !phonePort.cacheKey().equals(tabletLand.cacheKey()),
+                "Fold/unfold & rotation produce separate portrait/landscape HD cache buckets");
+    }
+
+    private static void testTabletDetailBackdropAntiBlurGuard(Path root) throws Exception {
+        // 1. Resolution-monotone artwork replacement gate blocks every sharp->blurry regression
+        check(
+                MobileImmersiveBackdropView.shouldAcceptArtworkReplacement(
+                                0, 0, false, 320, 480, false, true, 2560)
+                        && MobileImmersiveBackdropView.shouldAcceptArtworkReplacement(
+                                320, 480, false, 1000, 1500, false, true, 2560)
+                        && !MobileImmersiveBackdropView.shouldAcceptArtworkReplacement(
+                                1000, 1500, false, 240, 360, false, true, 2560)
+                        && !MobileImmersiveBackdropView.shouldAcceptArtworkReplacement(
+                                1000, 1500, false, 320, 480, false, true, 2560)
+                        && !MobileImmersiveBackdropView.shouldAcceptArtworkReplacement(
+                                1000, 1500, false, 780, 439, true, true, 2560)
+                        && MobileImmersiveBackdropView.shouldAcceptArtworkReplacement(
+                                1000, 1500, false, 1920, 1080, true, true, 2560)
+                        && !MobileImmersiveBackdropView.shouldAcceptArtworkReplacement(
+                                1920, 1080, true, 1000, 1500, false, true, 2560)
+                        && !MobileImmersiveBackdropView.shouldAcceptArtworkReplacement(
+                                2560, 1440, true, 1280, 720, true, true, 2560)
+                        && MobileImmersiveBackdropView.shouldAcceptArtworkReplacement(
+                                1280, 720, true, 2560, 1440, true, true, 2560)
+                        && MobileImmersiveBackdropView.shouldAcceptArtworkReplacement(
+                                1920, 1080, true, 1000, 1500, false, false, 1080),
+                "Tablet Detail backdrop replacement guard blocks low-res CMS fallback, cached grid preview, and stretched w780 landscape downgrades");
+
+        // 2. Decode plan keeps 2.6K-4K tablet backdrops sharp (no power-of-2 halving of 2800x1575 to 1400x787)
+        MobileHeroArtworkResolver.DecodePlan plan2800 =
+                MobileHeroArtworkResolver.computeDecodePlan(2800, 1575, 2880, 1000, false);
+        MobileHeroArtworkResolver.DecodePlan plan4k =
+                MobileHeroArtworkResolver.computeDecodePlan(3840, 2160, 2880, 1000, false);
+        MobileHeroArtworkResolver.DecodePlan plan1080 =
+                MobileHeroArtworkResolver.computeDecodePlan(1920, 1080, 2560, 960, false);
+        MobileHeroArtworkResolver.DecodePlan planLowRam =
+                MobileHeroArtworkResolver.computeDecodePlan(3840, 2160, 2560, 960, true);
+        check(
+                plan2800.sampleSize == 1
+                        && plan2800.targetWidth == 2560
+                        && plan2800.targetHeight >= 1430
+                        && plan4k.sampleSize == 1
+                        && plan4k.targetWidth == 2560
+                        && plan4k.targetHeight == 1440
+                        && plan1080.sampleSize == 1
+                        && plan1080.targetWidth == 1920
+                        && plan1080.targetHeight == 1080
+                        && planLowRam.targetWidth <= 1440
+                        && (long) planLowRam.targetWidth * planLowRam.targetHeight <= 921_600L,
+                "Tablet Hero decode plan preserves crisp 2560x1440 detail without halving 2.8K/4K artwork while capping low-RAM");
+
+        // 3. Landscape sharpness threshold rejects small thumbnails on wide tablets
+        check(
+                !MobileHeroArtworkResolver.isCrispLandscapeForSlot(780, 439, 2560)
+                        && !MobileHeroArtworkResolver.isCrispLandscapeForSlot(480, 270, 1280)
+                        && MobileHeroArtworkResolver.isCrispLandscapeForSlot(1280, 720, 2560)
+                        && MobileHeroArtworkResolver.isCrispLandscapeForSlot(1920, 1080, 2560)
+                        && !MobileHeroArtworkResolver.isCrispLandscapeForSlot(1000, 1500, 2560),
+                "isCrispLandscapeForSlot prevents small landscape thumbnails from being stretched across wide tablets");
+
+        // 4. Static wiring in MobileDetailScreen & MobileHeroArtworkResolver
+        String detailSrc =
+                new String(
+                        Files.readAllBytes(
+                                root.resolve(
+                                        "android-mobile/src/main/java/com/pilipala/marcomovie/MobileDetailScreen.java")),
+                        StandardCharsets.UTF_8);
+        String resolverSrc =
+                new String(
+                        Files.readAllBytes(
+                                root.resolve(
+                                        "android-mobile/src/main/java/com/pilipala/marcomovie/MobileHeroArtworkResolver.java")),
+                        StandardCharsets.UTF_8);
+        check(
+                detailSrc.contains("immersiveBackdrop.canAcceptArtwork(")
+                        && detailSrc.contains(
+                                "wideTablet && immersiveBackdrop != null ? View.GONE : View.VISIBLE")
+                        && resolverSrc.contains("isCrispLandscapeForSlot(")
+                        && resolverSrc.contains("sourceTag = \"tmdb_portrait_fallback\""),
+                "MobileDetailScreen & MobileHeroArtworkResolver enforce anti-blur guard, TMDB portrait fallback upgrade, and hide blurred PortraitBackdropView on tablets");
+    }
+
     public static void main(String[] args) throws Exception {
         Path root = args.length > 0 ? Paths.get(args[0]) : Paths.get(".");
         testPixelQaAndTrimming();
         testOpticalClassificationAndTransforms();
         testLanguageOriginAndCandidateScoring();
+        testPublicGalleryRegionDisambiguation();
         testIdentityWorkMatching();
         testWarmCacheZeroNetworkAndStaleTokens();
         testBackdropClearanceAndHeroPalette();
         testTmdbCompatAndStaticGuardrails(root);
+        testPostureAwareHdArtworkSwitching();
+        testTabletDetailBackdropAntiBlurGuard(root);
         System.out.println("ALL PASSED (" + passed + " checks)");
     }
 }

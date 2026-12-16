@@ -39,7 +39,9 @@ import java.util.List;
 final class CatalogScreen {
     private CatalogScreen() {}
 
-    /** Modern 10-foot Chinese page header replacing legacy ASCII eyebrows and 82x32dp back buttons. */
+    /**
+     * Modern 10-foot Chinese page header replacing legacy ASCII eyebrows and 82x32dp back buttons.
+     */
     private static void addModernHeader(
             MainActivity a, String titleText, String metaText, View... actions) {
         LinearLayout header = a.row();
@@ -52,13 +54,14 @@ final class CatalogScreen {
         heading.setTypeface(null, Typeface.BOLD);
         heading.setSingleLine(true);
         heading.setEllipsize(TextUtils.TruncateAt.END);
-        header.addView(heading, new LinearLayout.LayoutParams(-2, -2));
+        header.addView(heading, new LinearLayout.LayoutParams(0, -2, 1f));
 
         if (metaText != null && !metaText.trim().isEmpty()) {
             TextView pill = a.text(metaText.trim(), 12, 0xccebebf5);
             pill.setTypeface(null, Typeface.BOLD);
             pill.setSingleLine(true);
             pill.setEllipsize(TextUtils.TruncateAt.END);
+            pill.setMaxWidth(Math.round(a.windowWidth() * 0.24f));
             pill.setPadding(a.dp(12), a.dp(5), a.dp(12), a.dp(5));
             pill.setBackground(TvV17Surface.rounded(0x22ffffff, a.dp(999), 0, 0));
             LinearLayout.LayoutParams pillLp = new LinearLayout.LayoutParams(-2, -2);
@@ -66,12 +69,10 @@ final class CatalogScreen {
             header.addView(pill, pillLp);
         }
 
-        header.addView(new View(a), new LinearLayout.LayoutParams(0, 1, 1f));
-
         if (actions != null) {
             for (View act : actions) {
                 if (act == null) continue;
-                LinearLayout.LayoutParams alp = new LinearLayout.LayoutParams(-2, a.dp(38));
+                LinearLayout.LayoutParams alp = new LinearLayout.LayoutParams(-2, -2);
                 alp.leftMargin = a.dp(10);
                 header.addView(act, alp);
             }
@@ -83,8 +84,8 @@ final class CatalogScreen {
     private static Button buildHeaderPill(
             MainActivity a, String label, String tag, Runnable onClick) {
         Button b = a.navButton(label, tag, onClick);
-        b.setMinimumHeight(a.dp(38));
-        b.setMinHeight(a.dp(38));
+        b.setMinimumHeight(a.dp(44));
+        b.setMinHeight(a.dp(44));
         b.setPadding(a.dp(16), 0, a.dp(16), 0);
         return b;
     }
@@ -216,6 +217,30 @@ final class CatalogScreen {
                 });
     }
 
+    static Cms.Video probeEmptyFolderDetail(
+            SourceEngine selected, String folderId, String fallbackTitle) {
+        if (selected == null || folderId == null || folderId.trim().isEmpty()) return null;
+        try {
+            String raw = selected.detail(folderId.trim());
+            if (raw == null || raw.trim().isEmpty()) return null;
+            Cms.Listing det = Cms.listing(raw);
+            if (det == null || det.videos.isEmpty()) return null;
+            Cms.Video v = det.videos.get(0);
+            if (v == null || v.lines == null || v.lines.isEmpty()) return null;
+            if (v.id == null || v.id.trim().isEmpty()) v.id = folderId.trim();
+            if ((v.title == null || v.title.trim().isEmpty())
+                    && fallbackTitle != null
+                    && !fallbackTitle.trim().isEmpty()) {
+                v.title = fallbackTitle.trim();
+            }
+            // Clear folder tag so MainActivity.redirectListing never loops back to videos().
+            v.tag = "";
+            return v;
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
     static void videos(
             MainActivity a, Cms.Site s, String cat, String title, int page, String search) {
         if (a.isTvDevice()) {
@@ -233,13 +258,46 @@ final class CatalogScreen {
                 "正在读取影片…",
                 () -> {
                     SourceEngine selected = a.engine(s);
-                    return Cms.listing(
-                            search != null
-                                    ? selected.search(search, page)
-                                    : selected.category(cat, page));
+                    Cms.Listing listing = null;
+                    Exception categoryErr = null;
+                    try {
+                        listing =
+                                Cms.listing(
+                                        search != null
+                                                ? selected.search(search, page)
+                                                : selected.category(cat, page));
+                    } catch (Exception err) {
+                        if (search != null || page != 1 || cat == null || cat.trim().isEmpty()) {
+                            throw err;
+                        }
+                        categoryErr = err;
+                    }
+                    // Some search results (e.g. 片库|4K) tag playable items as vod_tag="folder"
+                    // whose category() returns empty or throws while detail() holds the real lines.
+                    if (search == null
+                            && page == 1
+                            && (listing == null || listing.videos.isEmpty())
+                            && cat != null
+                            && !cat.trim().isEmpty()) {
+                        Cms.Video detailFallback = probeEmptyFolderDetail(selected, cat, title);
+                        if (detailFallback != null) {
+                            return new Object[] {listing, detailFallback};
+                        }
+                    }
+                    if (categoryErr != null) throw categoryErr;
+                    return new Object[] {listing, null};
                 },
-                list -> {
-                    if (list.videos.isEmpty()) a.paragraph("这一页没有影片。");
+                payload -> {
+                    Cms.Video detailFallback = (Cms.Video) payload[1];
+                    if (detailFallback != null) {
+                        a.open(new MainActivity.Screen(() -> a.detail(s, detailFallback)), false);
+                        return;
+                    }
+                    Cms.Listing list = (Cms.Listing) payload[0];
+                    if (list == null || list.videos.isEmpty()) {
+                        a.paragraph("这一页没有影片。");
+                        return;
+                    }
                     final int cols =
                             TvLayoutPolicy.catalogColumns(
                                     a.windowWidth() / a.getResources().getDisplayMetrics().density,
@@ -525,8 +583,9 @@ final class CatalogScreen {
             return java.util.Collections.emptyList();
         }
         String selectedKey = a.prefs.getString(Prefs.SELECTED_SITE, "");
-        List<Cms.Site> pool = TvDetailHost.cardSearchSites(
-                a, TvDetailHost.collectUserSearchableSites(a), selectedKey);
+        List<Cms.Site> pool =
+                TvDetailHost.cardSearchSites(
+                        a, TvDetailHost.collectUserSearchableSites(a), selectedKey);
         return TvDetailHost.selectPreSearchSources(pool, selectedKey, failedSiteKey, pool.size());
     }
 
@@ -706,7 +765,7 @@ final class CatalogScreen {
             }
             return;
         }
-        Cms.Site site = findSiteByKey(a.config, e.site);
+        Cms.Site site = findSiteForHistory(a.config, e.site);
         if (site == null || !a.available(site)) {
             if (e.title != null
                     && !e.title.trim().isEmpty()
@@ -760,7 +819,7 @@ final class CatalogScreen {
             } catch (Throwable ignored) {
             }
         }
-        Cms.Site direct = findSiteByKey(a.config, e.site);
+        Cms.Site direct = findSiteForHistory(a.config, e.site);
         return (direct != null && a.available(direct)) ? direct : null;
     }
 
@@ -1028,6 +1087,32 @@ final class CatalogScreen {
         return null;
     }
 
+    static Cms.Site findSiteForHistory(Cms.Config cfg, String storedSiteKey) {
+        if (cfg == null || storedSiteKey == null || storedSiteKey.trim().isEmpty()) return null;
+        Cms.Site exact = findSiteByKey(cfg, storedSiteKey.trim());
+        if (exact != null) return exact;
+        for (Cms.Site s : cfg.sites) {
+            if (s != null && TvMultiSourceStore.siteMatchesHistoryKey(s, storedSiteKey)) {
+                return s;
+            }
+        }
+        String normStored = TvMultiSourceStore.normalizeCrossDeviceRawKey(storedSiteKey);
+        if (normStored.isEmpty()) return null;
+        Cms.Site uniqueMatch = null;
+        for (Cms.Site s : cfg.sites) {
+            if (s == null || s.key == null) continue;
+            if (normStored.equals(TvMultiSourceStore.normalizeCrossDeviceRawKey(s.key))
+                    || (s.originalKey != null
+                            && normStored.equals(
+                                    TvMultiSourceStore.normalizeCrossDeviceRawKey(
+                                            s.originalKey)))) {
+                if (uniqueMatch != null) return null;
+                uniqueMatch = s;
+            }
+        }
+        return uniqueMatch;
+    }
+
     private static void openHistoryOnSite(MainActivity a, WatchHistory.Entry e, Cms.Site selected) {
         WatchHistory.Entry forwarded = WatchHistory.cloneEntry(e);
         if (forwarded != null
@@ -1087,15 +1172,17 @@ final class CatalogScreen {
             a.notice("该观看记录缺少片名，无法自动匹配其他片源。");
             return;
         }
+        final String cleanTitle = TvTitleNormalizer.normalizeTitleForBackdrop(title);
+        final String searchTitle = cleanTitle.isEmpty() ? title : cleanTitle;
         final Cms.Video work = new Cms.Video();
-        work.title = title;
+        work.title = searchTitle;
         final List<Cms.Site> candidates = collectAlternativeHistorySites(a, failedSiteKey);
         if (candidates.isEmpty()) {
             a.historyFallbackInFlight = false;
             new AppDialog.Builder(a)
                     .setTitle("原片源暂不可用")
-                    .setMessage(reason + "，当前没有其他可用片源可自动切换，是否前往全网搜索「" + title + "」？")
-                    .setPositiveButton("全网搜索", (d, w) -> a.openSearch(title))
+                    .setMessage(reason + "，当前没有其他可用片源可自动切换，是否前往全网搜索「" + searchTitle + "」？")
+                    .setPositiveButton("全网搜索", (d, w) -> a.openSearch(searchTitle))
                     .setNegativeButton("保留记录", null)
                     .show();
             return;
@@ -1112,7 +1199,7 @@ final class CatalogScreen {
 
         final TextView statusText =
                 a.text(
-                        reason + "，正在从其他 " + candidates.size() + " 个片源自动匹配《" + title + "》…",
+                        reason + "，正在从其他 " + candidates.size() + " 个片源自动匹配《" + searchTitle + "》…",
                         14.5f,
                         MainActivity.WHITE);
         statusText.setLineSpacing(a.dp(4), 1f);
@@ -1149,8 +1236,9 @@ final class CatalogScreen {
                     if (progressDialog.isShowing()) progressDialog.dismiss();
                     new AppDialog.Builder(a)
                             .setTitle("未找到可直接续播的备用源")
-                            .setMessage("已尝试当前订阅中的其他片源，暂未匹配到《" + title + "》的可播剧集。是否打开全网搜索手动挑选？")
-                            .setPositiveButton("全网搜索", (d, w) -> a.openSearch(title))
+                            .setMessage(
+                                    "已尝试当前订阅中的其他片源，暂未匹配到《" + searchTitle + "》的可播剧集。是否打开全网搜索手动挑选？")
+                            .setPositiveButton("全网搜索", (d, w) -> a.openSearch(searchTitle))
                             .setNegativeButton("保留记录", null)
                             .show();
                 };
@@ -1180,17 +1268,22 @@ final class CatalogScreen {
                                     progressDialog.dismiss();
                                     return;
                                 }
-                                boolean sameWork = TvDetailHost.detailMatchesListing(hit.video, detail)
-                                        && TvDetailHost.sameEdition(work, detail);
+                                boolean sameWork =
+                                        TvDetailHost.detailMatchesListing(hit.video, detail)
+                                                && TvDetailHost.sameEdition(work, detail);
                                 final Cms.Video readyVideo = sameWork ? detail : null;
-                                final HistoryResumeMatcher.EpisodeMatch matched = sameWork
-                                        ? HistoryResumeMatcher.matchAlternativeEpisode(detail, bookmark)
-                                        : null;
+                                final HistoryResumeMatcher.EpisodeMatch matched =
+                                        sameWork
+                                                ? HistoryResumeMatcher.matchAlternativeEpisode(
+                                                        detail, bookmark)
+                                                : null;
                                 if (readyVideo != null && matched != null) {
                                     if (readyVideo.poster == null || readyVideo.poster.isEmpty()) {
-                                        readyVideo.poster = hit.video.poster == null
-                                                || hit.video.poster.isEmpty()
-                                                ? bookmark.poster : hit.video.poster;
+                                        readyVideo.poster =
+                                                hit.video.poster == null
+                                                                || hit.video.poster.isEmpty()
+                                                        ? bookmark.poster
+                                                        : hit.video.poster;
                                     }
                                     resolvedOk.set(true);
                                     if (coordRef[0] != null) coordRef[0].close();
@@ -1201,12 +1294,9 @@ final class CatalogScreen {
                                     String oldKey = bookmark.key();
                                     WatchHistory.PendingMigration migration =
                                             new WatchHistory.PendingMigration(
-                                                    oldKey,
-                                                    hit.site.key,
-                                                    readyVideo.id);
+                                                    oldKey, hit.site.key, readyVideo.id);
                                     a.pendingHistoryMigration =
-                                            migration.matchesTarget(
-                                                            hit.site.key, readyVideo.id)
+                                            migration.matchesTarget(hit.site.key, readyVideo.id)
                                                     ? migration
                                                     : null;
                                     a.historyFallbackBookmark = null;
@@ -1238,16 +1328,13 @@ final class CatalogScreen {
                                                                     .name
                                                                     .trim()
                                                                     .isEmpty()
-                                                    ? " · "
-                                                            + matched.episode.name
-                                                                    .trim()
+                                                    ? " · " + matched.episode.name.trim()
                                                     : "";
                                     String posHint =
                                             resumePos > 0
                                                     ? "（续播 "
-                                                            + PlaybackController
-                                                                    .formatTime(
-                                                                            resumePos)
+                                                            + PlaybackController.formatTime(
+                                                                    resumePos)
                                                             + "）"
                                                     : "";
                                     a.toast(
@@ -1257,10 +1344,7 @@ final class CatalogScreen {
                                                     + epHint
                                                     + posHint);
                                     a.resolvePlayer(
-                                            hit.site,
-                                            readyVideo,
-                                            matched.line,
-                                            matched.episode);
+                                            hit.site, readyVideo, matched.line, matched.episode);
                                 } else {
                                     a.ui.post(tryNextHitRef[0]);
                                 }
@@ -1268,7 +1352,10 @@ final class CatalogScreen {
                     if (HistoryResumeMatcher.matchAlternativeEpisode(hit.video, bookmark) != null) {
                         verifyDetail.accept(hit.video);
                     } else {
-                        a.loadDetail(hit.site, hit.video.id, verifyDetail::accept,
+                        a.loadDetail(
+                                hit.site,
+                                hit.video.id,
+                                verifyDetail::accept,
                                 error -> verifyDetail.accept(null));
                     }
                 };
@@ -1282,33 +1369,50 @@ final class CatalogScreen {
                         (site, videos, outcome) ->
                                 a.ui.post(
                                         () -> {
-                                            if (cancelled.get() || resolvedOk.get() || a.isFinishing())
-                                                return;
-                                            if (ticket != a.generation || !ctx.matches(
-                                                    a.config, a.privateMode, a.engineEpoch)) {
+                                            if (cancelled.get()
+                                                    || resolvedOk.get()
+                                                    || a.isFinishing()) return;
+                                            if (ticket != a.generation
+                                                    || !ctx.matches(
+                                                            a.config,
+                                                            a.privateMode,
+                                                            a.engineEpoch)) {
                                                 progressDialog.dismiss();
                                                 return;
                                             }
                                             finishedCount[0]++;
                                             for (Cms.Video candidate : videos) {
-                                                hits.add(new AltHistoryHit(site, candidate,
-                                                        HistoryResumeMatcher.scoreTitleMatch(
-                                                                bookmark, candidate)));
+                                                hits.add(
+                                                        new AltHistoryHit(
+                                                                site,
+                                                                candidate,
+                                                                HistoryResumeMatcher
+                                                                        .scoreTitleMatch(
+                                                                                bookmark,
+                                                                                candidate)));
                                             }
-                                            java.util.Collections.sort(hits, (x, y) -> Integer.compare(y.score, x.score));
+                                            java.util.Collections.sort(
+                                                    hits,
+                                                    (x, y) -> Integer.compare(y.score, x.score));
                                             if (!detailChecking[0]) {
                                                 statusText.setText(
-                                                        "正在匹配《" + title + "》其他片源（"
-                                                        + finishedCount[0] + "/" + candidates.size()
-                                                        + "）…");
+                                                        "正在匹配《"
+                                                                + searchTitle
+                                                                + "》其他片源（"
+                                                                + finishedCount[0]
+                                                                + "/"
+                                                                + candidates.size()
+                                                                + "）…");
                                                 tryNextHitRef[0].run();
                                             }
                                         }),
                         requestMs,
-                        SearchCoordinator.computeSessionTimeoutMs(candidates.size(), requestMs, maxConc),
-                        8, maxConc);
+                        SearchCoordinator.computeSessionTimeoutMs(
+                                candidates.size(), requestMs, maxConc),
+                        8,
+                        maxConc);
         coordRef[0] = coordinator;
-        coordinator.start(candidates, title);
+        coordinator.start(candidates, searchTitle);
     }
 
     static void playBookmark(
@@ -1407,13 +1511,7 @@ final class CatalogScreen {
                         (d, n) -> {
                             if (n == 0) resumeHistory(a, e);
                             else {
-                                final String entryKey = e.key();
-                                a.removeWatchHistory(
-                                        entryKey,
-                                        () -> {
-                                            CloudSyncDialog.onHistoryDeleted(a, entryKey);
-                                            a.refresh();
-                                        });
+                                a.removeWatchHistoryEntry(e, a::refresh);
                             }
                         })
                 .setNegativeButton("返回", null)
@@ -1698,7 +1796,7 @@ final class CatalogScreen {
                                     theme.headerSummaryPaint.measureText(
                                             "31 部观看记录 · 确认继续观看，长按确认或按菜单键管理");
                                     theme.subTextWarmup();
-                                    List<WatchHistory.Entry> entries = a.watchHistory();
+                                    List<WatchHistory.Entry> entries = a.displayWatchHistory();
                                     int cap = Math.min(entries.size(), columns * 2);
                                     for (int i = 0; i < cap; i++) {
                                         prewarmPreparedText(theme, entries.get(i));
@@ -2126,7 +2224,7 @@ final class CatalogScreen {
                                     obtainOrCreateTvHistoryHost(a, columns, theme, gridH, null);
                             a.attachPrewarmedHistoryRoot(host.root);
                             final RecyclerView.RecycledViewPool pool = host.pool;
-                            final List<WatchHistory.Entry> entries = a.watchHistory();
+                            final List<WatchHistory.Entry> entries = a.displayWatchHistory();
                             final int visibleCap = Math.min(entries.size(), columns * 2);
                             // Prime Minikin glyph caches for common history badge/time characters.
                             theme.progTextPaint.measureText("已看 99% 已看完 刚刚观看");
@@ -2180,7 +2278,7 @@ final class CatalogScreen {
                                                         }
                                                         try {
                                                             List<WatchHistory.Entry> curEntries =
-                                                                    a.watchHistory();
+                                                                    a.displayWatchHistory();
                                                             if (curEntries.isEmpty()) return;
                                                             String fp =
                                                                     historyEntriesFingerprint(
@@ -2251,7 +2349,7 @@ final class CatalogScreen {
         final HistoryOpenProfile profile = new HistoryOpenProfile(enterNs);
         lastHistoryOpenProfile = profile;
         a.pendingHistoryMigration = null;
-        final List<WatchHistory.Entry> entries = a.watchHistory();
+        final List<WatchHistory.Entry> entries = a.displayWatchHistory();
         profile.entriesReadNs = SystemClock.elapsedRealtimeNanos();
         profile.entryCount = entries.size();
         if (entries.isEmpty()) {
@@ -2512,15 +2610,7 @@ final class CatalogScreen {
                     a.navButton(
                             "移除",
                             "history-remove:" + e.key(),
-                            () -> {
-                                final String entryKey = e.key();
-                                a.removeWatchHistory(
-                                        entryKey,
-                                        () -> {
-                                            CloudSyncDialog.onHistoryDeleted(a, entryKey);
-                                            a.refresh();
-                                        });
-                            }));
+                            () -> a.removeWatchHistoryEntry(e, a::refresh)));
             a.body.addView(line);
             a.gap(a.body, 8);
         }

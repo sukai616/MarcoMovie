@@ -2612,6 +2612,7 @@ public final class StylizedTitleLogoService: @unchecked Sendable {
         public let akaTitles: [String]
         public let year: String
         public let area: String
+        public let mediaCategory: String
         public let genres: String
         public let directors: String
         public let actors: String
@@ -2626,6 +2627,7 @@ public final class StylizedTitleLogoService: @unchecked Sendable {
             akaTitles: [String] = [],
             year: String = "",
             area: String = "",
+            mediaCategory: String = "",
             genres: String = "",
             directors: String = "",
             actors: String = "",
@@ -2639,6 +2641,7 @@ public final class StylizedTitleLogoService: @unchecked Sendable {
             self.akaTitles = akaTitles
             self.year = year
             self.area = area
+            self.mediaCategory = mediaCategory
             self.genres = genres
             self.directors = directors
             self.actors = actors
@@ -2739,7 +2742,8 @@ public final class StylizedTitleLogoService: @unchecked Sendable {
 
     /// Parses a Douban Rexxar `/api/v2/movie|tv/{id}` JSON payload into `DoubanFastMetadataResult`
     /// extracting canonical title, `original_title`, `aka` aliases, `year`, `countries` (`area`),
-    /// genres, cast/crew, rating, intro, and upgraded HD poster URL.
+    /// `mediaCategory` (`电影`/`剧集`/`动漫`/`综艺`/`纪录片`), genres, cast/crew, rating, intro,
+    /// and upgraded HD poster URL.
     public static func parseDoubanRexxarDetail(
         _ data: Data,
         subjectId: String,
@@ -2768,11 +2772,32 @@ public final class StylizedTitleLogoService: @unchecked Sendable {
             .filter { !$0.isEmpty }
             .prefix(2)
             .joined(separator: " / ")
-        let genres = ((dict["genres"] as? [String]) ?? [])
+        let genreList = ((dict["genres"] as? [String]) ?? [])
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
-            .prefix(2)
-            .joined(separator: " / ")
+        let genres = genreList.prefix(3).joined(separator: " / ")
+
+        let rawType = ((dict["type"] as? String) ?? (dict["subtype"] as? String) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        let isTvFlag = (dict["is_tv"] as? Bool) ?? false
+        let episodesCount = (dict["episodes_count"] as? NSNumber)?.intValue ?? 0
+        let mediaCategory: String = {
+            if genreList.contains(where: { $0.contains("动画") || $0.contains("动漫") }) {
+                return "动漫"
+            }
+            if genreList.contains(where: { $0.contains("真人秀") || $0.contains("脱口秀") || $0.contains("综艺") }) {
+                return "综艺"
+            }
+            if genreList.contains(where: { $0.contains("纪录片") }) {
+                return "纪录片"
+            }
+            if rawType == "tv" || isTvFlag || episodesCount > 1 {
+                return "剧集"
+            }
+            return "电影"
+        }()
+
         let directors = ((dict["directors"] as? [[String: Any]]) ?? [])
             .compactMap { ($0["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
@@ -2801,6 +2826,7 @@ public final class StylizedTitleLogoService: @unchecked Sendable {
             akaTitles: akaTitles,
             year: yearStr,
             area: countries,
+            mediaCategory: mediaCategory,
             genres: genres,
             directors: directors,
             actors: actors,
@@ -2808,6 +2834,991 @@ public final class StylizedTitleLogoService: @unchecked Sendable {
             rating: (scoreVal ?? 0) > 0 ? scoreVal : nil,
             hdPosterUrl: hdPoster
         )
+    }
+
+    // MARK: - Zero-VPN Bing Tri-Rating Bridge (Rotten Tomatoes + TMDB / Douban Fallback)
+
+    public struct TriRatingFallbackResult: Equatable, Hashable, Sendable {
+        public let rtScore: Int?
+        public let tmdbScore: Double?
+        public let doubanScore: Double?
+
+        public init(rtScore: Int? = nil, tmdbScore: Double? = nil, doubanScore: Double? = nil) {
+            self.rtScore = rtScore
+            self.tmdbScore = tmdbScore
+            self.doubanScore = doubanScore
+        }
+    }
+
+    private static let bingRatingLock = NSLock()
+    private static var bingRatingCache: [String: (result: TriRatingFallbackResult, storedAt: Date)] = [:]
+    private static let bingRatingTtlSeconds: TimeInterval = 3600
+
+    public static func clearBingRatingCache() {
+        bingRatingLock.lock()
+        bingRatingCache.removeAll()
+        bingRatingLock.unlock()
+    }
+
+    private static func stripHtmlSnippetForRating(_ html: String) -> String {
+        let noTags = html.replacingOccurrences(of: "<[^>]+>", with: " ", options: .regularExpression)
+        return noTags
+            .replacingOccurrences(of: "&nbsp;", with: " ")
+            .replacingOccurrences(of: "&amp;", with: "&")
+            .replacingOccurrences(of: "&quot;", with: "\"")
+            .replacingOccurrences(of: "&#39;", with: "'")
+            .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func snippetMatchesTitleAndYear(
+        _ plain: String,
+        rawTitle: String,
+        englishTitle: String,
+        targetYear: Int?
+    ) -> Bool {
+        let lowerPlain = plain.lowercased()
+        let compactPlain = CuratedDiscoveryService.normalizeMatchKey(plain)
+        let cleanTitle = CanonicalTitleCleaner.clean(rawTitle).trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveTitle = cleanTitle.isEmpty ? rawTitle.trimmingCharacters(in: .whitespacesAndNewlines) : cleanTitle
+        let compactTitle = CuratedDiscoveryService.normalizeMatchKey(effectiveTitle)
+
+        var titleMatched = false
+        if !effectiveTitle.isEmpty && lowerPlain.contains(effectiveTitle.lowercased()) {
+            titleMatched = true
+        } else if compactTitle.count >= 2 && compactPlain.contains(compactTitle) {
+            titleMatched = true
+        }
+        if !titleMatched, !englishTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let cleanEn = englishTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+            let compactEn = CuratedDiscoveryService.normalizeMatchKey(cleanEn)
+            if lowerPlain.contains(cleanEn.lowercased()) || (compactEn.count >= 3 && compactPlain.contains(compactEn)) {
+                titleMatched = true
+            }
+        }
+        guard titleMatched else { return false }
+
+        if let ty = targetYear, (1900...2099).contains(ty),
+           let yrRegex = try? NSRegularExpression(pattern: #"\b((?:19|20)\d{2})\b"#)
+        {
+            let range = NSRange(plain.startIndex..., in: plain)
+            let matches = yrRegex.matches(in: plain, range: range)
+            var anyNear = false
+            var anyFar = false
+            var count = 0
+            for m in matches {
+                guard let r = Range(m.range(at: 1), in: plain), let y = Int(plain[r]) else { continue }
+                count += 1
+                let diff = abs(y - ty)
+                if diff <= 2 { anyNear = true }
+                if diff >= 4 { anyFar = true }
+            }
+            if count > 0 && !anyNear && anyFar {
+                return false
+            }
+        }
+        return true
+    }
+
+    private static func bingAlgoBlocks(from html: String) -> [String] {
+        guard !html.isEmpty,
+              let regex = try? NSRegularExpression(
+                  pattern: #"<li\s+class="b_algo"[\s\S]*?</li>"#,
+                  options: [.caseInsensitive]
+              )
+        else {
+            return []
+        }
+        let range = NSRange(html.startIndex..., in: html)
+        return regex.matches(in: html, range: range).compactMap { m in
+            Range(m.range, in: html).map { String(html[$0]) }
+        }
+    }
+
+    /// Extracts Rotten Tomatoes Tomatometer freshness percentage (1...100) from Bing search HTML
+    /// with strict title & year verification so unrelated titles are never matched.
+    public static func extractRtPercentFromBingHtml(
+        _ html: String,
+        rawTitle: String,
+        englishTitle: String = "",
+        targetYear: Int? = nil
+    ) -> Int? {
+        guard let rtRegex = try? NSRegularExpression(
+            pattern: #"(?:烂番茄(?:新鲜度|指数|好评率|评分|口碑)?[^0-9%\n，。；！？]{0,8}|Rotten\s*Tomatoes[^0-9%\n]{0,28}|Tomatometer[^0-9%\n]{0,22})\s*(\d{1,3})\s*%|(\d{1,3})\s*%\s*(?:的)?(?:烂番茄|新鲜度|Tomatometer|on\s+Rotten\s+Tomatoes)"#,
+            options: [.caseInsensitive]
+        ), let directPctRegex = try? NSRegularExpression(pattern: #"\b(\d{1,3})%"#) else {
+            return nil
+        }
+
+        for block in bingAlgoBlocks(from: html) {
+            let plain = stripHtmlSnippetForRating(block)
+            guard snippetMatchesTitleAndYear(plain, rawTitle: rawTitle, englishTitle: englishTitle, targetYear: targetYear) else {
+                continue
+            }
+            let range = NSRange(plain.startIndex..., in: plain)
+            if let m = rtRegex.firstMatch(in: plain, range: range) {
+                let rawNum: String? = {
+                    if m.range(at: 1).location != NSNotFound, let r = Range(m.range(at: 1), in: plain) {
+                        return String(plain[r])
+                    }
+                    if m.range(at: 2).location != NSNotFound, let r = Range(m.range(at: 2), in: plain) {
+                        return String(plain[r])
+                    }
+                    return nil
+                }()
+                if let str = rawNum, let pct = Int(str), (1...100).contains(pct) {
+                    return pct
+                }
+            }
+            if block.lowercased().contains("rottentomatoes.com"),
+               let dm = directPctRegex.firstMatch(in: plain, range: range),
+               let r = Range(dm.range(at: 1), in: plain),
+               let pct = Int(plain[r]),
+               (1...100).contains(pct)
+            {
+                return pct
+            }
+        }
+        return nil
+    }
+
+    /// Extracts TMDB rating (1.0...10.0) from Bing search HTML (supports both `8.4/10` and `84%` User Score on TMDB pages).
+    public static func extractTmdbScoreFromBingHtml(
+        _ html: String,
+        rawTitle: String,
+        englishTitle: String = "",
+        targetYear: Int? = nil
+    ) -> Double? {
+        guard let tmdbDecimalRegex = try? NSRegularExpression(
+            pattern: #"(?:TMDB|The\s*Movie\s*Database)(?:评分|得分|指数)?[^0-9\n]{0,16}([1-9]\.\d|10\.0)(?:\s*/\s*10)?"#,
+            options: [.caseInsensitive]
+        ), let tmdbPctRegex = try? NSRegularExpression(
+            pattern: #"(?:User\s*Score|用户评分|TMDB[^0-9%\n]{0,18})\s*[:：]?\s*(\d{2,3})\s*%"#,
+            options: [.caseInsensitive]
+        ) else {
+            return nil
+        }
+
+        for block in bingAlgoBlocks(from: html) {
+            let plain = stripHtmlSnippetForRating(block)
+            guard snippetMatchesTitleAndYear(plain, rawTitle: rawTitle, englishTitle: englishTitle, targetYear: targetYear) else {
+                continue
+            }
+            let range = NSRange(plain.startIndex..., in: plain)
+            if let m = tmdbDecimalRegex.firstMatch(in: plain, range: range),
+               let r = Range(m.range(at: 1), in: plain),
+               let val = Double(plain[r]),
+               val >= 1.0 && val <= 10.0
+            {
+                return round(val * 10.0) / 10.0
+            }
+            if block.lowercased().contains("themoviedb.org"),
+               let pm = tmdbPctRegex.firstMatch(in: plain, range: range),
+               let r = Range(pm.range(at: 1), in: plain),
+               let pct = Int(plain[r]),
+               (10...100).contains(pct)
+            {
+                return round((Double(pct) / 10.0) * 10.0) / 10.0
+            }
+        }
+        return nil
+    }
+
+    /// Extracts Douban score (2.0...9.9) from Bing search HTML as a zero-VPN fallback when Rexxar is rate-limited.
+    public static func extractDoubanScoreFromBingHtml(
+        _ html: String,
+        rawTitle: String,
+        englishTitle: String = "",
+        targetYear: Int? = nil
+    ) -> Double? {
+        guard let dbRegex = try? NSRegularExpression(
+            pattern: #"(?:豆瓣(?:评分)?|Douban[^0-9\n]{0,16})\s*[:：为是]?\s*([2-9]\.\d)\s*分?"#,
+            options: [.caseInsensitive]
+        ) else {
+            return nil
+        }
+        for block in bingAlgoBlocks(from: html) {
+            let plain = stripHtmlSnippetForRating(block)
+            guard snippetMatchesTitleAndYear(plain, rawTitle: rawTitle, englishTitle: englishTitle, targetYear: targetYear) else {
+                continue
+            }
+            let range = NSRange(plain.startIndex..., in: plain)
+            if let m = dbRegex.firstMatch(in: plain, range: range),
+               let r = Range(m.range(at: 1), in: plain),
+               let val = Double(plain[r]),
+               val >= 2.0 && val <= 9.9
+            {
+                return val
+            }
+        }
+        return nil
+    }
+
+    private static func fetchBingHtmlForRating(
+        query: String,
+        session: URLSession,
+        timeoutSeconds: TimeInterval
+    ) async -> String {
+        guard !Task.isCancelled,
+              let encoded = query.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
+              !encoded.isEmpty,
+              let url = URL(string: "https://cn.bing.com/search?q=\(encoded)&setlang=zh-hans")
+        else { return "" }
+        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeoutSeconds)
+        req.httpMethod = "GET"
+        req.setValue(desktopUserAgent, forHTTPHeaderField: "User-Agent")
+        req.setValue("zh-CN,zh;q=0.9,en;q=0.8", forHTTPHeaderField: "Accept-Language")
+        guard let (data, resp) = try? await session.marcoData(for: req),
+              let http = resp as? HTTPURLResponse,
+              (200...299).contains(http.statusCode),
+              let html = String(data: data, encoding: .utf8)
+        else {
+            return ""
+        }
+        return html
+    }
+
+    /// Zero-VPN async resolver querying `cn.bing.com` for Rotten Tomatoes freshness % and optional
+    /// TMDB / Douban fallback scores when primary APIs did not provide them.
+    public static func resolveRottenTomatoesAndFallbackScores(
+        title: String,
+        originalTitle: String = "",
+        year: String = "",
+        needRt: Bool = true,
+        needTmdb: Bool = false,
+        needDouban: Bool = false,
+        session: URLSession? = nil,
+        timeoutSeconds: TimeInterval = 2.6
+    ) async -> TriRatingFallbackResult {
+        guard needRt || needTmdb || needDouban else { return TriRatingFallbackResult() }
+        let cleanTitle = CanonicalTitleCleaner.clean(title).trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveTitle = cleanTitle.isEmpty ? title.trimmingCharacters(in: .whitespacesAndNewlines) : cleanTitle
+        guard !effectiveTitle.isEmpty else { return TriRatingFallbackResult() }
+
+        let extractedYear = extractFourDigitYear(year)
+        let yearInt = Int(extractedYear)
+        let cleanOrig = originalTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        // Instant 0ms lookup for known Rotten Tomatoes titles in curated seed/cache
+        let knownRt = needRt ? CuratedDiscoveryService.lookupKnownRtScore(forTitle: effectiveTitle) : nil
+        let stillNeedRt = needRt && (knownRt == nil)
+
+        let cacheKey = "\(CuratedDiscoveryService.normalizeMatchKey(effectiveTitle))|\(extractedYear)"
+        if session == nil && !cacheKey.isEmpty {
+            bingRatingLock.lock()
+            let cached = bingRatingCache[cacheKey]
+            bingRatingLock.unlock()
+            if let cached = cached, Date().timeIntervalSince(cached.storedAt) < bingRatingTtlSeconds {
+                let mergedRt = knownRt ?? cached.result.rtScore
+                let mergedTmdb = cached.result.tmdbScore
+                let mergedDouban = cached.result.doubanScore
+                let hasMissingRequested = (stillNeedRt && mergedRt == nil)
+                    || (needTmdb && mergedTmdb == nil)
+                    || (needDouban && mergedDouban == nil)
+                if !hasMissingRequested {
+                    return TriRatingFallbackResult(rtScore: mergedRt, tmdbScore: mergedTmdb, doubanScore: mergedDouban)
+                }
+            }
+        }
+
+        if !stillNeedRt && !needTmdb && !needDouban {
+            return TriRatingFallbackResult(rtScore: knownRt)
+        }
+
+        let targetSession = session ?? sharedApiSession
+        let safeTimeout = max(1.0, min(timeoutSeconds, 5.0))
+        let yearSuffix = extractedYear.isEmpty ? "" : " \(extractedYear)"
+
+        let (fetchedRt, fetchedTmdb, fetchedDouban) = await withTaskGroup(
+            of: (Int?, Double?, Double?).self
+        ) { group -> (Int?, Double?, Double?) in
+            if stillNeedRt {
+                group.addTask {
+                    let queryBase = !cleanOrig.isEmpty ? cleanOrig : effectiveTitle
+                    let query = !cleanOrig.isEmpty
+                        ? "\(queryBase)\(yearSuffix) rotten tomatoes"
+                        : "\(queryBase)\(yearSuffix) 烂番茄"
+                    let html = await Self.fetchBingHtmlForRating(
+                        query: query,
+                        session: targetSession,
+                        timeoutSeconds: safeTimeout
+                    )
+                    var rt = extractRtPercentFromBingHtml(
+                        html,
+                        rawTitle: effectiveTitle,
+                        englishTitle: cleanOrig,
+                        targetYear: yearInt
+                    )
+                    if rt == nil && !cleanOrig.isEmpty {
+                        let zhHtml = await Self.fetchBingHtmlForRating(
+                            query: "\(effectiveTitle)\(yearSuffix) 烂番茄",
+                            session: targetSession,
+                            timeoutSeconds: safeTimeout
+                        )
+                        rt = extractRtPercentFromBingHtml(
+                            zhHtml,
+                            rawTitle: effectiveTitle,
+                            englishTitle: cleanOrig,
+                            targetYear: yearInt
+                        )
+                    }
+                    let bonusTmdb = extractTmdbScoreFromBingHtml(
+                        html,
+                        rawTitle: effectiveTitle,
+                        englishTitle: cleanOrig,
+                        targetYear: yearInt
+                    )
+                    let bonusDouban = extractDoubanScoreFromBingHtml(
+                        html,
+                        rawTitle: effectiveTitle,
+                        englishTitle: cleanOrig,
+                        targetYear: yearInt
+                    )
+                    return (rt, bonusTmdb, bonusDouban)
+                }
+            }
+            if needTmdb {
+                group.addTask {
+                    let queryBase = !cleanOrig.isEmpty ? cleanOrig : effectiveTitle
+                    let html = await Self.fetchBingHtmlForRating(
+                        query: "\(queryBase)\(yearSuffix) TMDB",
+                        session: targetSession,
+                        timeoutSeconds: safeTimeout
+                    )
+                    let tmdb = extractTmdbScoreFromBingHtml(
+                        html,
+                        rawTitle: effectiveTitle,
+                        englishTitle: cleanOrig,
+                        targetYear: yearInt
+                    )
+                    let bonusRt = extractRtPercentFromBingHtml(
+                        html,
+                        rawTitle: effectiveTitle,
+                        englishTitle: cleanOrig,
+                        targetYear: yearInt
+                    )
+                    let bonusDouban = extractDoubanScoreFromBingHtml(
+                        html,
+                        rawTitle: effectiveTitle,
+                        englishTitle: cleanOrig,
+                        targetYear: yearInt
+                    )
+                    return (bonusRt, tmdb, bonusDouban)
+                }
+            }
+            if needDouban {
+                group.addTask {
+                    let html = await Self.fetchBingHtmlForRating(
+                        query: "\(effectiveTitle)\(yearSuffix) 豆瓣评分",
+                        session: targetSession,
+                        timeoutSeconds: safeTimeout
+                    )
+                    let db = extractDoubanScoreFromBingHtml(
+                        html,
+                        rawTitle: effectiveTitle,
+                        englishTitle: cleanOrig,
+                        targetYear: yearInt
+                    )
+                    let bonusRt = extractRtPercentFromBingHtml(
+                        html,
+                        rawTitle: effectiveTitle,
+                        englishTitle: cleanOrig,
+                        targetYear: yearInt
+                    )
+                    let bonusTmdb = extractTmdbScoreFromBingHtml(
+                        html,
+                        rawTitle: effectiveTitle,
+                        englishTitle: cleanOrig,
+                        targetYear: yearInt
+                    )
+                    return (bonusRt, bonusTmdb, db)
+                }
+            }
+
+            var rtOut: Int? = knownRt
+            var tmdbOut: Double?
+            var dbOut: Double?
+            for await (r, t, d) in group {
+                if rtOut == nil, let r = r { rtOut = r }
+                if tmdbOut == nil, let t = t { tmdbOut = t }
+                if dbOut == nil, let d = d { dbOut = d }
+            }
+            return (rtOut, tmdbOut, dbOut)
+        }
+
+        let result = TriRatingFallbackResult(
+            rtScore: fetchedRt ?? knownRt,
+            tmdbScore: fetchedTmdb,
+            doubanScore: fetchedDouban
+        )
+        if session == nil && !cacheKey.isEmpty {
+            bingRatingLock.lock()
+            if bingRatingCache.count > 512 {
+                bingRatingCache.removeAll()
+            }
+            let prev = bingRatingCache[cacheKey]?.result
+            let merged = TriRatingFallbackResult(
+                rtScore: result.rtScore ?? prev?.rtScore,
+                tmdbScore: result.tmdbScore ?? prev?.tmdbScore,
+                doubanScore: result.doubanScore ?? prev?.doubanScore
+            )
+            bingRatingCache[cacheKey] = (result: merged, storedAt: Date())
+            bingRatingLock.unlock()
+            return merged
+        }
+        return result
+    }
+
+    // MARK: - MDBList Official Ratings API (Rotten Tomatoes Tomatometer & TMDB/IMDb Aggregation)
+
+    public struct MdblistRatingResult: Equatable, Hashable, Sendable {
+        public let rtScore: Int?
+        public let rtAudienceScore: Int?
+        public let tmdbScore: Double?
+        public let imdbScore: Double?
+        public let title: String
+
+        public init(
+            rtScore: Int? = nil,
+            rtAudienceScore: Int? = nil,
+            tmdbScore: Double? = nil,
+            imdbScore: Double? = nil,
+            title: String = ""
+        ) {
+            self.rtScore = rtScore
+            self.rtAudienceScore = rtAudienceScore
+            self.tmdbScore = tmdbScore
+            self.imdbScore = imdbScore
+            self.title = title
+        }
+    }
+
+    private static let mdblistLock = NSLock()
+    private static var mdblistCache: [String: (result: MdblistRatingResult?, storedAt: Date)] = [:]
+    private static let mdblistCacheTtlSeconds: TimeInterval = 3600
+    private static let mdblistNegativeCacheTtlSeconds: TimeInterval = 120
+
+    public func clearMdblistCache() {
+        Self.clearMdblistCache()
+    }
+
+    public static func clearMdblistCache() {
+        mdblistLock.lock()
+        mdblistCache.removeAll()
+        mdblistLock.unlock()
+    }
+
+    /// Normalizes a user-supplied MDBList API key by trimming whitespace/quotes and stripping
+    /// accidental `apikey=` or `Bearer ` prefixes copied from documentation examples.
+    public static func normalizeMdblistApiKey(_ raw: String) -> String {
+        var key = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        key = key.trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
+        key = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lower = key.lowercased()
+        if lower.hasPrefix("apikey=") {
+            key = String(key.dropFirst("apikey=".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+        } else if lower.hasPrefix("bearer ") {
+            key = String(key.dropFirst("bearer ".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return key
+    }
+
+    /// Builds an official MDBList API v2 media info URL:
+    /// `https://api.mdblist.com/{provider}/{mediaType}/{mediaId}?apikey=...`
+    public static func buildMdblistMediaInfoUrl(
+        provider: String,
+        mediaType: String,
+        mediaId: String,
+        apiKey: String
+    ) -> URL? {
+        let cleanKey = normalizeMdblistApiKey(apiKey)
+        let cleanProvider = provider.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let cleanId = mediaId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanKey.isEmpty, !cleanProvider.isEmpty, !cleanId.isEmpty else { return nil }
+        let rawType = mediaType.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let normType: String
+        switch rawType {
+        case "tv", "show", "series":
+            normType = "show"
+        case "any":
+            normType = "any"
+        default:
+            normType = "movie"
+        }
+        var allowed = CharacterSet.urlPathAllowed
+        allowed.remove(charactersIn: "/?#")
+        let encodedId = cleanId.addingPercentEncoding(withAllowedCharacters: allowed) ?? cleanId
+        var comps = URLComponents()
+        comps.scheme = "https"
+        comps.host = "api.mdblist.com"
+        comps.percentEncodedPath = "/\(cleanProvider)/\(normType)/\(encodedId)"
+        comps.queryItems = [URLQueryItem(name: "apikey", value: cleanKey)]
+        return comps.url
+    }
+
+    /// Builds an official MDBList API v2 search URL:
+    /// `https://api.mdblist.com/search/{mediaType}?apikey=...&query=...&year=...`
+    public static func buildMdblistSearchUrl(
+        mediaType: String,
+        query: String,
+        year: String = "",
+        apiKey: String
+    ) -> URL? {
+        let cleanKey = normalizeMdblistApiKey(apiKey)
+        let cleanQuery = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanKey.isEmpty, !cleanQuery.isEmpty else { return nil }
+        let rawType = mediaType.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let normType: String
+        switch rawType {
+        case "tv", "show", "series":
+            normType = "show"
+        case "any":
+            normType = "any"
+        default:
+            normType = "movie"
+        }
+        var comps = URLComponents()
+        comps.scheme = "https"
+        comps.host = "api.mdblist.com"
+        comps.path = "/search/\(normType)"
+        var items = [
+            URLQueryItem(name: "apikey", value: cleanKey),
+            URLQueryItem(name: "query", value: cleanQuery),
+            URLQueryItem(name: "limit", value: "8"),
+        ]
+        let cleanYear = extractFourDigitYear(year)
+        if !cleanYear.isEmpty {
+            items.append(URLQueryItem(name: "year", value: cleanYear))
+        }
+        comps.queryItems = items
+        return comps.url
+    }
+
+    /// Builds the official MDBList API v2 account / quota info URL:
+    /// `https://api.mdblist.com/user?apikey=...`
+    public static func buildMdblistUserUrl(apiKey: String) -> URL? {
+        let cleanKey = normalizeMdblistApiKey(apiKey)
+        guard !cleanKey.isEmpty else { return nil }
+        var comps = URLComponents()
+        comps.scheme = "https"
+        comps.host = "api.mdblist.com"
+        comps.path = "/user"
+        comps.queryItems = [URLQueryItem(name: "apikey", value: cleanKey)]
+        return comps.url
+    }
+
+    /// Parses an MDBList API v2 (or legacy v1) media JSON payload into structured
+    /// Rotten Tomatoes Tomatometer / Audience / TMDB / IMDb scores.
+    public static func parseMdblistJson(_ data: Data) -> MdblistRatingResult? {
+        guard !data.isEmpty,
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        else {
+            return nil
+        }
+        if let responseFlag = root["response"] as? Bool, !responseFlag {
+            return nil
+        }
+        if let errStr = (root["error"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !errStr.isEmpty
+        {
+            return nil
+        }
+        let title = (root["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard let ratings = root["ratings"] as? [[String: Any]] else {
+            return nil
+        }
+
+        func numericDouble(_ raw: Any?) -> Double? {
+            if let d = raw as? Double { return d }
+            if let i = raw as? Int { return Double(i) }
+            if let n = raw as? NSNumber {
+                if CFGetTypeID(n) == CFBooleanGetTypeID() { return nil }
+                return n.doubleValue
+            }
+            if let s = raw as? String { return Double(s.trimmingCharacters(in: .whitespacesAndNewlines)) }
+            return nil
+        }
+
+        var rtCritic: Int?
+        var rtAudience: Int?
+        var tmdbScore: Double?
+        var imdbScore: Double?
+
+        for entry in ratings {
+            let source = (entry["source"] as? String)?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased() ?? ""
+            let rawValue = numericDouble(entry["value"])
+            let rawScore = numericDouble(entry["score"])
+
+            switch source {
+            case "tomatoes", "rottentomatoes", "rotten_tomatoes":
+                let chosen = rawValue ?? rawScore
+                if let v = chosen, v >= 1.0, v <= 100.0 {
+                    rtCritic = Int(round(v))
+                }
+            case "tomatoesaudience", "popcornmeter":
+                let chosen = rawValue ?? rawScore
+                if let v = chosen, v >= 1.0, v <= 100.0 {
+                    rtAudience = Int(round(v))
+                }
+            case "tmdb":
+                if let v = rawValue ?? rawScore {
+                    let normalized = v > 10.0 ? (v / 10.0) : v
+                    if normalized >= 1.0, normalized <= 10.0 {
+                        tmdbScore = round(normalized * 10.0) / 10.0
+                    }
+                }
+            case "imdb":
+                if let v = rawValue ?? rawScore {
+                    let normalized = v > 10.0 ? (v / 10.0) : v
+                    if normalized >= 1.0, normalized <= 10.0 {
+                        imdbScore = round(normalized * 10.0) / 10.0
+                    }
+                }
+            default:
+                break
+            }
+        }
+
+        guard rtCritic != nil || rtAudience != nil || tmdbScore != nil || imdbScore != nil else {
+            return nil
+        }
+        return MdblistRatingResult(
+            rtScore: rtCritic,
+            rtAudienceScore: rtAudience,
+            tmdbScore: tmdbScore,
+            imdbScore: imdbScore,
+            title: title
+        )
+    }
+
+    public struct MdblistSearchTarget: Equatable, Sendable {
+        public let provider: String
+        public let mediaType: String
+        public let mediaId: String
+
+        public init(provider: String, mediaType: String, mediaId: String) {
+            self.provider = provider
+            self.mediaType = mediaType
+            self.mediaId = mediaId
+        }
+    }
+
+    /// Extracts the best matching MDBList API v2 media target (`imdb` or `tmdb`) from a `/search/{type}`
+    /// payload, supporting both API v2 nested `item.ids.{imdbid,tmdbid}` and legacy top-level fields.
+    public static func pickMdblistSearchTarget(
+        from data: Data,
+        targetYear: String,
+        defaultMediaType: String = "movie"
+    ) -> MdblistSearchTarget? {
+        guard !data.isEmpty,
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let list = root["search"] as? [[String: Any]],
+              !list.isEmpty
+        else {
+            return nil
+        }
+        let targetYearInt = Int(extractFourDigitYear(targetYear))
+        var bestTarget: MdblistSearchTarget?
+        var bestRank = -1
+
+        func nonEmptyString(_ raw: Any?) -> String? {
+            if let s = raw as? String {
+                let t = s.trimmingCharacters(in: .whitespacesAndNewlines)
+                return t.isEmpty ? nil : t
+            }
+            if let i = raw as? Int, i > 0 {
+                return String(i)
+            }
+            if let n = raw as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID(), n.intValue > 0 {
+                return String(n.intValue)
+            }
+            return nil
+        }
+
+        for item in list.prefix(8) {
+            let idsObj = item["ids"] as? [String: Any]
+            let imdb = nonEmptyString(idsObj?["imdbid"])
+                ?? nonEmptyString(idsObj?["imdb"])
+                ?? nonEmptyString(item["imdbid"])
+                ?? nonEmptyString(item["imdb"])
+                ?? {
+                    if let rawId = nonEmptyString(item["id"]), rawId.lowercased().hasPrefix("tt") {
+                        return rawId
+                    }
+                    return nil
+                }()
+            let tmdb = nonEmptyString(idsObj?["tmdbid"])
+                ?? nonEmptyString(idsObj?["tmdb"])
+                ?? nonEmptyString(item["tmdbid"])
+                ?? nonEmptyString(item["tmdb"])
+
+            let provider: String
+            let mediaId: String
+            if let imdb = imdb {
+                provider = "imdb"
+                mediaId = imdb
+            } else if let tmdb = tmdb {
+                provider = "tmdb"
+                mediaId = tmdb
+            } else {
+                continue
+            }
+
+            let rawType = (item["type"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+            let resolvedType: String
+            if rawType == "show" || rawType == "tv" || rawType == "series" {
+                resolvedType = "show"
+            } else if rawType == "movie" {
+                resolvedType = "movie"
+            } else {
+                resolvedType = (defaultMediaType.lowercased() == "show" || defaultMediaType.lowercased() == "tv") ? "show" : "movie"
+            }
+
+            var rank = (provider == "imdb") ? 2 : 1
+            if let yInt = targetYearInt {
+                let itemYear = (item["year"] as? Int) ?? Int((item["year"] as? String) ?? "") ?? 0
+                if itemYear == yInt { rank += 5 }
+                else if itemYear > 0 && abs(itemYear - yInt) <= 1 { rank += 2 }
+            }
+            if rank > bestRank {
+                bestRank = rank
+                bestTarget = MdblistSearchTarget(provider: provider, mediaType: resolvedType, mediaId: mediaId)
+            }
+        }
+        return bestTarget
+    }
+
+    private static func extractMdblistErrorMessage(from data: Data) -> String? {
+        guard !data.isEmpty,
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        else {
+            return nil
+        }
+        for key in ["error", "detail", "message"] {
+            if let val = (root[key] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !val.isEmpty
+            {
+                return val
+            }
+        }
+        return nil
+    }
+
+    /// Fetches official Rotten Tomatoes Tomatometer (and cross-checked TMDB/IMDb) ratings via
+    /// the allowlisted free MDBList REST API v2 (`https://api.mdblist.com`), preferring exact
+    /// TMDB ID lookup (`/tmdb/{movie|show}/{id}`) and falling back to `/search/{movie|show|any}`.
+    public static func fetchMdblistRatings(
+        tmdbId: Int? = nil,
+        mediaType: String = "movie",
+        title: String = "",
+        originalTitle: String = "",
+        year: String = "",
+        apiKey: String,
+        session: URLSession? = nil,
+        timeoutSeconds: TimeInterval = 3.5
+    ) async -> MdblistRatingResult? {
+        let trimmedKey = normalizeMdblistApiKey(apiKey)
+        guard !trimmedKey.isEmpty, !Task.isCancelled else { return nil }
+
+        let normMedia = mediaType.lowercased() == "tv" || mediaType.lowercased() == "show" ? "show" : "movie"
+        let cleanTitle = CanonicalTitleCleaner.clean(title).trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveTitle = cleanTitle.isEmpty ? title.trimmingCharacters(in: .whitespacesAndNewlines) : cleanTitle
+        let cleanOrig = originalTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanYear = extractFourDigitYear(year)
+
+        let cacheKey: String
+        if let tid = tmdbId, tid > 0 {
+            cacheKey = "tmdb:\(normMedia):\(tid)"
+        } else {
+            let titleKey = CuratedDiscoveryService.normalizeMatchKey(!cleanOrig.isEmpty ? cleanOrig : effectiveTitle)
+            guard !titleKey.isEmpty else { return nil }
+            cacheKey = "title:\(normMedia):\(titleKey)|\(cleanYear)"
+        }
+
+        if session == nil {
+            mdblistLock.lock()
+            let cached = mdblistCache[cacheKey]
+            mdblistLock.unlock()
+            if let cached = cached {
+                let ttl = cached.result != nil ? mdblistCacheTtlSeconds : mdblistNegativeCacheTtlSeconds
+                if Date().timeIntervalSince(cached.storedAt) < ttl {
+                    return cached.result
+                }
+            }
+        }
+
+        let targetSession = session ?? sharedApiSession
+        let safeTimeout = max(1.2, min(timeoutSeconds, 8.0))
+
+        func requestUrl(_ url: URL?) async -> Data? {
+            guard !Task.isCancelled, let url = url else { return nil }
+            var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: safeTimeout)
+            req.httpMethod = "GET"
+            req.setValue("application/json", forHTTPHeaderField: "Accept")
+            req.setValue(desktopUserAgent, forHTTPHeaderField: "User-Agent")
+            guard let (data, resp) = try? await targetSession.marcoData(for: req),
+                  let http = resp as? HTTPURLResponse,
+                  (200...299).contains(http.statusCode)
+            else {
+                return nil
+            }
+            return data
+        }
+
+        var resolved: MdblistRatingResult?
+        if let tid = tmdbId, tid > 0 {
+            let directUrl = buildMdblistMediaInfoUrl(
+                provider: "tmdb",
+                mediaType: normMedia,
+                mediaId: String(tid),
+                apiKey: trimmedKey
+            )
+            if let data = await requestUrl(directUrl) {
+                resolved = parseMdblistJson(data)
+            }
+        }
+        if resolved == nil {
+            let queryTitle = !cleanOrig.isEmpty ? cleanOrig : effectiveTitle
+            if !queryTitle.isEmpty {
+                let searchUrl = buildMdblistSearchUrl(
+                    mediaType: normMedia,
+                    query: queryTitle,
+                    year: cleanYear,
+                    apiKey: trimmedKey
+                )
+                if let searchData = await requestUrl(searchUrl),
+                   let target = pickMdblistSearchTarget(
+                       from: searchData,
+                       targetYear: cleanYear,
+                       defaultMediaType: normMedia
+                   )
+                {
+                    let detailUrl = buildMdblistMediaInfoUrl(
+                        provider: target.provider,
+                        mediaType: target.mediaType,
+                        mediaId: target.mediaId,
+                        apiKey: trimmedKey
+                    )
+                    if let detailData = await requestUrl(detailUrl) {
+                        resolved = parseMdblistJson(detailData)
+                    }
+                }
+            }
+        }
+
+        if session == nil {
+            mdblistLock.lock()
+            if mdblistCache.count > 512 {
+                mdblistCache.removeAll()
+            }
+            mdblistCache[cacheKey] = (result: resolved, storedAt: Date())
+            mdblistLock.unlock()
+        }
+        return resolved
+    }
+
+    /// One-tap connectivity & quota check for user-configured MDBList API Key (Settings page)
+    /// using the official MDBList API v2 endpoints (`/imdb/movie/tt0111161` + `/user` fallback).
+    public static func testMdblistConnectivity(
+        apiKey: String,
+        session: URLSession? = nil
+    ) async -> (ok: Bool, message: String) {
+        let trimmed = normalizeMdblistApiKey(apiKey)
+        guard !trimmed.isEmpty else {
+            return (false, "请先填写 MDBList API Key")
+        }
+        guard let mediaUrl = buildMdblistMediaInfoUrl(
+            provider: "imdb",
+            mediaType: "movie",
+            mediaId: "tt0111161",
+            apiKey: trimmed
+        ) else {
+            return (false, "请求 URL 构造失败")
+        }
+        let targetSession = session ?? sharedApiSession
+
+        func sendProbe(to url: URL) async throws -> (statusCode: Int, data: Data) {
+            var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 8.0)
+            req.httpMethod = "GET"
+            req.setValue("application/json", forHTTPHeaderField: "Accept")
+            req.setValue(desktopUserAgent, forHTTPHeaderField: "User-Agent")
+            let (data, resp) = try await targetSession.marcoData(for: req)
+            let code = (resp as? HTTPURLResponse)?.statusCode ?? 200
+            return (code, data)
+        }
+
+        do {
+            let probe = try await sendProbe(to: mediaUrl)
+            if !(200...299).contains(probe.statusCode) {
+                let apiErr = extractMdblistErrorMessage(from: probe.data)
+                if probe.statusCode == 401 || probe.statusCode == 403 {
+                    return (false, "API Key 无效或已失效 (HTTP \(probe.statusCode))")
+                }
+                if probe.statusCode == 429 {
+                    return (false, "今日免费请求额度已达上限 (HTTP 429)")
+                }
+                if let apiErr = apiErr, !apiErr.isEmpty {
+                    return (false, "服务返回 HTTP \(probe.statusCode)：\(apiErr)")
+                }
+                return (false, "服务返回 HTTP \(probe.statusCode)")
+            }
+
+            if let parsed = parseMdblistJson(probe.data) {
+                if let rt = parsed.rtScore {
+                    return (true, "连接正常 · 已获取官方烂番茄评分（测试片《肖申克的救赎》\(rt)%）")
+                }
+                if let audience = parsed.rtAudienceScore {
+                    return (true, "连接正常 · 已获取官方烂番茄爆米花评分（测试片《肖申克的救赎》\(audience)%）")
+                }
+                return (true, "连接正常 · MDBList API v2 密钥验证通过")
+            }
+
+            if let apiErr = extractMdblistErrorMessage(from: probe.data) {
+                let lowerErr = apiErr.lowercased()
+                if lowerErr.contains("invalid") || lowerErr.contains("unauthorized") || lowerErr.contains("key") {
+                    return (false, "API Key 验证未通过：\(apiErr)")
+                }
+                if lowerErr.contains("limit") || lowerErr.contains("quota") || lowerErr.contains("rate") {
+                    return (false, "今日免费请求额度已达上限：\(apiErr)")
+                }
+            }
+
+            // Fallback verification via `/user?apikey=...` in case the sample media endpoint
+            // returned partial metadata without ratings while the API key itself is valid.
+            if let userUrl = buildMdblistUserUrl(apiKey: trimmed),
+               let userProbe = try? await sendProbe(to: userUrl)
+            {
+                if userProbe.statusCode == 401 || userProbe.statusCode == 403 {
+                    return (false, "API Key 无效或已失效 (HTTP \(userProbe.statusCode))")
+                }
+                if userProbe.statusCode == 429 {
+                    return (false, "今日免费请求额度已达上限 (HTTP 429)")
+                }
+                if (200...299).contains(userProbe.statusCode),
+                   let userRoot = try? JSONSerialization.jsonObject(with: userProbe.data) as? [String: Any],
+                   extractMdblistErrorMessage(from: userProbe.data) == nil,
+                   (userRoot["api_requests"] != nil || userRoot["user_id"] != nil || userRoot["username"] != nil)
+                {
+                    let totalLimit = (userRoot["api_requests"] as? Int)
+                        ?? (userRoot["api_requests"] as? NSNumber)?.intValue
+                        ?? 0
+                    let usedCount = (userRoot["api_requests_count"] as? Int)
+                        ?? (userRoot["api_requests_count"] as? NSNumber)?.intValue
+                        ?? 0
+                    if totalLimit > 0 {
+                        let remaining = max(0, totalLimit - usedCount)
+                        return (true, "连接正常 · MDBList API v2 验证通过（今日剩余额度 \(remaining)/\(totalLimit)）")
+                    }
+                    return (true, "连接正常 · MDBList API v2 验证通过")
+                }
+            }
+
+            return (false, "API Key 验证未通过，请核对 Key 是否复制完整")
+        } catch {
+            return (false, "网络请求失败：\(error.localizedDescription)")
+        }
     }
 
     /// Evaluates match strength of a Douban subject against `targetTitle` using official title,
@@ -3474,6 +4485,7 @@ public final class StylizedTitleLogoService: @unchecked Sendable {
     }
 
     public func clearAllCaches() {
+        Self.clearMdblistCache()
         publicMemoryCache.removeAllObjects()
         privateMemoryCache.removeAllObjects()
         var uniqueEntries: [CoalescedLogoEntry] = []

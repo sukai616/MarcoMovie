@@ -22,6 +22,8 @@ import java.util.concurrent.Future;
 final class SourceController {
     static final int MAX_CACHED_ENGINES_TV = 14;
     static final int MAX_CACHED_ENGINES_MOBILE = 24;
+    private static final int MAX_CACHED_ENGINES_TV_2GB = 32;
+    private static final int MAX_CACHED_ENGINES_TV_HIGH = 56;
     // A live player or account dialog may finish using its existing engine. Reload it on the
     // first lookup after that use ends; a source with the same key in a later config is distinct.
     private static final java.util.Map<SourceEngine, Boolean> pendingAccountReload =
@@ -41,6 +43,28 @@ final class SourceController {
         return tvDevice ? MAX_CACHED_ENGINES_TV : MAX_CACHED_ENGINES_MOBILE;
     }
 
+    static int maxCachedEngines(MainActivity a) {
+        if (a == null || !a.isTvDevice()) return MAX_CACHED_ENGINES_TV_HIGH;
+        try {
+            android.app.ActivityManager am =
+                    (android.app.ActivityManager)
+                            a.getSystemService(android.content.Context.ACTIVITY_SERVICE);
+            if (am != null && !am.isLowRamDevice()) {
+                android.app.ActivityManager.MemoryInfo mi =
+                        new android.app.ActivityManager.MemoryInfo();
+                am.getMemoryInfo(mi);
+                if (mi.totalMem >= 3L * 1024L * 1024L * 1024L) {
+                    return MAX_CACHED_ENGINES_TV_HIGH;
+                }
+                if (mi.totalMem >= 1536L * 1024L * 1024L) {
+                    return MAX_CACHED_ENGINES_TV_2GB;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return MAX_CACHED_ENGINES_TV;
+    }
+
     private static void closeEnginesAsync(final List<SourceEngine> toClose) {
         if (toClose == null || toClose.isEmpty()) return;
         CLOSE_EXECUTOR.execute(
@@ -56,27 +80,17 @@ final class SourceController {
     }
 
     /** 内置多仓地址：无配置时自动依次导入，导入对话框也会预填。 */
-    static final String[] BUILTIN_CONFIG_URLS = {
-        "https://gh-proxy.org/https://raw.githubusercontent.com/wxrjck/-YSC-/refs/heads/main/wx.json",
-        "https://8.163.122.228/ysc",
-        "https://tv.cc0cd.cc.cd",
-        "https://gh-proxy.com/https://raw.githubusercontent.com/noimank/tvbox/main/tvboxmuti.json"
-    };
+    static final String[] BUILTIN_CONFIG_URLS = ConfigLibrary.BUILTIN_ORIGINS;
 
     /** 内置订阅源名称，与 BUILTIN_CONFIG_URLS 一一对应。 */
-    static final String[] BUILTIN_CONFIG_NAMES = {"无邪多仓", "鸟叔多仓", "TV源聚合", "Noimank多仓"};
+    static final String[] BUILTIN_CONFIG_NAMES = ConfigLibrary.BUILTIN_NAMES;
 
     static boolean isBuiltinOrigin(String origin) {
         return !builtinNameFor(origin).isEmpty();
     }
 
     static String builtinNameFor(String origin) {
-        if (origin == null) return "";
-        String o = origin.trim();
-        for (int i = 0; i < BUILTIN_CONFIG_URLS.length; i++) {
-            if (BUILTIN_CONFIG_URLS[i].equals(o)) return BUILTIN_CONFIG_NAMES[i];
-        }
-        return "";
+        return ConfigLibrary.builtinNameFor(origin);
     }
 
     /** 已有配置时：把缺少的内置源补进多仓（不启用、不切换），已存在的改回固定名称。 */
@@ -213,7 +227,12 @@ final class SourceController {
     }
 
     static String builtinConfigText() {
-        return String.join("\n", BUILTIN_CONFIG_URLS);
+        StringBuilder sb = new StringBuilder();
+        for (String url : BUILTIN_CONFIG_URLS) {
+            if (sb.length() > 0) sb.append('\n');
+            sb.append(url);
+        }
+        return sb.toString();
     }
 
     /** 同一进程内只自动尝试一次，避免页面重建时重复请求。 */
@@ -350,6 +369,11 @@ final class SourceController {
                                         && cfg != null)));
     }
 
+    static boolean shouldTryWebViewFallback(
+            boolean prefEnabled, boolean searchFastFail, Throwable jsError) {
+        return prefEnabled && !searchFastFail && WebViewJsEngine.shouldFallbackFromJsError(jsError);
+    }
+
     static String siteSupportSummary(MainActivity a, Cms.Config cfg, Cms.Site s) {
         if (s == null) return "该线路当前不可用";
         if (!a.prefs.getBoolean(Prefs.EXPERIMENTAL_CSP, true)
@@ -375,20 +399,25 @@ final class SourceController {
         List<SourceEngine> evicted = new ArrayList<>();
         synchronized (a) {
             a.engineEpoch++;
-            if (a.engines.isEmpty()) return 0;
-            java.util.Iterator<java.util.Map.Entry<String, SourceEngine>> it =
-                    a.engines.entrySet().iterator();
-            while (it.hasNext()) {
-                java.util.Map.Entry<String, SourceEngine> entry = it.next();
-                String key = entry.getKey();
-                if (accountEngineInUse(a, key)) {
-                    pendingAccountReload.put(entry.getValue(), Boolean.TRUE);
-                    continue;
+            if (a.detailCache != null) {
+                a.detailCache.clear();
+            }
+            if (!a.engines.isEmpty()) {
+                java.util.Iterator<java.util.Map.Entry<String, SourceEngine>> it =
+                        a.engines.entrySet().iterator();
+                while (it.hasNext()) {
+                    java.util.Map.Entry<String, SourceEngine> entry = it.next();
+                    String key = entry.getKey();
+                    if (accountEngineInUse(a, key)) {
+                        pendingAccountReload.put(entry.getValue(), Boolean.TRUE);
+                        continue;
+                    }
+                    evicted.add(entry.getValue());
+                    it.remove();
                 }
-                evicted.add(entry.getValue());
-                it.remove();
             }
         }
+        CspEngine.evictPureDexLoadersForCookieSync();
         if (!evicted.isEmpty()) {
             closeEnginesAsync(evicted);
         }
@@ -441,6 +470,9 @@ final class SourceController {
         if (retired != null) {
             closeEnginesAsync(java.util.Collections.singletonList(retired));
         }
+        long remainingBudget = RequestScope.remainingBudgetMs();
+        long waitTimeoutMs =
+                remainingBudget > 0L && remainingBudget < Long.MAX_VALUE ? remainingBudget : 0L;
         return a.engineInitializations.get(
                 epoch + ":" + s.key,
                 () -> {
@@ -464,7 +496,7 @@ final class SourceController {
                     if (api.startsWith(com.pilipala.emby.EmbyLibrary.PREFIX))
                         raw = new EmbyEngine(a, s);
                     else if (api.startsWith(AlistEngine.PREFIX)) raw = new AlistEngine(a, s);
-                    else if (api.startsWith("catpaw://")) raw = new CatPawEngine(a, s);
+                    else if (api.startsWith("catpaw://")) raw = new CatPawEngine(a, snapshot, s);
                     else if (HttpT4Engine.eligible(s)) raw = new HttpT4Engine(s);
                     else if (s.supported()) raw = new JsonCmsEngine(s);
                     else if (a.prefs.getBoolean(Prefs.EXPERIMENTAL_CSP, true)
@@ -514,8 +546,10 @@ final class SourceController {
                         } catch (JsEngine.DrpyRuleDetected rule) {
                             raw = new DrpyEngine(a, snapshot, s, rule.source);
                         } catch (Throwable jsError) {
-                            if (a.prefs.getBoolean(Prefs.WEBVIEW_JS_FALLBACK, true)
-                                    && WebViewJsEngine.shouldFallbackFromJsError(jsError)) {
+                            if (shouldTryWebViewFallback(
+                                    a.prefs.getBoolean(Prefs.WEBVIEW_JS_FALLBACK, true),
+                                    RequestScope.isSearchFastFail(),
+                                    jsError)) {
                                 AppLog.w(
                                         "SourceController",
                                         "QuickJS failed for "
@@ -545,7 +579,7 @@ final class SourceController {
                             if (raw instanceof JsEngine) ((JsEngine) raw).activate();
                             a.engines.put(s.key, created);
                             accepted = true;
-                            int cap = maxCachedEngines(a.isTvDevice());
+                            int cap = maxCachedEngines(a);
                             if (a.engines.size() > cap) {
                                 String selectedKey =
                                         a.prefs != null
@@ -579,7 +613,8 @@ final class SourceController {
                     if (accepted) return created;
                     created.close();
                     throw new IOException("配置已更改，请重新选择来源");
-                });
+                },
+                waitTimeoutMs);
     }
 
     private static final Object PROXY_LOCK = new Object();
@@ -588,6 +623,7 @@ final class SourceController {
         synchronized (PROXY_LOCK) {
             if (a.localProxy == null || a.localProxy.closed) {
                 a.localProxy = new LocalProxy(a.getApplication(), snapshot);
+                CspEngine.syncAllPluginProxyPorts(ProxyAddress.port);
             } else if (snapshot != null) {
                 a.localProxy.config = snapshot;
             }
@@ -599,6 +635,7 @@ final class SourceController {
         GlobalSearchScreen.invalidateContext(a);
         a.liveSession = null;
         CspEngine.resetActiveProxy();
+        TvNativeCheckClient.resetSharedPageClient();
         if (a.detailPrefetch != null) a.detailPrefetch.cancel(true);
         a.detailCache.clear();
         a.homeData.clear();
@@ -780,7 +817,7 @@ final class SourceController {
         if (a == null || a.privateMode || a.reduced || site == null || id == null || id.isEmpty()) {
             return null;
         }
-        if (isConfigOrNetdiskSite(site)) return null;
+        if (isConfigOrNetdiskSite(site) || site.isNetdiskSite()) return null;
         if (site.api != null && site.api.contains("fixture.test")) return null;
         java.io.File cacheRoot = a.getCacheDir();
         if (cacheRoot == null) return null;
@@ -848,7 +885,9 @@ final class SourceController {
                 || video == null
                 || video.id == null
                 || video.id.isEmpty()) return;
-        if (isConfigOrNetdiskSite(site) || isConfigOrNetdiskActionCard(site, video)) return;
+        if (isConfigOrNetdiskSite(site)
+                || site.isNetdiskSite()
+                || isConfigOrNetdiskActionCard(site, video)) return;
         if (ListingRoute.isRedirect(video.tag, video.action, video.id)) return;
         if (SearchCoordinator.isSiteWedged(site.key)) return;
         // Speculation must never initialize a new source, and keeps at most one in-flight request.
@@ -911,12 +950,17 @@ final class SourceController {
     }
 
     static String usableDetailResponse(String raw) {
+        return parseUsableDetail(raw) != null ? raw : null;
+    }
+
+    static Cms.Video parseUsableDetail(String raw) {
         if (raw == null) return null;
         try {
             Cms.Listing listing = Cms.listing(raw);
-            return !listing.videos.isEmpty() && Cms.hasReadyLines(listing.videos.get(0))
-                    ? raw
-                    : null;
+            if (!listing.videos.isEmpty() && Cms.hasReadyLines(listing.videos.get(0))) {
+                return listing.videos.get(0);
+            }
+            return null;
         } catch (Exception invalid) {
             return null;
         }
@@ -956,23 +1000,27 @@ final class SourceController {
                                 timing.dispatched = SystemClock.elapsedRealtime();
                                 final boolean skipDetailCache =
                                         refresh || site != null && site.isNetdiskSite();
-                                String raw =
-                                        skipDetailCache
-                                                ? null
-                                                : usableDetailResponse(a.detailCache.get(key));
-                                if (raw == null && !skipDetailCache) {
-                                    String disk =
-                                            usableDetailResponse(readDetailDiskCache(a, site, id));
-                                    if (disk != null) {
-                                        raw = disk;
-                                        if (detailContext.matches(
-                                                a.config, a.privateMode, a.engineEpoch)) {
-                                            a.detailCache.put(key, disk);
+                                String raw = null;
+                                Cms.Video cachedVideo = null;
+                                if (!skipDetailCache) {
+                                    String memRaw = a.detailCache.get(key);
+                                    cachedVideo = parseUsableDetail(memRaw);
+                                    if (cachedVideo != null) {
+                                        raw = memRaw;
+                                    } else {
+                                        String diskRaw = readDetailDiskCache(a, site, id);
+                                        cachedVideo = parseUsableDetail(diskRaw);
+                                        if (cachedVideo != null) {
+                                            raw = diskRaw;
+                                            if (detailContext.matches(
+                                                    a.config, a.privateMode, a.engineEpoch)) {
+                                                a.detailCache.put(key, diskRaw);
+                                            }
                                         }
                                     }
                                 }
-                                timing.cached = raw != null;
-                                if (raw == null) {
+                                timing.cached = cachedVideo != null;
+                                if (cachedVideo == null) {
                                     final long[] phases = new long[2];
                                     raw =
                                             a.detailFlights.get(
@@ -1004,16 +1052,22 @@ final class SourceController {
                                     timing.engineReady =
                                             timing.returned = SystemClock.elapsedRealtime();
                                 if (Thread.currentThread().isInterrupted()) return;
-                                Cms.Listing listing = Cms.listing(raw);
-                                if (listing.videos.isEmpty()) throw new IOException("来源没有返回影片详情");
+                                Cms.Video video = cachedVideo;
+                                if (video == null) {
+                                    Cms.Listing listing = Cms.listing(raw);
+                                    if (listing.videos.isEmpty())
+                                        throw new IOException("来源没有返回影片详情");
+                                    video = listing.videos.get(0);
+                                }
                                 timing.parsed = SystemClock.elapsedRealtime();
-                                Cms.Video video = listing.videos.get(0);
-                                if ((video.id == null || video.id.trim().isEmpty()) && id != null) {
-                                    video.id = id.trim();
+                                final Cms.Video resolvedVideo = video;
+                                if ((resolvedVideo.id == null || resolvedVideo.id.trim().isEmpty())
+                                        && id != null) {
+                                    resolvedVideo.id = id.trim();
                                 }
                                 if (!timing.cached
                                         && (site == null || !site.isNetdiskSite())
-                                        && Cms.hasReadyLines(video)
+                                        && Cms.hasReadyLines(resolvedVideo)
                                         && detailContext.matches(
                                                 a.config, a.privateMode, a.engineEpoch)) {
                                     a.detailCache.put(key, raw);
@@ -1029,7 +1083,7 @@ final class SourceController {
                                                             a.config, a.privateMode, a.engineEpoch))
                                                 return;
                                             try {
-                                                done.accept(video);
+                                                done.accept(resolvedVideo);
                                                 a.root.postOnAnimation(timing::ready);
                                             } catch (Throwable error) {
                                                 a.paragraph("详情数据无法显示，请返回后重试。");
@@ -1127,7 +1181,9 @@ final class SourceController {
                         || s.startsWith("响应超过")
                         || s.startsWith("剧集返回")
                         || s.startsWith("媒体地址返回")
-                        || s.startsWith("此剧集"))) return s;
+                        || s.startsWith("此剧集")
+                        || s.startsWith("该网盘")
+                        || s.startsWith("CatPaw "))) return s;
         return "连接超时、来源不可达或数据格式不受支持。请检查配置与网络后重试。";
     }
 
@@ -1959,8 +2015,53 @@ final class SourceController {
      * config), persists each individual HTTP subscription in {@link ConfigLibrary}, and merges all
      * bundles into an auto-grouped {@link Cms.Config}.
      */
+    private static String injectPreservedDepots(
+            String rawJson, org.json.JSONArray preserveDepots, String preserveWarehouseRoot) {
+        if (rawJson == null || preserveDepots == null || preserveDepots.length() == 0) {
+            return rawJson;
+        }
+        try {
+            org.json.JSONObject obj = new org.json.JSONObject(Cms.withoutComments(rawJson));
+            org.json.JSONArray existing = obj.optJSONArray(com.pilipala.source.Warehouse.DEPOTS);
+            if (existing == null || existing.length() == 0) {
+                org.json.JSONArray clean = new org.json.JSONArray();
+                for (int i = 0; i < preserveDepots.length(); i++) {
+                    org.json.JSONObject row = preserveDepots.optJSONObject(i);
+                    if (row == null) continue;
+                    String u = row.optString("url", "").trim();
+                    if (u.isEmpty()) continue;
+                    org.json.JSONObject copy = new org.json.JSONObject();
+                    copy.put("name", row.optString("name", "子仓库 " + (i + 1)));
+                    copy.put("url", u);
+                    clean.put(copy);
+                }
+                if (clean.length() > 0) {
+                    obj.put(com.pilipala.source.Warehouse.DEPOTS, clean);
+                }
+            }
+            if (preserveWarehouseRoot != null
+                    && !preserveWarehouseRoot.trim().isEmpty()
+                    && obj.optString(com.pilipala.source.Warehouse.ROOT, "").trim().isEmpty()) {
+                obj.put(com.pilipala.source.Warehouse.ROOT, preserveWarehouseRoot.trim());
+            }
+            return obj.toString();
+        } catch (Throwable ignored) {
+            return rawJson;
+        }
+    }
+
     static SubscriptionManager.MergedResult fetchAndMergeImportSpecs(
             MainActivity a, List<SubscriptionManager.ImportSpec> specs, boolean appendToExisting)
+            throws Exception {
+        return fetchAndMergeImportSpecs(a, specs, appendToExisting, null, "");
+    }
+
+    static SubscriptionManager.MergedResult fetchAndMergeImportSpecs(
+            MainActivity a,
+            List<SubscriptionManager.ImportSpec> specs,
+            boolean appendToExisting,
+            org.json.JSONArray preserveDepots,
+            String preserveWarehouseRoot)
             throws Exception {
         if (specs == null || specs.isEmpty()) {
             throw new IOException("请至少提供一个有效的订阅地址");
@@ -2006,48 +2107,51 @@ final class SourceController {
                                 t.setDaemon(true);
                                 return t;
                             });
-            List<Future<FetchedSpecOutcome>> futures = new ArrayList<>(specs.size());
-            for (final SubscriptionManager.ImportSpec spec : specs) {
-                futures.add(
-                        batchPool.submit(
-                                () -> {
-                                    FetchedSpecOutcome o = new FetchedSpecOutcome(spec);
-                                    try {
-                                        String origin = importOrigin(spec.url);
-                                        String fetched = fetchImport(a, spec.url);
-                                        o.parsed = Cms.parseConfig(fetched, origin);
-                                        o.effectiveOrigin =
-                                                !o.parsed.warehouse.isEmpty()
-                                                        ? o.parsed.warehouse
-                                                        : (!o.parsed.origin.isEmpty()
-                                                                ? o.parsed.origin
-                                                                : origin);
-                                        o.savedName =
-                                                !spec.name.isEmpty()
-                                                        ? spec.name
-                                                        : configName(o.parsed);
-                                    } catch (Exception err) {
-                                        o.error = err;
-                                    }
-                                    return o;
-                                }));
-            }
-            for (int i = 0; i < futures.size(); i++) {
-                SubscriptionManager.ImportSpec spec = specs.get(i);
-                Future<FetchedSpecOutcome> f = futures.get(i);
-                FetchedSpecOutcome o = new FetchedSpecOutcome(spec);
-                try {
-                    o = f.get(20L, java.util.concurrent.TimeUnit.SECONDS);
-                } catch (Exception err) {
-                    f.cancel(true);
-                    o.error =
-                            err instanceof java.util.concurrent.TimeoutException
-                                    ? new IOException("读取子仓库超时 (20s): " + spec.url)
-                                    : err;
+            try {
+                List<Future<FetchedSpecOutcome>> futures = new ArrayList<>(specs.size());
+                for (final SubscriptionManager.ImportSpec spec : specs) {
+                    futures.add(
+                            batchPool.submit(
+                                    () -> {
+                                        FetchedSpecOutcome o = new FetchedSpecOutcome(spec);
+                                        try {
+                                            String origin = importOrigin(spec.url);
+                                            String fetched = fetchImport(a, spec.url);
+                                            o.parsed = Cms.parseConfig(fetched, origin);
+                                            o.effectiveOrigin =
+                                                    !o.parsed.warehouse.isEmpty()
+                                                            ? o.parsed.warehouse
+                                                            : (!o.parsed.origin.isEmpty()
+                                                                    ? o.parsed.origin
+                                                                    : origin);
+                                            o.savedName =
+                                                    !spec.name.isEmpty()
+                                                            ? spec.name
+                                                            : configName(o.parsed);
+                                        } catch (Exception err) {
+                                            o.error = err;
+                                        }
+                                        return o;
+                                    }));
                 }
-                fetchedOutcomes.add(o);
+                for (int i = 0; i < futures.size(); i++) {
+                    SubscriptionManager.ImportSpec spec = specs.get(i);
+                    Future<FetchedSpecOutcome> f = futures.get(i);
+                    FetchedSpecOutcome o = new FetchedSpecOutcome(spec);
+                    try {
+                        o = f.get(20L, java.util.concurrent.TimeUnit.SECONDS);
+                    } catch (Exception err) {
+                        f.cancel(true);
+                        o.error =
+                                err instanceof java.util.concurrent.TimeoutException
+                                        ? new IOException("读取子仓库超时 (20s): " + spec.url)
+                                        : err;
+                    }
+                    fetchedOutcomes.add(o);
+                }
+            } finally {
+                batchPool.shutdownNow();
             }
-            batchPool.shutdownNow();
         }
         boolean useTvMultiSource =
                 a.isTvDevice()
@@ -2068,10 +2172,13 @@ final class SourceController {
                     continue;
                 }
                 try {
+                    String persistedRaw =
+                            injectPreservedDepots(
+                                    o.parsed.raw, preserveDepots, preserveWarehouseRoot);
                     TvMultiSourceStore.SubscriptionRecord rec =
                             a.multiSourceStore.registerSubscription(
                                     library,
-                                    o.parsed.raw,
+                                    persistedRaw,
                                     o.effectiveOrigin,
                                     o.savedName,
                                     true,
@@ -2215,8 +2322,27 @@ final class SourceController {
             if (lastError != null) throw lastError;
             throw new IOException("未能成功读取任何订阅源，请检查地址与网络");
         }
-        return SubscriptionManager.mergeSources(
-                new ArrayList<SubscriptionManager.SourceBundle>(ordered.values()));
+        SubscriptionManager.MergedResult mergedResult =
+                SubscriptionManager.mergeSources(
+                        new ArrayList<SubscriptionManager.SourceBundle>(ordered.values()));
+        if (preserveDepots != null
+                && preserveDepots.length() > 0
+                && mergedResult != null
+                && mergedResult.config != null
+                && (mergedResult.config.depots == null
+                        || mergedResult.config.depots.length() == 0)) {
+            String enrichedRaw =
+                    injectPreservedDepots(
+                            mergedResult.rawJson, preserveDepots, preserveWarehouseRoot);
+            Cms.Config enrichedCfg = Cms.parseConfig(enrichedRaw, mergedResult.origin);
+            return new SubscriptionManager.MergedResult(
+                    enrichedCfg,
+                    enrichedRaw,
+                    mergedResult.origin,
+                    mergedResult.groupNames,
+                    mergedResult.sourceCount);
+        }
+        return mergedResult;
     }
 
     /**
@@ -2634,7 +2760,7 @@ final class SourceController {
 
     static void showUdpxyDialog(MainActivity a) {
         LinearLayout panel = a.vertical();
-        panel.setPadding(a.dp(4), a.dp(6), a.dp(4), a.dp(4));
+        if (!a.isTvDevice()) panel.setPadding(a.dp(4), a.dp(6), a.dp(4), a.dp(4));
         TextView tip =
                 a.text(
                         "填写路由器或 NAS 上的 udpxy / rtp2httpd 单播代理根地址后，列表中 rtp:// 与 udp:// 运营商高清组播源将自动转为"
@@ -2660,6 +2786,7 @@ final class SourceController {
                 TvQrInputHelper.wrap(a, input, "组播网关地址"), new LinearLayout.LayoutParams(-1, -2));
         AppDialog.Builder builder =
                 new AppDialog.Builder(a)
+                        .live()
                         .setTitle("组播转单播网关 (udpxy)")
                         .setView(panel)
                         .setNegativeButton("取消", null)
@@ -2674,14 +2801,11 @@ final class SourceController {
                                                 .putString(Prefs.LIVE_UDPXY_URL, norm)
                                                 .apply();
                                         LiveController.clearCatalogCache();
-                                        a.toast(
-                                                norm.isEmpty()
-                                                        ? "已关闭 udpxy 组播重写"
-                                                        : "已保存组播网关：" + norm);
+                                        a.toast(norm.isEmpty() ? "已关闭 udpxy 组播重写" : "已保存组播网关");
                                         if (!a.isTvDevice()) MobileShell.show(a);
                                         else a.refresh();
                                     } catch (Exception ex) {
-                                        a.toast(a.message(ex));
+                                        a.toast(a.isTvDevice() ? "地址无效，请检查后重试" : a.message(ex));
                                     }
                                 });
         if (!current.isEmpty()) {
@@ -2700,17 +2824,17 @@ final class SourceController {
 
     static void showEpgDialog(MainActivity a) {
         LinearLayout panel = a.vertical();
-        panel.setPadding(a.dp(4), a.dp(6), a.dp(4), a.dp(4));
+        if (!a.isTvDevice()) panel.setPadding(a.dp(4), a.dp(6), a.dp(4), a.dp(4));
         TextView tip =
                 a.text(
-                        "填写自定义 XMLTV 节目单地址（支持 .xml 与 .xml.gz，留空则自动读取 M3U 头部声明的 x-tvg-url）：",
+                        "填写自定义节目单地址（支持 XMLTV .xml / .xml.gz / .zip 及 DIYP 接口 ?ch={name}&date={date}，留空自动读取订阅声明）：",
                         13,
                         MainActivity.MUTED);
         panel.addView(tip);
         a.gap(panel, 10);
         final android.widget.EditText input = new android.widget.EditText(a);
         input.setSingleLine(true);
-        input.setHint("例如 https://…/epg.xml.gz");
+        input.setHint("例如 https://…/epg.xml.gz 或 https://…/?ch={name}&date={date}");
         input.setHintTextColor(0xff6b7280);
         input.setTextColor(MainActivity.WHITE);
         input.setTextSize(14);
@@ -2725,7 +2849,8 @@ final class SourceController {
                 TvQrInputHelper.wrap(a, input, "EPG 节目单地址"), new LinearLayout.LayoutParams(-1, -2));
         AppDialog.Builder builder =
                 new AppDialog.Builder(a)
-                        .setTitle("自定义 XMLTV 节目单 (EPG)")
+                        .live()
+                        .setTitle("自定义节目单 (EPG)")
                         .setView(panel)
                         .setNegativeButton("取消", null)
                         .setPositiveButton(
@@ -2736,12 +2861,13 @@ final class SourceController {
                                         a.prefs.edit().remove(Prefs.LIVE_EPG_URL).apply();
                                         LiveController.clearCatalogCache();
                                         a.toast("已恢复使用列表自带 EPG");
-                                    } else if (!Cms.isHttp(raw)) {
-                                        a.toast("请输入有效的 HTTP(S) XMLTV 地址");
+                                    } else if (!Cms.isHttp(raw.split("[,\\s]+")[0].trim())) {
+                                        a.toast("请输入有效的 HTTP(S) 节目单地址");
                                         return;
                                     } else {
                                         try {
-                                            String norm = Cms.normalizeHttp(raw);
+                                            String norm =
+                                                    LiveEpgService.normalizeEpgUrlForStorage(raw);
                                             a.prefs
                                                     .edit()
                                                     .putString(Prefs.LIVE_EPG_URL, norm)
@@ -2749,7 +2875,7 @@ final class SourceController {
                                             LiveController.clearCatalogCache();
                                             a.toast("已保存 EPG 节目单地址");
                                         } catch (Exception ex) {
-                                            a.toast(a.message(ex));
+                                            a.toast(a.isTvDevice() ? "地址无效，请检查后重试" : a.message(ex));
                                             return;
                                         }
                                     }
@@ -2789,7 +2915,7 @@ final class SourceController {
 
     static void showLiveImportDialog(MainActivity a) {
         LinearLayout panel = a.vertical();
-        panel.setPadding(a.dp(4), a.dp(6), a.dp(4), a.dp(4));
+        if (!a.isTvDevice()) panel.setPadding(a.dp(4), a.dp(6), a.dp(4), a.dp(4));
 
         java.util.List<LiveQualityPolicy.CustomLiveSource> savedList =
                 LiveQualityPolicy.parseCustomSources(
@@ -2871,7 +2997,7 @@ final class SourceController {
         panel.addView(
                 liveDialogAction(
                         a,
-                        "📂 选择本地直播源文件 (TXT / M3U / JSON)",
+                        "选择本地直播源文件",
                         false,
                         () -> {
                             if (holder[0] != null) holder[0].dismiss();
@@ -2884,7 +3010,7 @@ final class SourceController {
         panel.addView(
                 liveDialogAction(
                         a,
-                        udpxyCur.isEmpty() ? "🌐 配置路由器 udpxy 组播转单播网关" : "🌐 udpxy 网关：" + udpxyCur,
+                        udpxyCur.isEmpty() ? "配置组播网关" : "组播网关 · 已配置",
                         false,
                         () -> {
                             if (holder[0] != null) holder[0].dismiss();
@@ -2894,77 +3020,26 @@ final class SourceController {
         a.gap(panel, 8);
 
         if (a.config != null) {
-            try {
-                List<LiveCatalog.Source> embedded =
-                        LiveCatalog.sources(a.config.raw, a.configOrigin);
-                if (!embedded.isEmpty())
-                    panel.addView(
-                            liveDialogAction(
-                                    a,
-                                    "管理订阅自带直播源",
-                                    false,
-                                    () -> {
-                                        LinearLayout feedList = a.vertical();
-                                        for (LiveCatalog.Source feed : embedded) {
-                                            String id = LiveController.liveFeedId(feed);
-                                            android.widget.Button choice =
-                                                    a.navButton("", "feed-" + id, () -> {});
-                                            Runnable label =
-                                                    () ->
-                                                            choice.setText(
-                                                                    (a.prefs
-                                                                                            .getStringSet(
-                                                                                                    Prefs
-                                                                                                            .TV_DISABLED_LIVE_FEEDS,
-                                                                                                    java
-                                                                                                            .util
-                                                                                                            .Collections
-                                                                                                            .emptySet())
-                                                                                            .contains(
-                                                                                                    id)
-                                                                                    ? "已停用 · "
-                                                                                    : "已启用 · ")
-                                                                            + feed.owner
-                                                                            + " · "
-                                                                            + feed.name);
-                                            label.run();
-                                            choice.setOnClickListener(
-                                                    v -> {
-                                                        java.util.Set<String> disabled =
-                                                                new java.util.HashSet<>(
-                                                                        a.prefs.getStringSet(
-                                                                                Prefs
-                                                                                        .TV_DISABLED_LIVE_FEEDS,
-                                                                                java.util
-                                                                                        .Collections
-                                                                                        .emptySet()));
-                                                        if (!disabled.remove(id)) disabled.add(id);
-                                                        a.prefs
-                                                                .edit()
-                                                                .putStringSet(
-                                                                        Prefs
-                                                                                .TV_DISABLED_LIVE_FEEDS,
-                                                                        disabled)
-                                                                .apply();
-                                                        LiveController.invalidateFeedCache();
-                                                        label.run();
-                                                    });
-                                            feedList.addView(choice);
-                                        }
-                                        new AppDialog.Builder(a)
-                                                .setTitle("订阅自带直播源")
-                                                .setView(feedList)
-                                                .setPositiveButton("完成", null)
-                                                .show();
-                                    }));
-            } catch (Exception ignored) {
-            }
+            panel.addView(
+                    liveDialogAction(
+                            a,
+                            "订阅自带直播源 · 启用或停用",
+                            false,
+                            () ->
+                                    TvLiveSourceManager.showSubscriptions(
+                                            a,
+                                            () -> {
+                                                if (holder[0] != null) holder[0].dismiss();
+                                                a.refresh();
+                                            })),
+                    new LinearLayout.LayoutParams(-1, -2));
+            a.gap(panel, 8);
         }
         String epgCur = a.prefs.getString(Prefs.LIVE_EPG_URL, "");
         panel.addView(
                 liveDialogAction(
                         a,
-                        epgCur.isEmpty() ? "📅 配置自定义 XMLTV 节目单 (EPG)" : "📅 自定义 EPG：已配置",
+                        epgCur.isEmpty() ? "配置 XMLTV 节目单" : "节目单 · 已配置",
                         false,
                         () -> {
                             if (holder[0] != null) holder[0].dismiss();
@@ -2974,6 +3049,7 @@ final class SourceController {
 
         AppDialog.Builder builder =
                 new AppDialog.Builder(a)
+                        .live()
                         .setTitle("导入或管理直播源")
                         .setView(panel)
                         .setNegativeButton("取消", null)
@@ -2989,7 +3065,7 @@ final class SourceController {
                                 });
         if (!savedList.isEmpty()) {
             builder.setNeutralButton(
-                    "管理/移除 (" + savedList.size() + ")",
+                    "管理 (" + savedList.size() + ")",
                     (d, w) -> showManageCustomLiveSourcesDialog(a, savedList));
         }
         holder[0] = builder.create();
@@ -3107,12 +3183,17 @@ final class SourceController {
 
     private static void showManageCustomLiveSourcesDialog(
             MainActivity a, java.util.List<LiveQualityPolicy.CustomLiveSource> savedList) {
+        if (a.isTvDevice()) {
+            TvLiveSourceManager.show(a, savedList);
+            return;
+        }
         String[] labels = new String[savedList.size() + 1];
         for (int i = 0; i < savedList.size(); i++) {
             labels[i] = "移除 · " + savedList.get(i).name;
         }
         labels[savedList.size()] = "清空全部自定义直播源";
         new AppDialog.Builder(a)
+                .live()
                 .setTitle("管理已添加的直播源")
                 .setItems(
                         labels,
@@ -3331,7 +3412,12 @@ final class SourceController {
                                     else a.refresh();
                                 });
                     } catch (Exception e) {
-                        a.ui.post(() -> a.toast("直播源导入失败：" + a.message(e)));
+                        a.ui.post(
+                                () ->
+                                        a.toast(
+                                                a.isTvDevice()
+                                                        ? "直播源导入失败，请检查地址或文件格式"
+                                                        : "直播源导入失败：" + a.message(e)));
                     }
                 });
     }
@@ -3601,6 +3687,7 @@ final class SourceController {
             pointerStore.applyPointers(nextPointers);
         }
         a.closeEngines();
+        SourcePicker.clearCachedShell(a);
         a.config = c;
         a.configOrigin = targetOrigin;
         if (!isLocalFile && !incomingIsEffectiveRuntime) {

@@ -972,20 +972,12 @@ final class ImmersivePoster extends FrameLayout {
         return sb.toString();
     }
 
+    static String extractYearFallback(String explicitYear, String rawTitle) {
+        return TvTitleNormalizer.extractYearFallback(explicitYear, rawTitle);
+    }
+
     static String normalizeTitleForBackdrop(String rawTitle) {
-        if (rawTitle == null) return "";
-        String base =
-                rawTitle.replaceAll(
-                                "(?i)\\b(2160p|1080p|720p|4k|hdr|dv|hq|hd|bd|remux|bluray|web-?dl|mp4|mkv|x264|x265|hevc|h264|h265)\\b",
-                                "")
-                        .replaceAll(
-                                "【(?![^】]*(?:动态漫|漫剧|短漫|漫画|真人|第\\s*[一二三四五六七八九十2-9]+\\s*[季部]|(?i)season\\s*\\d))[^】]*】|\\[(?![^\\]]*(?:动态漫|漫剧|短漫|漫画|真人|第\\s*[一二三四五六七八九十2-9]+\\s*[季部]|(?i)season\\s*\\d))[^\\]]*\\]|\\((?![^)]*(?:动态漫|漫剧|短漫|漫画|真人|第\\s*[一二三四五六七八九十2-9]+\\s*[季部]|(?i)season\\s*\\d))[^)]*\\)|（(?![^）]*(?:动态漫|漫剧|短漫|漫画|真人|第\\s*[一二三四五六七八九十2-9]+\\s*[季部]|(?i)season\\s*\\d))[^）]*）",
-                                " ")
-                        .replaceAll("(全集|高清|超清|未删减|国语|粤语|双语|中字|特效字幕|完结|更新至.*)", "")
-                        .replaceAll("(?<=[\\u4e00-\\u9fa5A-Za-z])\\s*(?:19|20)\\d{2}\\s*$", "")
-                        .replaceAll("\\s{2,}", " ")
-                        .trim();
-        return base.isEmpty() ? rawTitle.trim() : base;
+        return TvTitleNormalizer.normalizeTitleForBackdrop(rawTitle);
     }
 
     static String extractSequelPrefixBeforeSubtitle(String s) {
@@ -1311,7 +1303,7 @@ final class ImmersivePoster extends FrameLayout {
         if (item == null || item.title == null) return false;
         String cleanTitle = normalizeTitleForBackdrop(item.title);
         if (cleanTitle.isEmpty()) return false;
-        String cleanYear = extractFourDigitYear(item.year);
+        String cleanYear = extractYearFallback(item.year, item.title);
         String cacheKey = wideCacheKey(cleanTitle, cleanYear);
         Bitmap cached = WIDE_MEM_CACHE.get(cacheKey);
         if ((cached == null || cached.isRecycled()) && !cleanYear.isEmpty()) {
@@ -1324,7 +1316,7 @@ final class ImmersivePoster extends FrameLayout {
         if (a == null || item == null || item.title == null) return false;
         String cleanTitle = normalizeTitleForBackdrop(item.title);
         if (cleanTitle.isEmpty()) return false;
-        String cleanYear = extractFourDigitYear(item.year);
+        String cleanYear = extractYearFallback(item.year, item.title);
         String cacheKey = wideCacheKey(cleanTitle, cleanYear);
         Bitmap mem = WIDE_MEM_CACHE.get(cacheKey);
         if (mem != null && !mem.isRecycled()) return true;
@@ -1345,7 +1337,7 @@ final class ImmersivePoster extends FrameLayout {
     static ArtworkBundle peekMemoryArtwork(Cms.Video item) {
         if (item == null || item.title == null) return null;
         String title = normalizeTitleForBackdrop(item.title);
-        return cachedArtworkBundle(title, extractFourDigitYear(item.year));
+        return cachedArtworkBundle(title, extractYearFallback(item.year, item.title));
     }
 
     private static ArtworkBundle cachedArtworkBundle(String title, String year) {
@@ -1367,7 +1359,7 @@ final class ImmersivePoster extends FrameLayout {
         if (item == null || item.title == null) return null;
         String cleanTitle = normalizeTitleForBackdrop(item.title);
         if (cleanTitle.isEmpty()) return null;
-        String cleanYear = extractFourDigitYear(item.year);
+        String cleanYear = extractYearFallback(item.year, item.title);
         String key = wideCacheKey(cleanTitle, cleanYear);
         ArtworkBundle bundle = cachedArtworkBundle(cleanTitle, cleanYear);
         if (context != null) {
@@ -1439,7 +1431,7 @@ final class ImmersivePoster extends FrameLayout {
         String[] emby = extractEmbyArtworkUrls(item.poster);
         if (emby != null) {
             String cleanTitle = normalizeTitleForBackdrop(item.title);
-            String cleanYear = extractFourDigitYear(item.year);
+            String cleanYear = extractYearFallback(item.year, item.title);
             if (!cleanTitle.isEmpty()) {
                 int def = MobileDetailScreen.defaultAmbientForTitle(item.title);
                 ArtworkBundle bundle =
@@ -1464,7 +1456,7 @@ final class ImmersivePoster extends FrameLayout {
             MainActivity a, Cms.Video item, int viewWidthPx, int viewHeightPx) {
         if (a == null || item == null || item.title == null || item.title.trim().isEmpty()) return;
         String cleanTitle = normalizeTitleForBackdrop(item.title);
-        String cleanYear = extractFourDigitYear(item.year);
+        String cleanYear = extractYearFallback(item.year, item.title);
         boolean likelyTvSeries = !"电影".equals(item.tag);
         if (hasWideBackdropInCache(item)) {
             ArtworkBundle b = peekResolvedArtwork(a, item);
@@ -1611,7 +1603,7 @@ final class ImmersivePoster extends FrameLayout {
         if (item.poster != null && item.poster.contains("fixture.test")) return;
         prewarmDiskIndexAsync(a);
 
-        final String cleanYear = extractFourDigitYear(item.year);
+        final String cleanYear = extractYearFallback(item.year, item.title);
         final String cacheKey = wideCacheKey(cleanTitle, cleanYear);
         final HeroArtworkCallback artCb =
                 colorsCallback instanceof HeroArtworkCallback
@@ -2622,7 +2614,7 @@ final class ImmersivePoster extends FrameLayout {
         if (posterUrl != null && posterUrl.contains("fixture.test")) return;
         if ("选集响应样本".equals(cleanTitle) || "独立调度".equals(cleanTitle)) return;
 
-        final String cleanYear = extractFourDigitYear(rawYear);
+        final String cleanYear = extractYearFallback(rawYear, rawTitle);
         final String cacheKey = wideCacheKey(cleanTitle, cleanYear);
         final String siteKeySnap = currentSiteKey;
         final String videoIdSnap = currentVideoId;
@@ -3164,7 +3156,7 @@ final class ImmersivePoster extends FrameLayout {
         if (rawPosterUrl != null && rawPosterUrl.contains("fixture.test")) return;
         final String cleanTitle = normalizeTitleForBackdrop(rawTitle);
         if ("选集响应样本".equals(cleanTitle) || "独立调度".equals(cleanTitle)) return;
-        final String cleanYear = extractFourDigitYear(rawYear);
+        final String cleanYear = extractYearFallback(rawYear, rawTitle);
         final boolean hasSourcePoster = Cms.isHttp(rawPosterUrl);
         final String upgradedDirect =
                 !hasSourcePoster ? "" : ImageLoader.upgradePosterUrl(rawPosterUrl, true);

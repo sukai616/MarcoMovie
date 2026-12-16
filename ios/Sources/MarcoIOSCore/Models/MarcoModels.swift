@@ -1512,6 +1512,10 @@ public struct CmsSite: Codable, Hashable, Identifiable, Sendable {
         CspBridge.isPickerHiddenUtilitySite(self)
     }
 
+    public var isConfigCenterSite: Bool {
+        CspBridge.isConfigCenterSite(self)
+    }
+
     public var isDoubanSearchUtilitySite: Bool {
         CspBridge.isDoubanSearchUtilitySite(self)
     }
@@ -2036,7 +2040,9 @@ public struct CmsVideo: Codable, Hashable, Identifiable, Sendable {
     public var description: String
     public var tag: String
     public var doubanScore: Double?
+    public var tmdbScore: Double?
     public var rtScore: Int?
+    public var mediaCategory: String
     public var lines: [CmsLine]
     public var sourceWarnings: [String]
     public var backdropUrl: String
@@ -2044,8 +2050,8 @@ public struct CmsVideo: Codable, Hashable, Identifiable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case id, title, poster, remarks, year, area, actor, director
-        case description, tag, doubanScore, rtScore, lines, sourceWarnings
-        case backdropUrl, logoUrl
+        case description, tag, doubanScore, tmdbScore, rtScore, mediaCategory
+        case lines, sourceWarnings, backdropUrl, logoUrl
     }
 
     public init(
@@ -2060,7 +2066,9 @@ public struct CmsVideo: Codable, Hashable, Identifiable, Sendable {
         description: String = "",
         tag: String = "",
         doubanScore: Double? = nil,
+        tmdbScore: Double? = nil,
         rtScore: Int? = nil,
+        mediaCategory: String = "",
         lines: [CmsLine] = [],
         sourceWarnings: [String] = [],
         backdropUrl: String = "",
@@ -2077,7 +2085,9 @@ public struct CmsVideo: Codable, Hashable, Identifiable, Sendable {
         self.description = description
         self.tag = tag
         self.doubanScore = doubanScore
+        self.tmdbScore = tmdbScore
         self.rtScore = rtScore
+        self.mediaCategory = mediaCategory
         self.lines = lines
         self.sourceWarnings = sourceWarnings
         self.backdropUrl = backdropUrl
@@ -2097,7 +2107,9 @@ public struct CmsVideo: Codable, Hashable, Identifiable, Sendable {
         self.description = try c.decodeIfPresent(String.self, forKey: .description) ?? ""
         self.tag = try c.decodeIfPresent(String.self, forKey: .tag) ?? ""
         self.doubanScore = try c.decodeIfPresent(Double.self, forKey: .doubanScore)
+        self.tmdbScore = try c.decodeIfPresent(Double.self, forKey: .tmdbScore)
         self.rtScore = try c.decodeIfPresent(Int.self, forKey: .rtScore)
+        self.mediaCategory = try c.decodeIfPresent(String.self, forKey: .mediaCategory) ?? ""
         self.lines = try c.decodeIfPresent([CmsLine].self, forKey: .lines) ?? []
         self.sourceWarnings = try c.decodeIfPresent([String].self, forKey: .sourceWarnings) ?? []
         self.backdropUrl = try c.decodeIfPresent(String.self, forKey: .backdropUrl) ?? ""
@@ -4422,6 +4434,13 @@ public struct PlaybackPreferences: Codable, Hashable, Sendable {
     public var showContinueWatching: Bool
     public var showCuratedDiscovery: Bool
     public var showMountedLibraries: Bool
+    public var heroShowDoubanRating: Bool
+    public var heroShowTmdbRating: Bool
+    public var heroShowRottenTomatoesRating: Bool
+    public var heroShowMediaCategory: Bool
+    public var heroShowCountryArea: Bool
+    public var heroShowGenres: Bool
+    public var heroShowYear: Bool
     public var homeSectionOrder: [String]
     public var homeSectionHidden: [String]
     public var iosPlayerToolbarItems: [String]
@@ -4440,10 +4459,30 @@ public struct PlaybackPreferences: Codable, Hashable, Sendable {
     public var playerClearLogoScale: Double
     public var playerClearLogoOffsetX: Double
     public var playerClearLogoOffsetY: Double
+    public var subtitleFontSize: Double
+    public var subtitleBottomOffsetPt: Double
+
+    /// Aggregated visibility configuration for Home immersive Hero brand emblems & metadata tags.
+    public var heroMetadataDisplayOptions: HeroMetadataDisplayOptions {
+        HeroMetadataDisplayOptions(
+            showDoubanRating: heroShowDoubanRating,
+            showTmdbRating: heroShowTmdbRating,
+            showRottenTomatoesRating: heroShowRottenTomatoesRating,
+            showMediaCategory: heroShowMediaCategory,
+            showCountryArea: heroShowCountryArea,
+            showGenres: heroShowGenres,
+            showYear: heroShowYear
+        )
+    }
 
     public static let playerClearLogoMinScale: Double = 0.5
     public static let playerClearLogoMaxScale: Double = 1.8
     public static let playerClearLogoMaxOffsetPt: Double = 140.0
+    public static let subtitleDefaultFontSize: Double = 20.0
+    public static let subtitleMinFontSize: Double = 12.0
+    public static let subtitleMaxFontSize: Double = 38.0
+    public static let subtitleMinBottomOffsetPt: Double = -60.0
+    public static let subtitleMaxBottomOffsetPt: Double = 220.0
 
     public static func clampPlayerClearLogoScale(_ raw: Double) -> Double {
         guard raw.isFinite else { return 1.0 }
@@ -4453,6 +4492,16 @@ public struct PlaybackPreferences: Codable, Hashable, Sendable {
     public static func clampPlayerClearLogoOffset(_ raw: Double) -> Double {
         guard raw.isFinite else { return 0.0 }
         return min(max(raw, -playerClearLogoMaxOffsetPt), playerClearLogoMaxOffsetPt)
+    }
+
+    public static func clampSubtitleFontSize(_ raw: Double) -> Double {
+        guard raw.isFinite else { return subtitleDefaultFontSize }
+        return min(max(raw, subtitleMinFontSize), subtitleMaxFontSize)
+    }
+
+    public static func clampSubtitleBottomOffset(_ raw: Double) -> Double {
+        guard raw.isFinite else { return 0.0 }
+        return min(max(raw, subtitleMinBottomOffsetPt), subtitleMaxBottomOffsetPt)
     }
 
     public static let supportedDuoPosturePreviewModes: [String] = [
@@ -4495,12 +4544,15 @@ public struct PlaybackPreferences: Codable, Hashable, Sendable {
         case hlsAdStripEnabled, diskCacheMaxMb, defaultAspectMode, playerAlwaysShowClock
         case gridDensity, cardSubtitleMode
         case showHeroBanner, showContinueWatching, showCuratedDiscovery, showMountedLibraries
+        case heroShowDoubanRating, heroShowTmdbRating, heroShowRottenTomatoesRating
+        case heroShowMediaCategory, heroShowCountryArea, heroShowGenres, heroShowYear
         case homeSectionOrder, homeSectionHidden, iosPlayerToolbarItems
         case netdiskDriveOrder, prioritizeLoggedInDrives, liveAutoCategorize, liveHideUnreachable
         case doubleTapLeftAction, doubleTapCenterAction, doubleTapRightAction
         case tmdbApiMirror, tmdbImageMirror, duoPosturePreviewMode
         case playerClearLogoPosition, playerClearLogoVisibilityMode
         case playerClearLogoScale, playerClearLogoOffsetX, playerClearLogoOffsetY
+        case subtitleFontSize, subtitleBottomOffsetPt
     }
 
     public static func normalizeNetdiskQuality(_ raw: String) -> String {
@@ -4630,6 +4682,13 @@ public struct PlaybackPreferences: Codable, Hashable, Sendable {
         showContinueWatching: Bool = true,
         showCuratedDiscovery: Bool = true,
         showMountedLibraries: Bool = true,
+        heroShowDoubanRating: Bool = true,
+        heroShowTmdbRating: Bool = true,
+        heroShowRottenTomatoesRating: Bool = true,
+        heroShowMediaCategory: Bool = true,
+        heroShowCountryArea: Bool = true,
+        heroShowGenres: Bool = true,
+        heroShowYear: Bool = true,
         homeSectionOrder: [String] = PlaybackPreferences.defaultHomeSectionOrder,
         homeSectionHidden: [String] = [],
         iosPlayerToolbarItems: [String] = PlaybackPreferences.defaultToolbarItems,
@@ -4652,7 +4711,9 @@ public struct PlaybackPreferences: Codable, Hashable, Sendable {
         playerClearLogoVisibilityMode: PlayerClearLogoVisibilityMode = .fadeWithHud,
         playerClearLogoScale: Double = 1.0,
         playerClearLogoOffsetX: Double = 0.0,
-        playerClearLogoOffsetY: Double = 0.0
+        playerClearLogoOffsetY: Double = 0.0,
+        subtitleFontSize: Double = PlaybackPreferences.subtitleDefaultFontSize,
+        subtitleBottomOffsetPt: Double = 0.0
     ) {
         self.skipIntroSec = min(max(skipIntroSec, 0), 600)
         self.skipOutroSec = min(max(skipOutroSec, 0), 600)
@@ -4701,6 +4762,13 @@ public struct PlaybackPreferences: Codable, Hashable, Sendable {
         self.showContinueWatching = showContinueWatching
         self.showCuratedDiscovery = showCuratedDiscovery
         self.showMountedLibraries = showMountedLibraries
+        self.heroShowDoubanRating = heroShowDoubanRating
+        self.heroShowTmdbRating = heroShowTmdbRating
+        self.heroShowRottenTomatoesRating = heroShowRottenTomatoesRating
+        self.heroShowMediaCategory = heroShowMediaCategory
+        self.heroShowCountryArea = heroShowCountryArea
+        self.heroShowGenres = heroShowGenres
+        self.heroShowYear = heroShowYear
         self.homeSectionOrder = homeSectionOrder.isEmpty ? Self.defaultHomeSectionOrder : homeSectionOrder
         self.homeSectionHidden = homeSectionHidden
         self.iosPlayerToolbarItems = Self.normalizeToolbarItems(iosPlayerToolbarItems)
@@ -4719,6 +4787,8 @@ public struct PlaybackPreferences: Codable, Hashable, Sendable {
         self.playerClearLogoScale = Self.clampPlayerClearLogoScale(playerClearLogoScale)
         self.playerClearLogoOffsetX = Self.clampPlayerClearLogoOffset(playerClearLogoOffsetX)
         self.playerClearLogoOffsetY = Self.clampPlayerClearLogoOffset(playerClearLogoOffsetY)
+        self.subtitleFontSize = Self.clampSubtitleFontSize(subtitleFontSize)
+        self.subtitleBottomOffsetPt = Self.clampSubtitleBottomOffset(subtitleBottomOffsetPt)
     }
 
     public init(from decoder: Decoder) throws {
@@ -4740,6 +4810,8 @@ public struct PlaybackPreferences: Codable, Hashable, Sendable {
         let decodedClearLogoScale = (try? c.decodeIfPresent(Double.self, forKey: .playerClearLogoScale)) ?? 1.0
         let decodedClearLogoOffsetX = (try? c.decodeIfPresent(Double.self, forKey: .playerClearLogoOffsetX)) ?? 0.0
         let decodedClearLogoOffsetY = (try? c.decodeIfPresent(Double.self, forKey: .playerClearLogoOffsetY)) ?? 0.0
+        let decodedSubtitleFontSize = (try? c.decodeIfPresent(Double.self, forKey: .subtitleFontSize)) ?? Self.subtitleDefaultFontSize
+        let decodedSubtitleBottomOffset = (try? c.decodeIfPresent(Double.self, forKey: .subtitleBottomOffsetPt)) ?? 0.0
         self.init(
             skipIntroSec: try c.decodeIfPresent(Int.self, forKey: .skipIntroSec) ?? 0,
             skipOutroSec: try c.decodeIfPresent(Int.self, forKey: .skipOutroSec) ?? 0,
@@ -4770,6 +4842,13 @@ public struct PlaybackPreferences: Codable, Hashable, Sendable {
             showContinueWatching: try c.decodeIfPresent(Bool.self, forKey: .showContinueWatching) ?? true,
             showCuratedDiscovery: try c.decodeIfPresent(Bool.self, forKey: .showCuratedDiscovery) ?? true,
             showMountedLibraries: try c.decodeIfPresent(Bool.self, forKey: .showMountedLibraries) ?? true,
+            heroShowDoubanRating: try c.decodeIfPresent(Bool.self, forKey: .heroShowDoubanRating) ?? true,
+            heroShowTmdbRating: try c.decodeIfPresent(Bool.self, forKey: .heroShowTmdbRating) ?? true,
+            heroShowRottenTomatoesRating: try c.decodeIfPresent(Bool.self, forKey: .heroShowRottenTomatoesRating) ?? true,
+            heroShowMediaCategory: try c.decodeIfPresent(Bool.self, forKey: .heroShowMediaCategory) ?? true,
+            heroShowCountryArea: try c.decodeIfPresent(Bool.self, forKey: .heroShowCountryArea) ?? true,
+            heroShowGenres: try c.decodeIfPresent(Bool.self, forKey: .heroShowGenres) ?? true,
+            heroShowYear: try c.decodeIfPresent(Bool.self, forKey: .heroShowYear) ?? true,
             homeSectionOrder: try c.decodeIfPresent([String].self, forKey: .homeSectionOrder) ?? Self.defaultHomeSectionOrder,
             homeSectionHidden: try c.decodeIfPresent([String].self, forKey: .homeSectionHidden) ?? [],
             iosPlayerToolbarItems: try c.decodeIfPresent([String].self, forKey: .iosPlayerToolbarItems) ?? Self.defaultToolbarItems,
@@ -4792,8 +4871,49 @@ public struct PlaybackPreferences: Codable, Hashable, Sendable {
             playerClearLogoVisibilityMode: decodedClearLogoVis,
             playerClearLogoScale: decodedClearLogoScale,
             playerClearLogoOffsetX: decodedClearLogoOffsetX,
-            playerClearLogoOffsetY: decodedClearLogoOffsetY
+            playerClearLogoOffsetY: decodedClearLogoOffsetY,
+            subtitleFontSize: decodedSubtitleFontSize,
+            subtitleBottomOffsetPt: decodedSubtitleBottomOffset
         )
+    }
+}
+
+/// Customizable visibility switches for Home immersive Hero brand emblems & editorial taxonomy metadata.
+public struct HeroMetadataDisplayOptions: Equatable, Hashable, Sendable {
+    public var showDoubanRating: Bool
+    public var showTmdbRating: Bool
+    public var showRottenTomatoesRating: Bool
+    public var showMediaCategory: Bool
+    public var showCountryArea: Bool
+    public var showGenres: Bool
+    public var showYear: Bool
+
+    public init(
+        showDoubanRating: Bool = true,
+        showTmdbRating: Bool = true,
+        showRottenTomatoesRating: Bool = true,
+        showMediaCategory: Bool = true,
+        showCountryArea: Bool = true,
+        showGenres: Bool = true,
+        showYear: Bool = true
+    ) {
+        self.showDoubanRating = showDoubanRating
+        self.showTmdbRating = showTmdbRating
+        self.showRottenTomatoesRating = showRottenTomatoesRating
+        self.showMediaCategory = showMediaCategory
+        self.showCountryArea = showCountryArea
+        self.showGenres = showGenres
+        self.showYear = showYear
+    }
+
+    public static let allEnabled = HeroMetadataDisplayOptions()
+
+    public var anyRatingEnabled: Bool {
+        showDoubanRating || showTmdbRating || showRottenTomatoesRating
+    }
+
+    public var anyTaxonomyEnabled: Bool {
+        showMediaCategory || showCountryArea || showGenres || showYear
     }
 }
 

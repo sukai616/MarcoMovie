@@ -165,6 +165,7 @@ final class TvSettingsRegistry {
 
         m.put(CAT_UPDATES_DIAG, CAT_UPDATES_DIAG);
         m.put("更新与诊断", CAT_UPDATES_DIAG);
+        m.put("软件更新", CAT_UPDATES_DIAG);
         m.put("运行日志", CAT_UPDATES_DIAG);
         m.put("settings-updates", CAT_UPDATES_DIAG);
         LEGACY_TO_CATEGORY_ID = Collections.unmodifiableMap(m);
@@ -249,6 +250,7 @@ final class TvSettingsRegistry {
         // Appearance & Remote
         for (String tag :
                 new String[] {
+                    "settings-marco-remote",
                     "setting-" + Prefs.TV_DOCK_POSITION,
                     "setting-" + Prefs.TV_EPISODE_CARDS,
                     "setting-" + Prefs.TV_SEEK_PREVIEW,

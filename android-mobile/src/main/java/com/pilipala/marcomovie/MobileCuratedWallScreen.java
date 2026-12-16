@@ -309,6 +309,19 @@ final class MobileCuratedWallScreen {
             final List<Cms.Video> items,
             final boolean hasUserSources,
             final int entranceStyle) {
+        open(a, curatedSite, title, subtitle, accentColor, items, hasUserSources, entranceStyle, null);
+    }
+
+    static void open(
+            final MainActivity a,
+            final Cms.Site curatedSite,
+            final String title,
+            final String subtitle,
+            final int accentColor,
+            final List<Cms.Video> items,
+            final boolean hasUserSources,
+            final int entranceStyle,
+            final String moduleId) {
         if (a == null || items == null || items.isEmpty()) return;
         final List<Cms.Video> snapshot = new ArrayList<>(items);
         final boolean[] playedOnce = {false};
@@ -317,16 +330,26 @@ final class MobileCuratedWallScreen {
                         () -> {
                             boolean runPhysics = !playedOnce[0] && !MobileMotion.isReduced(a);
                             playedOnce[0] = true;
+                            List<Cms.Video> liveItems =
+                                    moduleId != null && !moduleId.isEmpty()
+                                            ? MobileCuratedDiscovery.peekById(moduleId)
+                                            : null;
+                            List<Cms.Video> effective =
+                                    liveItems != null && !liveItems.isEmpty()
+                                            ? new ArrayList<>(liveItems)
+                                            : snapshot;
                             show(
                                     a,
                                     curatedSite,
                                     title,
                                     subtitle,
                                     accentColor,
-                                    snapshot,
+                                    effective,
                                     hasUserSources,
                                     entranceStyle,
-                                    runPhysics);
+                                    runPhysics,
+                                    moduleId,
+                                    0);
                         }),
                 true);
     }
@@ -340,7 +363,9 @@ final class MobileCuratedWallScreen {
             final List<Cms.Video> items,
             final boolean hasUserSources,
             final int entranceStyle,
-            final boolean playPhysicsEntrance) {
+            final boolean playPhysicsEntrance,
+            final String moduleId,
+            final int restoreScrollY) {
         a.clearPlaybackLoading();
         a.cancelArtwork();
         a.cancelPageRequests();
@@ -364,9 +389,15 @@ final class MobileCuratedWallScreen {
         final int screenH = Math.max(a.dp(480), a.windowHeight());
         final float density = a.getResources().getDisplayMetrics().density;
         final float widthDp = screenW / Math.max(1f, density);
-        final int cols = widthDp >= 620f ? 4 : 3;
-        final int horizPad = a.dp(16);
-        final int gapPx = a.dp(11);
+        final int maxWallPx = a.dp(MobileLargeScreenPolicy.CURATED_WALL_MAX_DP);
+        final int effectiveWallW = Math.min(screenW, maxWallPx);
+        final float effectiveWallDp = effectiveWallW / Math.max(1f, density);
+        final int cols = MobileLargeScreenPolicy.curatedWallColumns(effectiveWallDp);
+        final int baseHorizPad =
+                a.dp(MobileLargeScreenPolicy.curatedHorizontalPaddingDp(widthDp));
+        final int extraSide = Math.max(0, (screenW - maxWallPx) / 2);
+        final int horizPad = Math.max(baseHorizPad, extraSide);
+        final int gapPx = a.dp(widthDp >= 700f ? 14 : 11);
         final int gridTopPad = topPad + a.dp(72);
         final int availW = Math.max(a.dp(220), screenW - horizPad * 2 - gapPx * (cols - 1));
         final int cellW = availW / cols;
@@ -415,8 +446,8 @@ final class MobileCuratedWallScreen {
 
             ImageView img = new ImageView(a);
             img.setScaleType(ImageView.ScaleType.CENTER_CROP);
-            if (v.poster != null && !v.poster.isEmpty()) a.poster(v.poster, img);
             box.addView(img, new FrameLayout.LayoutParams(-1, posterH));
+            ImageLoader.posterWithTitleFallback(a, v, img, false, 0, 0);
 
             String scoreTag = shortScoreTag(v);
             if (!scoreTag.isEmpty()) {
@@ -538,10 +569,11 @@ final class MobileCuratedWallScreen {
         titleTv.setEllipsize(TextUtils.TruncateAt.END);
         titleCol.addView(titleTv);
 
-        String subLine =
+        String baseSub =
                 (subtitle != null && !subtitle.trim().isEmpty())
                         ? subtitle.trim()
                         : (hasUserSources ? "点击海报自动匹配片源播放" : "暂未添加订阅源 · 播放时提示导入");
+        String subLine = baseSub + " · 共 " + items.size() + " 部";
         TextView subTv = a.text(subLine, 11f, p.textSecondary);
         subTv.setSingleLine(true);
         subTv.setEllipsize(TextUtils.TruncateAt.END);
@@ -561,8 +593,45 @@ final class MobileCuratedWallScreen {
                     .addOnScrollChangedListener(
                             () -> headerVeil.setDepth(clamp01(sv.getScrollY() / veilRampPx)));
         }
+        if (restoreScrollY > 0) {
+            sv.post(
+                    () -> {
+                        if (UiCompat.isAttached(sv)) {
+                            sv.scrollTo(0, restoreScrollY);
+                        }
+                    });
+        }
         if (hasUserSources && !a.privateMode && !items.isEmpty()) {
             MobileDetailScreen.prefetchCuratedItems(a, items, 4);
+        }
+        if (moduleId != null && !moduleId.isEmpty() && !a.privateMode) {
+            final int wallTicket = a.generation;
+            final int initialCount = items.size();
+            MobileCuratedDiscovery.fetchModuleByIdAsync(
+                    a,
+                    moduleId,
+                    () -> {
+                        if (a.isFinishing()
+                                || a.generation != wallTicket
+                                || a.root != wallRoot) {
+                            return;
+                        }
+                        List<Cms.Video> latest = MobileCuratedDiscovery.peekById(moduleId);
+                        if (latest != null && latest.size() > initialCount) {
+                            show(
+                                    a,
+                                    curatedSite,
+                                    title,
+                                    subtitle,
+                                    accentColor,
+                                    new ArrayList<>(latest),
+                                    hasUserSources,
+                                    entranceStyle,
+                                    false,
+                                    moduleId,
+                                    sv.getScrollY());
+                        }
+                    });
         }
     }
 
@@ -653,8 +722,8 @@ final class MobileCuratedWallScreen {
             UiCompat.setElevation(card, a.dp(5f));
             ImageView iv = new ImageView(a);
             iv.setScaleType(ImageView.ScaleType.CENTER_CROP);
-            if (v.poster != null && !v.poster.isEmpty()) a.poster(v.poster, iv);
             card.addView(iv, new FrameLayout.LayoutParams(-1, -1));
+            ImageLoader.posterWithTitleFallback(a, v, iv, false, 0, 0);
             card.setPivotX(cellW * 0.5f);
             card.setPivotY(posterH * 0.5f);
             card.setAlpha(0f);

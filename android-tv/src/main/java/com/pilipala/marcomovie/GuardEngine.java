@@ -64,12 +64,15 @@ final class GuardEngine {
         return null;
     }
 
-    private static String bootstrapExtensionFor(String adapter, Cms.Site site) {
+    private static String bootstrapExtensionFor(
+            Context context, Cms.Config config, String adapter, Cms.Site site) {
+        Object approved = NetdiskCookieSync.approvedExt(context, config, site);
+        Object ext = approved != null ? approved : site.ext;
         if ("t4-v1".equals(adapter) || "apptt-v1".equals(adapter)) {
-            return site.ext != null ? site.ext.toString() : null;
+            return ext != null ? ext.toString() : null;
         }
-        if ("newcz-v1".equals(adapter) && site.ext != null) {
-            String raw = site.ext.toString();
+        if ("newcz-v1".equals(adapter) && ext != null) {
+            String raw = ext.toString();
             return raw.trim().isEmpty() ? null : raw;
         }
         return null;
@@ -84,7 +87,17 @@ final class GuardEngine {
         String declaration = site.primaryJar(config);
         // All acquisition, declared digest and ZIP checks occur before any permissible fallback.
         File artifact = CspEngine.obtain(context, declaration);
-        if ((android.os.Build.VERSION.SDK_INT > 0 && deviceNodeUnavailable)
+        boolean nodeEnabledByUser = true;
+        try {
+            android.content.SharedPreferences prefs =
+                    context.getSharedPreferences(Prefs.FILE, Context.MODE_PRIVATE);
+            if (prefs != null) {
+                nodeEnabledByUser = prefs.getBoolean(Prefs.CATPAW_NODE_ENABLED, true);
+            }
+        } catch (Throwable ignored) {
+        }
+        if (!nodeEnabledByUser
+                || (android.os.Build.VERSION.SDK_INT > 0 && deviceNodeUnavailable)
                 || artifact.length() > 16L * 1024L * 1024L) {
             return fallback.open();
         }
@@ -109,7 +122,7 @@ final class GuardEngine {
                             .bootstrapGuard(
                                     data,
                                     adapter,
-                                    bootstrapExtensionFor(adapter, site),
+                                    bootstrapExtensionFor(context, config, adapter, site),
                                     new CatPawHost.ConnectionObserver() {
                                         public void opened(HttpURLConnection connection)
                                                 throws IOException {

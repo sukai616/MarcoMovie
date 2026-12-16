@@ -748,6 +748,53 @@ public final class TvOverhaulAcceptanceChecks {
                         && posterSrc.contains("next == 0f && scrollProgress != 0f"),
                 "ImmersivePoster.Backdrop isolates scrollVeilPaint, resets shader scrim alpha to 255, and snaps scrollProgress to exact 0");
 
+        // Real layout math shared by the VOD menu, skip editor, error panel and EPG tabs.
+        for (int[] frame :
+                new int[][] {{960, 540}, {1280, 720}, {640, 360}, {320, 180}, {80, 45}}) {
+            int safe = 32;
+            int w = frame[0];
+            int h = frame[1];
+            int bubble = TvPlayerWindowBounds.extent(w, 318, safe);
+            int left = TvPlayerWindowBounds.position(w, bubble, -500, safe);
+            int right = TvPlayerWindowBounds.position(w, bubble, w + 500, safe);
+            int height = TvPlayerWindowBounds.maxHeightAboveAnchor(h, h - 64, 10, safe, 184);
+            int y = TvPlayerWindowBounds.position(h, height, h - height - 74, safe);
+            int topSafe = TvPlayerWindowBounds.inset(h, safe);
+            int sideSafe = TvPlayerWindowBounds.inset(w, safe);
+            check(
+                    left == sideSafe && right + bubble == w - sideSafe,
+                    "Anchored VOD menu stays within both horizontal safe edges at " + w + "×" + h);
+            check(
+                    y >= topSafe && y + height <= h - topSafe,
+                    "Anchored VOD menu stays on screen even with a PIP-sized root at "
+                            + w
+                            + "×"
+                            + h);
+            int constrained = TvPlayerWindowBounds.extent(h, h, safe);
+            check(
+                    constrained > 0 && constrained + 2 * topSafe <= h,
+                    "Player editor has a bounded vertical scroll viewport at " + w + "×" + h);
+            int[] popup = TvDetailAllSourceSearchDialog.computeDialogBoundsPx(w, h);
+            check(
+                    popup[0] <= w && popup[1] <= h,
+                    "Detail search no longer enforces an absolute size beyond the window at "
+                            + w
+                            + "×"
+                            + h);
+        }
+        check(
+                TvPlayerWindowBounds.maxHeightAboveAnchor(540, 440, 10, 32, 184) == 398,
+                "A normal-height VOD bubble ends above the dock with a gap");
+        check(
+                TvPlayerWindowBounds.maxHeightAboveAnchor(540, 180, 10, 32, 184) == 476,
+                "An upper anchor doesn't force the menu into an unusable sliver");
+        check(
+                TvPlayerWindowBounds.reveal(288, 376, 168, 480, 120, 4) == 212
+                        && TvPlayerWindowBounds.reveal(96, 184, 168, 480, 212, 4) == 92
+                        && TvPlayerWindowBounds.reveal(384, 472, 168, 480, 212, 4) == 308
+                        && TvPlayerWindowBounds.reveal(384, 472, 168, 480, 308, 4) == 308,
+                "Changing focused EPG date reveals the entire pill in both directions without shifting a visible tab");
+
         // 5c. Landscape cards fill each TV grid cell and retain room for readable text.
         int[] bounds1080 = TvDetailAllSourceSearchDialog.computeDialogBoundsPx(1920, 1080);
         int cols1080 = TvDetailAllSourceSearchDialog.computePopupColumns(bounds1080[0] / 2f, 1f);
@@ -1137,21 +1184,8 @@ public final class TvOverhaulAcceptanceChecks {
                                 "gridViewport.addView(grid, new FrameLayout.LayoutParams(-1, -1));"),
                 "History RecyclerView is wrapped in a clipping viewport so scrolled cards never overlap sticky header text or buttons");
 
-        // 6f. Issue #6: UpdateScreen bottom action buttons aligned horizontally at identical 46dp
-        // height
-        String updateSrc = readTvSrc("UpdateScreen.java");
+        // 6f. 应用内更新模块已移除，不再断言 UpdateScreen 布局。
         String homeDockSrc = readTvSrc("HomeDock.java");
-        check(
-                updateSrc.contains("leftActionRow.setTag(\"update-left-action-row\");")
-                        && updateSrc.contains(
-                                "leftCard.addView(new View(a), new LinearLayout.LayoutParams(1, 0, 1f));")
-                        && updateSrc.contains(
-                                "rightCard.addView(new View(a), new LinearLayout.LayoutParams(1, 0, 1f));")
-                        && updateSrc.contains(
-                                "leftCard.addView(leftActionRow, new LinearLayout.LayoutParams(-1, a.dp(46)));")
-                        && updateSrc.contains(
-                                "rightCard.addView(viewAllNotesBtn, new LinearLayout.LayoutParams(-1, a.dp(46)));"),
-                "UpdateScreen aligns left update action button and right release-notes detail button at identical 46dp bottom baseline");
         check(
                 homeDockSrc.contains("rail.setBackground(null);")
                         && !homeDockSrc.contains("createLiquidCapsule"),

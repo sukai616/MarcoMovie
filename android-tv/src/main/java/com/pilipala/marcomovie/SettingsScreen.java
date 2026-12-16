@@ -675,31 +675,18 @@ final class SettingsScreen {
     }
 
     private void tvUpdatesDiagRows() {
+        link(
+                "赞助支持",
+                "查看微信及支付宝赞助二维码",
+                TvOfficialNotice.DONATE_ROW_TAG,
+                () -> TvOfficialNotice.openDonatePage(a));
         link("运行日志", "查看本机最近异常与诊断记录", "settings-logs", this::diagnostics);
-        if (!a.privateMode) {
-            int pendingCrashes = CrashReportStore.loadUnsubmittedReports(a.getFilesDir()).size();
-            String crashSub =
-                    pendingCrashes > 0
-                            ? ("待提交 " + pendingCrashes + " 条崩溃日志 · 自动提交 GitHub Issue / 扫码导出")
-                            : "闪退自动留痕，支持一键提交 GitHub Issue 或扫码导出脱敏日志";
-            link(
-                    "崩溃日志与问题反馈",
-                    crashSub,
-                    "settings-crash-feedback",
-                    () -> CrashReportDialog.show(a, true));
-        }
+        addCrashFeedbackLink();
         link(
                 TvOfficialNotice.SETTINGS_ROW_TITLE,
                 TvOfficialNotice.SETTINGS_ROW_DETAIL,
                 TvOfficialNotice.SETTINGS_ROW_TAG,
                 () -> TvOfficialNotice.showContactAndGroupDialog(a));
-        LinearLayout donateBanner =
-                TvOfficialNotice.buildInlineDonateCard(
-                        a, TvOfficialNotice.DONATE_ROW_TAG, "settings-donate-qr");
-        registerTvRightControl(donateBanner);
-        LinearLayout.LayoutParams donateLp = new LinearLayout.LayoutParams(-1, -2);
-        donateLp.bottomMargin = a.dp(14);
-        a.body.addView(donateBanner, donateLp);
         link(
                 "重新查看新手引导",
                 "重温功能导览并重新启用首播手势提示",
@@ -717,9 +704,56 @@ final class SettingsScreen {
                         + TvOfficialNotice.OFFICIAL_SITE_DISPLAY
                         + " · 交流群 "
                         + TvOfficialNotice.OFFICIAL_GROUP_URL
-                        + " · 捐赠支持 "
-                        + TvOfficialNotice.OFFICIAL_DONATE_URL
                         + " · github.com/Pilipala9919/MarcoMovie。本产品仅为工具，不含任何影视资源；内容与配置请自行合法获取。播放能力取决于服务授权和设备支持。");
+    }
+
+    private void addCrashFeedbackLink() {
+        if (a.privateMode) return;
+        link(
+                "崩溃日志与问题反馈",
+                "闪退自动留痕，支持一键提交 GitHub Issue 或扫码导出脱敏日志",
+                "settings-crash-feedback",
+                () -> CrashReportDialog.show(a, true));
+        final View rowView =
+                a.body != null && a.body.getChildCount() > 0
+                        ? a.body.getChildAt(a.body.getChildCount() - 1)
+                        : null;
+        final int gen = a.generation;
+        final java.io.File filesDir = a.getFilesDir();
+        if (rowView instanceof android.view.ViewGroup && filesDir != null) {
+            a.worker.execute(
+                    () -> {
+                        try {
+                            final int pending =
+                                    CrashReportStore.loadUnsubmittedReports(filesDir).size();
+                            if (pending <= 0) return;
+                            a.ui.post(
+                                    () -> {
+                                        if (a.isFinishing()
+                                                || a.isDestroyed()
+                                                || a.generation != gen) return;
+                                        android.view.ViewGroup vg =
+                                                (android.view.ViewGroup) rowView;
+                                        if (vg.getChildCount() > 1
+                                                && vg.getChildAt(1)
+                                                        instanceof android.view.ViewGroup) {
+                                            android.view.ViewGroup copy =
+                                                    (android.view.ViewGroup) vg.getChildAt(1);
+                                            if (copy.getChildCount() > 1
+                                                    && copy.getChildAt(1) instanceof TextView) {
+                                                ((TextView) copy.getChildAt(1))
+                                                        .setText(
+                                                                "待提交 "
+                                                                        + pending
+                                                                        + " 条崩溃日志 · 自动提交 GitHub"
+                                                                        + " Issue / 扫码导出");
+                                            }
+                                        }
+                                    });
+                        } catch (Throwable ignored) {
+                        }
+                    });
+        }
     }
 
     void link(String title, String detail, String key, Runnable action) {
@@ -736,7 +770,12 @@ final class SettingsScreen {
         iconLp.rightMargin = a.dp(tv ? 16 : 14);
         row.addView(icon, iconLp);
 
-        boolean inlineValue = tv && detail != null && !detail.isEmpty() && detail.length() <= 20;
+        boolean inlineValue =
+                tv
+                        && a.getResources().getConfiguration().fontScale <= 1.15f
+                        && detail != null
+                        && !detail.isEmpty()
+                        && detail.length() <= 20;
         LinearLayout copy = a.vertical();
         final TextView titleView = a.text(title, tv ? 16 : 17, MainActivity.WHITE);
         titleView.setTypeface(null, Typeface.BOLD);
@@ -991,6 +1030,20 @@ final class SettingsScreen {
                             Prefs.WEBVIEW_JS_FALLBACK,
                             true,
                             a::closeEngines);
+                    boolean nodeGuarded =
+                            com.pilipala.catpaw.NodeRuntime.isDisabledByCrashGuard(a);
+                    toggle(
+                            nodeGuarded
+                                    ? "CatPaw Node 运行环境（上次启动闪退已自动保护）"
+                                    : "CatPaw Node 运行环境（关闭可规避老盒子闪退）",
+                            Prefs.CATPAW_NODE_ENABLED,
+                            true,
+                            () -> {
+                                if (a.prefs.getBoolean(Prefs.CATPAW_NODE_ENABLED, true)) {
+                                    com.pilipala.catpaw.NodeRuntime.resetCrashGuard(a);
+                                }
+                                a.closeEngines();
+                            });
                     toggle("启用来源扩展", Prefs.EXPERIMENTAL_CSP, true, a::closeEngines);
                     toggle("仅允许 HTTPS 插件", Prefs.ONLY_ALLOW_HTTPS_PLUGINS, false, a::closeEngines);
                     if (!a.privateMode) {
@@ -1071,7 +1124,7 @@ final class SettingsScreen {
                             .setTitle("默认倍速说明")
                             .setMessage(
                                     "电视端每次从主页或新剧集进入均默认 1.0×"
-                                            + " 原速播放；播放中调节的倍速仅在同一部剧连续选集播放时保持，返回主页或切换其他剧集后自动重置为 1.0×。")
+                                        + " 原速播放；播放中调节的倍速仅在同一部剧连续选集播放时保持，返回主页或切换其他剧集后自动重置为 1.0×。")
                             .setPositiveButton("知道了", null)
                             .show();
                 });
@@ -1338,6 +1391,31 @@ final class SettingsScreen {
     }
 
     private void tvAppearanceRemoteRows() {
+        if (a.marcoRemote != null) {
+            link(
+                    "手机遥控（MarcoRemote）",
+                    a.marcoRemote.settingsSummary(),
+                    "settings-marco-remote",
+                    () -> a.marcoRemote.show());
+        }
+        ints(
+                "沉浸推荐类别",
+                TvHomeRecommendationPolicy.CATEGORY_KEY,
+                new String[] {"全部", "电影", "电视剧", "综艺", "动漫"},
+                new int[] {
+                    TvHomeRecommendationPolicy.ALL,
+                    TvHomeRecommendationPolicy.MOVIE,
+                    TvHomeRecommendationPolicy.DRAMA,
+                    TvHomeRecommendationPolicy.VARIETY,
+                    TvHomeRecommendationPolicy.ANIME
+                },
+                TvHomeRecommendationPolicy.ALL);
+        toggle(
+                "首页绿色模式",
+                "根据类型与简介筛选首页推荐，资料不足不展示；搜索和继续观看不受影响，不是家长锁。",
+                TvHomeRecommendationPolicy.GREEN_KEY,
+                false,
+                null);
         addTvHomeSectionsCapsuleCard();
         toggle("选集详情卡", "显示每集剧照和小结，关闭后使用原版集数按钮", Prefs.TV_EPISODE_CARDS, true, null);
         toggle("快进预览小窗", "移动进度时在节点上方预览画面，关闭后使用原版进度提示", Prefs.TV_SEEK_PREVIEW, true, null);
@@ -1362,7 +1440,8 @@ final class SettingsScreen {
                         new AppDialog.Builder(a)
                                 .setTitle("TVmaze · CC BY-SA")
                                 .setMessage(
-                                        "分集原文及剧照来源于 TVmaze。资料授权与归属：https://www.tvmaze.com/api#licensing")
+                                        "分集原文及剧照来源于"
+                                            + " TVmaze。资料授权与归属：https://www.tvmaze.com/api#licensing")
                                 .setPositiveButton("关闭", null)
                                 .show();
                     }
@@ -1697,7 +1776,9 @@ final class SettingsScreen {
             if (title.contains("清除") || title.contains("重置") || id.contains("clear")) {
                 continue;
             }
-            String detected = PluginDialogStyler.detectDriveKeyFromLabel(title);
+            String detected =
+                    PluginDialogStyler.detectDriveKeyFromLabel(title + " " + id + " " + act);
+            if (detected == null) detected = PluginDialogStyler.detectDriveKeyFromLabel(title);
             if (detected == null) detected = PluginDialogStyler.detectDriveKeyFromLabel(id);
             if (detected == null) detected = PluginDialogStyler.detectDriveKeyFromLabel(act);
             if (!target.equals(detected)) continue;
@@ -2501,6 +2582,14 @@ final class SettingsScreen {
         a.body.addView(card, cardLp);
     }
 
+    private void addStudioGridPill(LinearLayout row, Button pill, int column) {
+        pill.setSingleLine(false);
+        pill.setPadding(a.dp(8), a.dp(8), a.dp(8), a.dp(8));
+        LinearLayout.LayoutParams size = new LinearLayout.LayoutParams(0, -2, 1f);
+        if (column > 0) size.setMarginStart(a.dp(8));
+        row.addView(pill, size);
+    }
+
     private void addTvBackgroundStudioInline(boolean compact) {
         final int mode = HomeAmbient.effectiveBgMode(a);
         final int currentPreset = Prefs.clampGlowPreset(a.prefs.getInt(Prefs.TV_GLOW_PRESET, 0));
@@ -2520,9 +2609,7 @@ final class SettingsScreen {
         modeSub.setPadding(0, a.dp(4), 0, a.dp(12));
         studioCard.addView(modeSub);
 
-        LinearLayout modeRow = a.row();
-        modeRow.setClipChildren(false);
-        modeRow.setClipToPadding(false);
+        LinearLayout modeRow = null;
         String[] modeLabels = {"封面自适应柔光", "自定义柔光渐变", "图片壁纸", "纯深色"};
         int[] modeValues = {
             Prefs.BG_MODE_ADAPTIVE,
@@ -2531,6 +2618,13 @@ final class SettingsScreen {
             Prefs.BG_MODE_DARK
         };
         for (int i = 0; i < modeLabels.length; i++) {
+            if (i % 2 == 0) {
+                modeRow = a.row();
+                modeRow.setClipChildren(false);
+                modeRow.setClipToPadding(false);
+                if (i > 0) a.gap(studioCard, 8);
+                studioCard.addView(modeRow, new LinearLayout.LayoutParams(-1, -2));
+            }
             final int targetMode = modeValues[i];
             Button pill =
                     makeStudioPill(
@@ -2545,12 +2639,9 @@ final class SettingsScreen {
                                 }
                                 applyTvBackgroundMode(targetMode);
                             });
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2, a.dp(40));
-            if (i > 0) lp.leftMargin = a.dp(10);
-            modeRow.addView(pill, lp);
+            addStudioGridPill(modeRow, pill, i % 2);
             if (i == 0) registerTvRightControl(pill);
         }
-        studioCard.addView(modeRow, new LinearLayout.LayoutParams(-1, -2));
 
         // Strength pills when glow is active
         if (mode == Prefs.BG_MODE_ADAPTIVE || mode == Prefs.BG_MODE_GRADIENT) {
@@ -2559,9 +2650,8 @@ final class SettingsScreen {
             strengthRow.setClipChildren(false);
             strengthRow.setClipToPadding(false);
             TextView sLabel = a.text("柔光浓度", 13.5f, 0xc8ebebf5);
-            LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(-2, -2);
-            slp.rightMargin = a.dp(14);
-            strengthRow.addView(sLabel, slp);
+            studioCard.addView(sLabel, new LinearLayout.LayoutParams(-1, -2));
+            a.gap(studioCard, 8);
             String[] sLabels = {"柔和微光", "标准柔光", "浓郁流光"};
             int[] sVals = {35, 75, 100};
             int activeIdx = currentStrength <= 50 ? 0 : (currentStrength <= 85 ? 1 : 2);
@@ -2579,9 +2669,7 @@ final class SettingsScreen {
                                     }
                                     a.refresh();
                                 });
-                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2, a.dp(36));
-                if (i > 0) lp.leftMargin = a.dp(8);
-                strengthRow.addView(sb, lp);
+                addStudioGridPill(strengthRow, sb, i);
                 if (i == 0) registerTvRightControl(sb);
             }
             studioCard.addView(strengthRow, new LinearLayout.LayoutParams(-1, -2));
@@ -3052,7 +3140,7 @@ final class SettingsScreen {
                             .setTitle("默认倍速说明")
                             .setMessage(
                                     "电视端每次从主页或新剧集进入均默认 1.0×"
-                                            + " 原速播放；播放中调节的倍速仅在同一部剧连续选集播放时保持，返回主页或切换其他剧集后自动重置为 1.0×。")
+                                        + " 原速播放；播放中调节的倍速仅在同一部剧连续选集播放时保持，返回主页或切换其他剧集后自动重置为 1.0×。")
                             .setPositiveButton("知道了", null)
                             .show();
                 });
@@ -4014,18 +4102,7 @@ final class SettingsScreen {
                                             });
                                 }));
         link("运行日志", "查看本机最近异常与诊断记录", "settings-logs", this::diagnostics);
-        if (!a.privateMode) {
-            int pendingCrashes = CrashReportStore.loadUnsubmittedReports(a.getFilesDir()).size();
-            String crashSub =
-                    pendingCrashes > 0
-                            ? ("待提交 " + pendingCrashes + " 条崩溃日志 · 自动提交 GitHub Issue / 扫码导出")
-                            : "闪退自动留痕，支持一键提交 GitHub Issue 或扫码导出脱敏日志";
-            link(
-                    "崩溃日志与问题反馈",
-                    crashSub,
-                    "settings-crash-feedback",
-                    () -> CrashReportDialog.show(a, true));
-        }
+        addCrashFeedbackLink();
         link(
                 TvOfficialNotice.SETTINGS_ROW_TITLE,
                 TvOfficialNotice.SETTINGS_ROW_DETAIL,
@@ -4135,7 +4212,10 @@ final class SettingsScreen {
         row.addView(toggleSwitch, switchLp);
 
         row.setTag("setting-" + key);
-        if (tv && (Prefs.TV_EPISODE_CARDS.equals(key) || Prefs.TV_SEEK_PREVIEW.equals(key))) {
+        if (tv
+                && (Prefs.TV_EPISODE_CARDS.equals(key)
+                        || Prefs.TV_SEEK_PREVIEW.equals(key)
+                        || TvHomeRecommendationPolicy.GREEN_KEY.equals(key))) {
             row.setAccessibilityDelegate(
                     new View.AccessibilityDelegate() {
                         @Override
@@ -4254,6 +4334,22 @@ final class SettingsScreen {
                                     a.prefs.edit().putInt(key, values[index]).apply();
                                     a.refresh();
                                 });
+                        return;
+                    }
+                    View anchor = a.getCurrentFocus();
+                    if (anchor != null
+                            && ("setting-" + key).equals(anchor.getTag())
+                            && TvAnchoredChoice.show(
+                                    a,
+                                    anchor,
+                                    title,
+                                    labels,
+                                    choice,
+                                    index -> {
+                                        a.prefs.edit().putInt(key, values[index]).apply();
+                                        if (a.current != null) a.current.focus = "setting-" + key;
+                                        a.refresh();
+                                    })) {
                         return;
                     }
                     new AppDialog.Builder(a)
@@ -6344,7 +6440,7 @@ final class SettingsScreen {
                                                                                             .MAX_SUBSCRIPTION_BYTES) {
                                                                                 throw new IOException(
                                                                                         "订阅正文超过 16"
-                                                                                                + " MB 限制");
+                                                                                            + " MB 限制");
                                                                             }
                                                                             try (FileOutputStream
                                                                                     fos =

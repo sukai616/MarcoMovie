@@ -22,19 +22,18 @@ final class SourceController {
     private SourceController() {}
 
     static String importOrigin(String address) {
-        return com.pilipala.emby.CheckedScript.matches(address) ? "" : address;
+        if (address == null) return "";
+        return (com.pilipala.emby.CheckedScript.matches(address)
+                        || com.pilipala.emby.CheckedScript.hasCredentials(address))
+                ? ""
+                : address;
     }
 
     /** 内置多仓地址：无配置时自动依次导入，导入对话框也会预填。 */
-    static final String[] BUILTIN_CONFIG_URLS = {
-        "https://gh-proxy.org/https://raw.githubusercontent.com/wxrjck/-YSC-/refs/heads/main/wx.json",
-        "https://8.163.122.228/ysc",
-        "https://tv.cc0cd.cc.cd",
-        "https://gh-proxy.com/https://raw.githubusercontent.com/noimank/tvbox/main/tvboxmuti.json"
-    };
+    static final String[] BUILTIN_CONFIG_URLS = ConfigLibrary.BUILTIN_ORIGINS;
 
     /** 内置订阅源名称，与 BUILTIN_CONFIG_URLS 一一对应。 */
-    static final String[] BUILTIN_CONFIG_NAMES = {"无邪多仓", "鸟叔多仓", "TV源聚合", "Noimank多仓"};
+    static final String[] BUILTIN_CONFIG_NAMES = ConfigLibrary.BUILTIN_NAMES;
 
     /** 内置订阅源（按 origin 识别），不可删除。 */
     static boolean isBuiltinOrigin(String origin) {
@@ -42,12 +41,7 @@ final class SourceController {
     }
 
     static String builtinNameFor(String origin) {
-        if (origin == null) return "";
-        String o = origin.trim();
-        for (int i = 0; i < BUILTIN_CONFIG_URLS.length; i++) {
-            if (BUILTIN_CONFIG_URLS[i].equals(o)) return BUILTIN_CONFIG_NAMES[i];
-        }
-        return "";
+        return ConfigLibrary.builtinNameFor(origin);
     }
 
     /** 设置页用：内置直播源 + 已添加外部源摘要。 */
@@ -73,7 +67,12 @@ final class SourceController {
     }
 
     static String builtinConfigText() {
-        return String.join("\n", BUILTIN_CONFIG_URLS);
+        StringBuilder sb = new StringBuilder();
+        for (String url : BUILTIN_CONFIG_URLS) {
+            if (sb.length() > 0) sb.append('\n');
+            sb.append(url);
+        }
+        return sb.toString();
     }
 
     /** 同一进程内只自动尝试一次，避免页面重建时重复请求。 */
@@ -198,9 +197,10 @@ final class SourceController {
                 });
     }
 
-    static String fetchImport(android.content.Context context, String address) throws Exception {
-        if (!com.pilipala.emby.CheckedScript.matches(address)) return Cms.fetchImport(address);
-        com.pilipala.emby.CheckedScript script = com.pilipala.emby.CheckedScript.read(address);
+
+    private static String installOrWrapCheckedScript(
+            android.content.Context context, com.pilipala.emby.CheckedScript script)
+            throws Exception {
         if (com.pilipala.catpaw.CatPawHost.isBundle(script.code))
             return new com.pilipala.catpaw.CatPawHost(context).install(script.code);
         if (!Cms.looksLikeJsSpider(script.code, "")) throw new IOException("已校验的文件没有兼容的来源入口");
@@ -214,6 +214,46 @@ final class SourceController {
         return new org.json.JSONObject()
                 .put("sites", new org.json.JSONArray().put(site))
                 .toString();
+    }
+
+    static String fetchImport(android.content.Context context, String address) throws Exception {
+        if (com.pilipala.emby.CheckedScript.matches(address)) {
+            return installOrWrapCheckedScript(
+                    context, com.pilipala.emby.CheckedScript.read(address));
+        }
+        if (com.pilipala.emby.CheckedScript.isConfigJs(address)) {
+            boolean hasAuth = com.pilipala.emby.CheckedScript.hasCredentials(address);
+            Exception lastErr = null;
+            for (String candidate :
+                    com.pilipala.emby.CheckedScript.companionBundleCandidates(address)) {
+                try {
+                    if (com.pilipala.emby.CheckedScript.matches(candidate)) {
+                        return installOrWrapCheckedScript(
+                                context, com.pilipala.emby.CheckedScript.read(candidate));
+                    }
+                    String raw = Cms.fetchImport(candidate);
+                    if (com.pilipala.catpaw.CatPawHost.isBundle(raw)) {
+                        return new com.pilipala.catpaw.CatPawHost(context).install(raw);
+                    }
+                } catch (Exception err) {
+                    lastErr = err;
+                }
+            }
+            if (hasAuth) {
+                throw new IOException("猫源配置文件未找到可用的同目录入口，请改用 .js.md5 或检查账号密码");
+            }
+            if (lastErr != null) {
+                AppLog.w(
+                        "SourceController",
+                        "CatPaw config.js companion resolution fallback: "
+                                + lastErr.getClass().getSimpleName());
+            }
+        }
+        String raw = Cms.fetchImport(address);
+        if (raw != null && com.pilipala.catpaw.CatPawHost.isBundle(raw)) {
+            return new com.pilipala.catpaw.CatPawHost(context).install(raw);
+        }
+        return raw;
     }
 
     static boolean available(MainActivity a, Cms.Site s) {
@@ -235,13 +275,31 @@ final class SourceController {
         return true;
     }
 
+    static boolean isConstrainedHeapMetrics(
+            boolean lowRamDevice, int largeMemoryClassMb, long totalRamMb) {
+        if (lowRamDevice) return true;
+        if (totalRamMb > 0L && totalRamMb <= 3072L) return true;
+        return largeMemoryClassMb > 0 && largeMemoryClassMb <= 256;
+    }
+
     static boolean isConstrainedHeap(android.content.Context context) {
         if (context == null) return false;
         try {
             android.app.ActivityManager am =
                     (android.app.ActivityManager)
                             context.getSystemService(android.content.Context.ACTIVITY_SERVICE);
-            return am != null && am.getMemoryClass() <= 384;
+            if (am == null) return false;
+            boolean lowRam = android.os.Build.VERSION.SDK_INT >= 19 && am.isLowRamDevice();
+            int largeClass = am.getLargeMemoryClass();
+            long totalRamMb = 0L;
+            try {
+                android.app.ActivityManager.MemoryInfo mi =
+                        new android.app.ActivityManager.MemoryInfo();
+                am.getMemoryInfo(mi);
+                if (mi.totalMem > 0L) totalRamMb = mi.totalMem / (1024L * 1024L);
+            } catch (Throwable ignored) {
+            }
+            return isConstrainedHeapMetrics(lowRam, largeClass, totalRamMb);
         } catch (Throwable ignored) {
             return false;
         }
@@ -513,6 +571,7 @@ final class SourceController {
             if (a.homeData != null) a.homeData.clear();
         } catch (Throwable ignored) {
         }
+        CspEngine.evictPureDexLoadersForCookieSync();
         if (a.spiderGateway != null) {
             a.spiderGateway.clearCachedEngines();
         }
@@ -584,6 +643,7 @@ final class SourceController {
         String api = site.api == null ? "" : site.api.toLowerCase(java.util.Locale.ROOT);
         String key = site.key == null ? "" : site.key.toLowerCase(java.util.Locale.ROOT);
         String name = site.name == null ? "" : site.name;
+        String normName = name.replaceAll("[\\s┃|丨｜·•\\-_/\\\\]+", "");
         return api.contains("mydrive")
                 || api.contains("config")
                 || api.contains("panconfig")
@@ -593,18 +653,28 @@ final class SourceController {
                 || api.contains("localconfig")
                 || api.contains("csp_pan")
                 || api.contains("csp_token")
+                || api.contains("csp_aiwex")
+                || api.contains("csp_setting")
+                || api.contains("aiwex")
+                || api.contains("wexfnw")
                 || key.contains("mydrive")
                 || key.contains("config")
                 || key.contains("panconfig")
                 || key.contains("wexconfig")
                 || key.contains("pconfig")
-                || name.contains("配置中心")
-                || name.contains("配置┃中心")
-                || name.contains("设置中心")
-                || name.contains("账号配置")
-                || name.contains("玩偶配置")
-                || (name.contains("云盘") && (name.contains("配置") || name.contains("设置")))
-                || (name.contains("网盘") && (name.contains("配置") || name.contains("设置")));
+                || key.contains("aiwex")
+                || key.contains("wexfnw")
+                || normName.contains("配置中心")
+                || normName.contains("设置中心")
+                || normName.contains("账号配置")
+                || normName.contains("玩偶配置")
+                || normName.contains("参数设置")
+                || normName.contains("网盘配置")
+                || normName.contains("云盘配置")
+                || normName.contains("网盘设置")
+                || normName.contains("云盘设置")
+                || (normName.contains("云盘") && (normName.contains("配置") || normName.contains("设置")))
+                || (normName.contains("网盘") && (normName.contains("配置") || normName.contains("设置")));
     }
 
     static boolean isConfigOrNetdiskSite(Cms.Site site) {
@@ -1106,7 +1176,10 @@ final class SourceController {
         }
         if (pendingConfigRefreshOnFocus) {
             pendingConfigRefreshOnFocus = false;
-            a.ui.postDelayed(() -> refreshCurrentConfigCategory(a, null), 250);
+            if (!a.privateMode) {
+                NetdiskCookieSync.syncAllSourcesAsync(a, false, null);
+            }
+            a.ui.postDelayed(() -> refreshCurrentConfigCategory(a, null), 260);
         }
     }
 
@@ -1181,6 +1254,9 @@ final class SourceController {
                                             },
                                             550);
                                     if (resp == null || resp.trim().isEmpty()) return;
+                                    if (ConfigActionDialog.tryShowFromPayload(a, site, resp, 0)) {
+                                        return;
+                                    }
                                     try {
                                         org.json.JSONObject obj = new org.json.JSONObject(resp);
                                         String msg =
@@ -1201,13 +1277,25 @@ final class SourceController {
     }
 
     static void sourceAction(MainActivity a, Cms.Site site, String action) {
-        sourceAction(a, site, action, false);
+        sourceAction(a, site, action, false, 0);
     }
 
     static void sourceAction(MainActivity a, Cms.Site site, String action, boolean preferDetail) {
+        sourceAction(a, site, action, preferDetail, 0);
+    }
+
+    static void sourceAction(
+            MainActivity a, Cms.Site site, String action, boolean preferDetail, int chainDepth) {
         a.detailCache.clear();
         lastConfigActionAt = SystemClock.elapsedRealtime();
         pendingConfigRefreshOnFocus = false;
+        // If a card directly embeds a TVBox/OK JSON Action prompt spec (e.g. type=edit/menu/multiInput),
+        // present the interactive Mobile/TV dialog first and submit the collected JSON on confirm.
+        if (chainDepth == 0 && ConfigActionDialog.isCardPromptSpec(action)) {
+            if (ConfigActionDialog.tryShowFromPayload(a, site, action, 0)) {
+                return;
+            }
+        }
         CspEngine.syncAllPluginActivities(a);
         PluginDialogStyler.watch(a);
         final int ticket = a.generation;
@@ -1219,8 +1307,22 @@ final class SourceController {
                         CspEngine.syncAllPluginActivities(a);
                         String actResp;
                         boolean detailFallback = false;
-                        if (eng.supportsCustomAction()) {
-                            actResp = eng.action(action);
+                        boolean callDetailFirst =
+                                (preferDetail && chainDepth == 0) || !eng.supportsCustomAction();
+                        if (!callDetailFirst) {
+                            try {
+                                actResp = eng.action(action);
+                            } catch (Throwable actErr) {
+                                String errMsg =
+                                        actErr.getMessage() == null ? "" : actErr.getMessage();
+                                if (errMsg.contains("没有提供交互接口")
+                                        || errMsg.contains("Spider API is missing")) {
+                                    actResp = eng.detailAction(action);
+                                    detailFallback = true;
+                                } else {
+                                    throw actErr;
+                                }
+                            }
                         } else {
                             actResp = eng.detailAction(action);
                             detailFallback = true;
@@ -1234,90 +1336,32 @@ final class SourceController {
                                             () -> {
                                                 if (a.isFinishing() || ticket != a.generation)
                                                     return;
-                                                if (!a.hasWindowFocus()) {
+                                                if (!a.hasWindowFocus()
+                                                        || PluginDialogStyler
+                                                                .hasVisiblePluginDialog(a)) {
                                                     pendingConfigRefreshOnFocus = true;
-                                                } else if (usedDetailFallback) {
+                                                } else if (usedDetailFallback
+                                                        || isConfigOrNetdiskSite(site)) {
+                                                    if (!a.privateMode) {
+                                                        NetdiskCookieSync.syncAllSourcesAsync(
+                                                                a, false, null);
+                                                    }
                                                     refreshCurrentConfigCategory(a, site);
                                                 }
                                             },
                                             550);
                                     if (response == null || response.trim().isEmpty()) return;
+                                    if (ConfigActionDialog.tryShowFromPayload(
+                                            a, site, response, chainDepth)) {
+                                        return;
+                                    }
                                     try {
                                         org.json.JSONObject result =
                                                 new org.json.JSONObject(response);
                                         if (result.has("list")) {
                                             Cms.Listing list = Cms.listing(response);
                                             if (usedDetailFallback) {
-                                                if (list.videos.size() == 1) {
-                                                    Cms.Video v = list.videos.get(0);
-                                                    for (Cms.Line line : v.lines) {
-                                                        if ("Config".equalsIgnoreCase(line.name)
-                                                                && !line.episodes.isEmpty()) {
-                                                            if (line.episodes.size() == 1) {
-                                                                invokeConfigPlayerAction(
-                                                                        a,
-                                                                        site,
-                                                                        line.name,
-                                                                        line.episodes.get(0).url);
-                                                            } else {
-                                                                String[] epNames =
-                                                                        new String
-                                                                                [line.episodes
-                                                                                        .size()];
-                                                                for (int i = 0;
-                                                                        i < line.episodes.size();
-                                                                        i++) {
-                                                                    epNames[i] =
-                                                                            line.episodes.get(i)
-                                                                                    .name;
-                                                                }
-                                                                String actionTitle =
-                                                                        v.title != null
-                                                                                        && !v.title
-                                                                                                .isEmpty()
-                                                                                ? v.title
-                                                                                : site.name;
-                                                                if (!a.isTvDevice()) {
-                                                                    MobileBottomSheet.showPicker(
-                                                                            a,
-                                                                            actionTitle,
-                                                                            null,
-                                                                            epNames,
-                                                                            0,
-                                                                            idx ->
-                                                                                    invokeConfigPlayerAction(
-                                                                                            a,
-                                                                                            site,
-                                                                                            line.name,
-                                                                                            line
-                                                                                                    .episodes
-                                                                                                    .get(
-                                                                                                            idx)
-                                                                                                    .url));
-                                                                } else {
-                                                                    new AppDialog.Builder(a)
-                                                                            .setTitle(actionTitle)
-                                                                            .setItems(
-                                                                                    epNames,
-                                                                                    (d, idx) ->
-                                                                                            invokeConfigPlayerAction(
-                                                                                                    a,
-                                                                                                    site,
-                                                                                                    line.name,
-                                                                                                    line
-                                                                                                            .episodes
-                                                                                                            .get(
-                                                                                                                    idx)
-                                                                                                            .url))
-                                                                            .setNegativeButton(
-                                                                                    "关闭", null)
-                                                                            .show();
-                                                                }
-                                                            }
-                                                            return;
-                                                        }
-                                                    }
-                                                }
+                                                handleDetailActionFallback(a, site, list);
                                                 return;
                                             }
                                             if (list.videos.size() == 1
@@ -1326,8 +1370,10 @@ final class SourceController {
                                                                     .equals(
                                                                             list.videos.get(0)
                                                                                     .remarks))) {
+                                                refreshCurrentConfigCategory(a, site);
                                                 return;
                                             }
+                                            if (list.videos.isEmpty()) return;
                                             String[] titles = new String[list.videos.size()];
                                             for (int i = 0; i < list.videos.size(); i++)
                                                 titles[i] = list.videos.get(i).title;
@@ -1381,6 +1427,113 @@ final class SourceController {
                                 });
                     }
                 });
+    }
+
+    private static void handleDetailActionFallback(
+            MainActivity a, Cms.Site site, Cms.Listing list) {
+        if (list == null || list.videos.isEmpty()) return;
+        if (list.videos.size() > 1) {
+            String[] titles = new String[list.videos.size()];
+            for (int i = 0; i < list.videos.size(); i++) titles[i] = list.videos.get(i).title;
+            if (!a.isTvDevice()) {
+                MobileBottomSheet.showPicker(
+                        a,
+                        site.name,
+                        null,
+                        titles,
+                        0,
+                        index -> a.openListing(site, list.videos.get(index)));
+            } else {
+                new AppDialog.Builder(a)
+                        .setTitle(site.name)
+                        .setItems(titles, (d, idx) -> a.openListing(site, list.videos.get(idx)))
+                        .setNegativeButton("关闭", null)
+                        .show();
+            }
+            return;
+        }
+        Cms.Video v = list.videos.get(0);
+        // Prefer explicit "Config" line first (classic PanConfig/WexConfig convention), then fall
+        // back to any non-empty play line on Config Center sites so non-"Config" line names never
+        // silently drop user clicks!
+        List<Cms.Line> targetLines = new ArrayList<>();
+        for (Cms.Line line : v.lines) {
+            if ("Config".equalsIgnoreCase(line.name) && !line.episodes.isEmpty()) {
+                targetLines.add(line);
+                break;
+            }
+        }
+        if (targetLines.isEmpty() && isConfigOrNetdiskSite(site)) {
+            for (Cms.Line line : v.lines) {
+                if (line != null && !line.episodes.isEmpty()) {
+                    targetLines.add(line);
+                }
+            }
+        }
+        if (targetLines.isEmpty()) {
+            if (v.action != null && !v.action.isEmpty()) {
+                sourceAction(a, site, v.action, false, 1);
+                return;
+            }
+            if (isConfigOrNetdiskSite(site)
+                    && !PluginDialogStyler.hasVisiblePluginDialog(a)
+                    && v.description != null
+                    && !v.description.trim().isEmpty()) {
+                String title =
+                        v.title != null && !v.title.trim().isEmpty() ? v.title.trim() : site.name;
+                if (!a.isTvDevice()) {
+                    ConfigActionDialog.showInfoText(a, title, v.description.trim());
+                } else {
+                    new AppDialog.Builder(a)
+                            .setTitle(title)
+                            .setMessage(v.description.trim())
+                            .setPositiveButton("确定", null)
+                            .show();
+                }
+            }
+            return;
+        }
+        final List<String> optionLabels = new ArrayList<>();
+        final List<String> optionFlags = new ArrayList<>();
+        final List<String> optionUrls = new ArrayList<>();
+        boolean multiLine = targetLines.size() > 1;
+        for (Cms.Line line : targetLines) {
+            for (Cms.Episode ep : line.episodes) {
+                String epName =
+                        ep.name == null || ep.name.trim().isEmpty() ? "执行操作" : ep.name.trim();
+                optionLabels.add(multiLine ? (line.name + " · " + epName) : epName);
+                optionFlags.add(line.rawName());
+                optionUrls.add(ep.url);
+            }
+        }
+        if (optionUrls.isEmpty()) return;
+        if (optionUrls.size() == 1) {
+            invokeConfigPlayerAction(a, site, optionFlags.get(0), optionUrls.get(0));
+            return;
+        }
+        String actionTitle = v.title != null && !v.title.isEmpty() ? v.title : site.name;
+        String[] labelsArr = optionLabels.toArray(new String[0]);
+        if (!a.isTvDevice()) {
+            MobileBottomSheet.showPicker(
+                    a,
+                    actionTitle,
+                    null,
+                    labelsArr,
+                    0,
+                    idx ->
+                            invokeConfigPlayerAction(
+                                    a, site, optionFlags.get(idx), optionUrls.get(idx)));
+        } else {
+            new AppDialog.Builder(a)
+                    .setTitle(actionTitle)
+                    .setItems(
+                            labelsArr,
+                            (d, idx) ->
+                                    invokeConfigPlayerAction(
+                                            a, site, optionFlags.get(idx), optionUrls.get(idx)))
+                    .setNegativeButton("关闭", null)
+                    .show();
+        }
     }
 
     static void pickDocument(MainActivity a, int requestCode, String missingPickerNotice) {
@@ -1607,7 +1760,10 @@ final class SourceController {
                 succeeded++;
             } catch (Exception err) {
                 lastError = err;
-                AppLog.w("SourceController", "Batch import source failed: " + spec.url, err);
+                // The submitted URL (or a transport exception) may include a password.
+                AppLog.w(
+                        "SourceController",
+                        "Batch import source failed: " + err.getClass().getSimpleName());
             }
         }
         if (succeeded == 0) {
@@ -1885,6 +2041,16 @@ final class SourceController {
                                                                                 a.config = fresh;
                                                                                 a.configOrigin =
                                                                                         targetOrigin;
+                                                                                if (!a.privateMode
+                                                                                        && NetdiskCookieSync
+                                                                                                .hasPreviouslySyncedAccounts(
+                                                                                                        a)) {
+                                                                                    NetdiskCookieSync
+                                                                                            .syncAllSourcesAsync(
+                                                                                                    a,
+                                                                                                    false,
+                                                                                                    null);
+                                                                                }
                                                                                 if (a.current
                                                                                                 != null
                                                                                         && a.current
@@ -3515,9 +3681,7 @@ final class SourceController {
 
         TextView confirmBtn =
                 a.text(
-                        uris.size() == 1
-                                ? "确认导入"
-                                : ("确认批量导入 (" + uris.size() + " 个文件)"),
+                        uris.size() == 1 ? "确认导入" : ("确认批量导入 (" + uris.size() + " 个文件)"),
                         14.5f,
                         p.accentOnFill);
         confirmBtn.setTypeface(null, android.graphics.Typeface.BOLD);
@@ -3529,7 +3693,8 @@ final class SourceController {
                     java.util.List<String> names = new java.util.ArrayList<>(nameInputs.size());
                     for (int i = 0; i < nameInputs.size(); i++) {
                         String val = nameInputs.get(i).getText().toString().trim();
-                        names.add(val.isEmpty() ? defaultDisplayNameForUri(a, uris.get(i), i) : val);
+                        names.add(
+                                val.isEmpty() ? defaultDisplayNameForUri(a, uris.get(i), i) : val);
                     }
                     if (handleRef[0] != null) handleRef[0].dismiss();
                     if (uris.size() == 1) {
@@ -3794,9 +3959,7 @@ final class SourceController {
                                 final String liveUrl = Cms.fileUri(liveFile);
                                 final int count = cat.channelCount();
                                 final String baseLive =
-                                        !resolvedCustomName.isEmpty()
-                                                ? resolvedCustomName
-                                                : "本地直播";
+                                        !resolvedCustomName.isEmpty() ? resolvedCustomName : "本地直播";
                                 a.ui.post(
                                         () -> {
                                             if (!canCommitConfigImport(
@@ -4205,8 +4368,7 @@ final class SourceController {
                 }
                 for (ConfigLibrary.Entry entry : library.entries()) {
                     if (id.equals(entry.id)) {
-                        if (explicitSelectedSite == null
-                                || explicitSelectedSite.isEmpty()) {
+                        if (explicitSelectedSite == null || explicitSelectedSite.isEmpty()) {
                             if (!id.equals(previousId)) selected = entry.selected;
                         }
                         if (entry.name != null && !entry.name.trim().isEmpty()) {
@@ -4262,6 +4424,9 @@ final class SourceController {
                     a.closeEngines();
                     a.config = c;
                     a.configOrigin = targetOrigin;
+                    if (!a.privateMode && NetdiskCookieSync.hasPreviouslySyncedAccounts(a)) {
+                        NetdiskCookieSync.syncAllSourcesAsync(a, false, null);
+                    }
                     if (!isLocalFile) {
                         CloudSyncDialog.onSubscriptionSaved(a, targetOrigin, c.raw);
                     }

@@ -203,6 +203,18 @@ final class Prefs {
     static final String MOBILE_HOME_SECTION_ORDER = "mobile_home_section_order";
     static final String MOBILE_SEARCH_EXACT_MODE = "mobile_search_exact_mode";
     static final String FOLDABLE_TABLETOP_SPLIT_HUD = "foldable_tabletop_split_hud";
+    static final String LIBRARY_HISTORY_LAYOUT = "library_history_layout";
+    static final String DETAIL_RATING_DOUBAN = "detail_rating_douban";
+    static final String DETAIL_RATING_TMDB = "detail_rating_tmdb";
+    static final String DETAIL_RATING_MDBLIST = "detail_rating_mdblist";
+    static final String DETAIL_RATING_RT = "detail_rating_rt";
+    static final String MEDIA_BADGE_ENABLED = "media_badge_enabled";
+    static final String MEDIA_BADGE_HIDE_PARTIAL = "media_badge_hide_partial";
+    static final String MEDIA_BADGE_SHOW_IN_PLAYER = "media_badge_show_in_player";
+    static final String MEDIA_BADGE_FOLLOW_PLAYER_CONTROLS = "media_badge_follow_player_controls";
+    static final String MEDIA_BADGE_SHOW_IN_CARDS = "media_badge_show_in_cards";
+    static final String MEDIA_BADGE_ACTIVE_PACK = "media_badge_active_pack";
+    static final String MEDIA_BADGE_IMPORTED_PACKS = "media_badge_imported_packs";
 
     // Device-local credentials stored ONLY in SECRETS_FILE ("movie_secrets"), never plain-exported.
     static final String SECRET_TMDB_API_KEY = "tmdb_api_key";
@@ -227,6 +239,7 @@ final class Prefs {
     static final int HUD_NET_SPEED = 4;
     static final int HUD_RESOLUTION = 8;
     static final int HUD_FPS = 16;
+    static final int HUD_PROGRESS = 32;
 
     // Appearance & playback settings exported/restored in backups; update the Prefs.KEYS.length
     // assertion in ReviewFixChecks.java whenever keys are added or removed.
@@ -335,7 +348,19 @@ final class Prefs {
         MOBILE_HOME_SECTION_HIDDEN,
         MOBILE_HOME_SECTION_ORDER,
         MOBILE_SEARCH_EXACT_MODE,
-        FOLDABLE_TABLETOP_SPLIT_HUD
+        FOLDABLE_TABLETOP_SPLIT_HUD,
+        LIBRARY_HISTORY_LAYOUT,
+        DETAIL_RATING_DOUBAN,
+        DETAIL_RATING_TMDB,
+        DETAIL_RATING_MDBLIST,
+        DETAIL_RATING_RT,
+        MEDIA_BADGE_ENABLED,
+        MEDIA_BADGE_HIDE_PARTIAL,
+        MEDIA_BADGE_SHOW_IN_PLAYER,
+        MEDIA_BADGE_FOLLOW_PLAYER_CONTROLS,
+        MEDIA_BADGE_SHOW_IN_CARDS,
+        MEDIA_BADGE_ACTIVE_PACK,
+        MEDIA_BADGE_IMPORTED_PACKS
     };
 
     static final Set<String> CROSS_FORM_SAFE_KEYS =
@@ -379,7 +404,11 @@ final class Prefs {
                                     AI_PY_SECURITY_CHECK,
                                     SUBTITLE_BILINGUAL,
                                     MOBILE_SEARCH_EXACT_MODE,
-                                    FOLDABLE_TABLETOP_SPLIT_HUD)));
+                                    FOLDABLE_TABLETOP_SPLIT_HUD,
+                                    DETAIL_RATING_DOUBAN,
+                                    DETAIL_RATING_TMDB,
+                                    DETAIL_RATING_MDBLIST,
+                                    DETAIL_RATING_RT)));
 
     private static final Map<String, int[]> MOBILE_INT_RANGES;
     private static final Set<String> ALLOWED_BUTTON_TOKENS =
@@ -495,6 +524,7 @@ final class Prefs {
         mr.put(DANMAKU_AREA, new int[] {0, 3});
         mr.put(DANMAKU_OPACITY, new int[] {0, 100});
         mr.put(DANMAKU_SPEED, new int[] {0, 2});
+        mr.put(LIBRARY_HISTORY_LAYOUT, new int[] {0, 3});
         MOBILE_INT_RANGES = Collections.unmodifiableMap(mr);
     }
 

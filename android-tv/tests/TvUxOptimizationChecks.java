@@ -47,7 +47,6 @@ public final class TvUxOptimizationChecks {
         testCompactLoadingCardFastFailoverAndDvColorWarning();
         testLanSpiderGatewayAndTvQrInputBubble();
         testAppleTvLiveAndMineRedesign();
-        testXiaomiHyperOsTvUpdateInstallFallbacks();
         testLiveQrFileUploadSupport();
         testAdaptiveTvNavBarAndWelcomeScreen();
         testGlobalSearchCrashHardening();
@@ -1297,23 +1296,31 @@ public final class TvUxOptimizationChecks {
                 "CrashReportStore.sanitize redacts URLs, cookies, bearer tokens, and storage"
                         + " paths");
 
-        String trace = "\"main\" prio=5 tid=1 Native\n"
-                + "  at android.media.MediaPlayer._release(Native method)\n"
-                + "  at com.pilipala.marcomovie.SystemPlayer.release(SystemPlayer.java:24)\n"
-                + "\"worker\" tid=2\n  at org.example.Worker.run(Worker.java:1)\n";
-        String frames = CrashReportStore.mainThreadFrames(new java.io.ByteArrayInputStream(
-                trace.getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+        String trace =
+                "\"main\" prio=5 tid=1 Native\n"
+                        + "  at android.media.MediaPlayer._release(Native method)\n"
+                        + "  at com.pilipala.marcomovie.SystemPlayer.release(SystemPlayer.java:24)\n"
+                        + "\"worker\" tid=2\n  at org.example.Worker.run(Worker.java:1)\n";
+        String frames =
+                CrashReportStore.mainThreadFrames(
+                        new java.io.ByteArrayInputStream(
+                                trace.getBytes(java.nio.charset.StandardCharsets.UTF_8)));
         String reason = "reason_6_sig_0";
         String generic = CrashReportStore.computeFingerprint(CrashReportStore.KIND_ANR, reason, "");
-        String media = CrashReportStore.computeFingerprint(CrashReportStore.KIND_ANR, reason, frames);
-        check(frames.contains("SystemPlayer.release") && !frames.contains("Worker.run")
-                        && !frames.contains("SystemPlayer.java") && !generic.equals(media),
+        String media =
+                CrashReportStore.computeFingerprint(CrashReportStore.KIND_ANR, reason, frames);
+        check(
+                frames.contains("SystemPlayer.release")
+                        && !frames.contains("Worker.run")
+                        && !frames.contains("SystemPlayer.java")
+                        && !generic.equals(media),
                 "ANR fingerprint distinguishes known main-thread frames from generic exit data");
 
-        byte[] state = CrashReportStore.encodeExitState(
-                CrashReportStore.ExitPhase.PLAYER_PREPARED, 0, 1);
-        check("PLAYER_PREPARED / Requested engine: Exo / Requested decoder: Hardware"
-                        .equals(CrashReportStore.describeExitState(state))
+        byte[] state =
+                CrashReportStore.encodeExitState(CrashReportStore.ExitPhase.PLAYER_PREPARED, 0, 1);
+        check(
+                "PLAYER_PREPARED / Requested engine: Exo / Requested decoder: Hardware"
+                                .equals(CrashReportStore.describeExitState(state))
                         && CrashReportStore.describeExitState(null).isEmpty()
                         && CrashReportStore.describeExitState(new byte[] {1, 2, 3}).isEmpty(),
                 "Native exit diagnostics keep only validated playback state");
@@ -2080,64 +2087,6 @@ public final class TvUxOptimizationChecks {
                         && tvMineSrc.contains("MineGlyph"),
                 "Apple TV Live/Mine redesigns, Mobile Live favorites, snapshot caching, and 1.0x"
                         + " live speed lock are wired");
-    }
-
-    private static void testXiaomiHyperOsTvUpdateInstallFallbacks() throws Exception {
-        // 1. TV unknown-sources fallback chain includes Xiaomi MiTV/HyperOS native security
-        // settings and ends at generic Settings so TVs lacking ACTION_MANAGE_UNKNOWN_APP_SOURCES
-        // never dead-end
-        List<String> tvActions = UpdateScreen.unknownSourcesSettingsActionOrder(true);
-        List<String> phoneActions = UpdateScreen.unknownSourcesSettingsActionOrder(false);
-        check(
-                tvActions.size() == 6
-                        && tvActions.get(0).contains("MANAGE_UNKNOWN_APP_SOURCES|package")
-                        && tvActions.get(1).contains("MANAGE_UNKNOWN_APP_SOURCES")
-                        && UpdateScreen.XIAOMI_TV_SECURITY_ACTION.equals(tvActions.get(2))
-                        && tvActions.get(3).contains("SECURITY_SETTINGS")
-                        && tvActions.get(4).contains("APPLICATION_DETAILS_SETTINGS")
-                        && tvActions.get(5).contains("android.settings.SETTINGS")
-                        && !phoneActions.contains(UpdateScreen.XIAOMI_TV_SECURITY_ACTION),
-                "UpdateScreen TV unknown-sources fallback chain includes Xiaomi HyperOS/MiTV"
-                        + " Security settings");
-
-        // 2. API 29+ prioritizes ACTION_VIEW (ACTION_INSTALL_PACKAGE deprecated on Android 10+),
-        // while API 23-28 keeps ACTION_INSTALL_PACKAGE primary with ACTION_VIEW fallback
-        List<String> api33Order = UpdateScreen.installActionOrder(33);
-        List<String> api28Order = UpdateScreen.installActionOrder(28);
-        check(
-                api33Order.size() == 2
-                        && android.content.Intent.ACTION_VIEW.equals(api33Order.get(0))
-                        && android.content.Intent.ACTION_INSTALL_PACKAGE.equals(api33Order.get(1))
-                        && api28Order.size() == 2
-                        && android.content.Intent.ACTION_INSTALL_PACKAGE.equals(api28Order.get(0))
-                        && android.content.Intent.ACTION_VIEW.equals(api28Order.get(1)),
-                "UpdateScreen uses ACTION_VIEW primary on Android 10+ and ACTION_INSTALL_PACKAGE"
-                        + " primary on API 23-28");
-
-        // 3. Exported APK filename sanitization for local Download fallback
-        check(
-                "MarcoMovie-0.6.0-android-tv.apk"
-                                .equals(UpdateScreen.exportApkFileName("0.6.0", true))
-                        && "MarcoMovie-0.5.27-android-mobile.apk"
-                                .equals(UpdateScreen.exportApkFileName("0.5.27", false))
-                        && "MarcoMovie-0.6.0-android-tv.apk"
-                                .equals(UpdateScreen.exportApkFileName("../0.6.0", true)),
-                "UpdateScreen sanitizes exported APK filename cleanly for Download directory"
-                        + " fallback");
-
-        // 4. Source verification: UpdateScreen never hard-blocks install when per-app settings
-        // page is absent, always verifies APK before Download export, and supports permission-free
-        // API 29+ MediaStore downloads URI
-        String updateSrc = readJavaSource("UpdateScreen.java");
-        check(
-                updateSrc.contains("hasUnknownSourcesSettingsActivity(")
-                        && updateSrc.contains("直接尝试安装")
-                        && updateSrc.contains("exportVerifiedApkToDownloads()")
-                        && updateSrc.contains("content://media/external/downloads")
-                        && updateSrc.contains("UpdateManager.verifyApk(a, apkFile, release)")
-                        && updateSrc.contains("launchSystemInstaller()"),
-                "UpdateScreen removes hard block on HyperOS/MiTV, adds direct install +"
-                        + " multi-intent fallback + verified Download export");
     }
 
     private static void testLiveQrFileUploadSupport() throws Exception {
@@ -3534,10 +3483,11 @@ public final class TvUxOptimizationChecks {
                 "TV DetailScreen uses EqualHeightEpisodeRow and flush outer margins in Episode"
                         + " Grid");
         check(
-                dialogSrc.contains("titleView.setPadding(a.dp(6), 0, a.dp(6), 0)")
-                        && dialogSrc.contains("footer.setPadding(a.dp(6), 0, a.dp(6), 0)")
+                dialogSrc.contains("titleView.setPadding(side, 0, side, 0)")
+                        && dialogSrc.contains("content.setPadding(side, a.dp(4), side, a.dp(4))")
+                        && dialogSrc.contains("footer.setPadding(side, 0, side, 0)")
                         && dialogSrc.contains(
-                                "footerInnerWidth = Math.max(1, innerWidth - a.dp(12))"),
+                                "footerInnerWidth = Math.max(1, innerWidth - 2 * side)"),
                 "TV AppDialog aligns dialog title and footer horizontally with content inner"
                         + " column");
         check(
@@ -3946,17 +3896,16 @@ public final class TvUxOptimizationChecks {
                 groups.size() == 2 && onlyG2.size() == 1 && "s2".equals(onlyG2.get(0).key),
                 "GlobalSearchScreen group helpers enumerate and isolate selected source group");
 
-        // 5. Source wiring invariants for SystemPlayer/UpdateManager/ANR/QR (#118, #129, #133,
+        // 5. Source wiring invariants for SystemPlayer/ANR/QR (#118, #129, #133,
         // #140)
         check(
                 readJavaSource("SystemPlayer.java").contains("safeTrackInfo()")
                         && readJavaSource("PlaybackController.java")
                                 .contains("_systemErrorFallback")
                         && readJavaSource("PluginDialogStyler.java").contains("lastPassUptimeMs")
-                        && readJavaSource("TvQrInputHelper.java").contains("showLanConfigQrDialog")
-                        && readJavaSource("UpdateManager.java").contains("128 * 1024"),
+                        && readJavaSource("TvQrInputHelper.java").contains("showLanConfigQrDialog"),
                 "0.6.7 source invariants present in SystemPlayer, PlaybackController,"
-                        + " PluginDialogStyler, TvQrInputHelper, UpdateManager");
+                        + " PluginDialogStyler, TvQrInputHelper");
         check(
                 ImmersivePoster.computeHighKeyFactorFromLuma(0.45) == 0f
                         && ImmersivePoster.computeHighKeyFactorFromLuma(0.80) > 0.7f

@@ -8,6 +8,37 @@ import org.json.*;
 
 /** Independent saved subscriptions; each retains its own base URL, spider and account settings. */
 final class ConfigLibrary {
+    /** 内置多仓地址：随应用内置、不可从片库删除。 */
+    static final String[] BUILTIN_ORIGINS = {
+        "https://gh-proxy.org/https://raw.githubusercontent.com/wxrjck/-YSC-/refs/heads/main/wx.json",
+        "https://8.163.122.228/ysc",
+        "https://tv.cc0cd.cc.cd",
+        "https://gh-proxy.com/https://raw.githubusercontent.com/noimank/tvbox/main/tvboxmuti.json"
+    };
+
+    /** 内置多仓名称，与 BUILTIN_ORIGINS 一一对应。 */
+    static final String[] BUILTIN_NAMES = {"无邪多仓", "鸟叔多仓", "TV源聚合", "Noimank多仓"};
+
+    /** 内置订阅源的固定名称；非内置源返回空串。 */
+    static String builtinNameFor(String origin) {
+        if (origin == null) return "";
+        String clean = origin.trim();
+        for (int i = 0; i < BUILTIN_ORIGINS.length; i++) {
+            if (BUILTIN_ORIGINS[i].equals(clean)) return BUILTIN_NAMES[i];
+        }
+        return "";
+    }
+
+    /** 判断订阅来源是否属于内置多仓（内置源不允许删除）。 */
+    static boolean isBuiltinOrigin(String origin) {
+        if (origin == null) return false;
+        String clean = origin.trim();
+        for (String url : BUILTIN_ORIGINS) {
+            if (url.equals(clean)) return true;
+        }
+        return false;
+    }
+
     private static final Object LOCK = new Object();
 
     static final class Entry {
@@ -144,7 +175,7 @@ final class ConfigLibrary {
             }
             String digest = hash(newRaw);
             long stamp = Math.max(1L, updatedAt);
-            String builtinName = SourceController.builtinNameFor(source);
+            String builtinName = builtinNameFor(source);
             String keptName =
                     !builtinName.isEmpty()
                             ? builtinName
@@ -191,6 +222,72 @@ final class ConfigLibrary {
         }
     }
 
+    /**
+     * Updates an existing saved subscription's display name and/or online URL + content in-place
+     * while preserving list position, deduplicating if the target identity already exists, and
+     * pruning orphaned immutable content files (#270).
+     */
+    Entry updateEntry(String oldId, String newOrigin, String newRaw, String newName)
+            throws Exception {
+        if (oldId == null || oldId.isEmpty()) return null;
+        String cleanName = newName == null ? "" : newName.trim();
+        if (cleanName.isEmpty()) return null;
+        if (newRaw == null) {
+            return rename(oldId, cleanName);
+        }
+        String cleanOrigin = newOrigin == null ? "" : newOrigin.trim();
+        String newId = identity(cleanOrigin, newRaw);
+        String newDigest = hash(newRaw);
+        synchronized (LOCK) {
+            JSONArray items = index();
+            int oldPos = -1;
+            Entry oldEntry = null;
+            for (int i = 0; i < items.length(); i++) {
+                Entry cur = new Entry(items.getJSONObject(i));
+                if (oldId.equals(cur.id)) {
+                    oldPos = i;
+                    oldEntry = cur;
+                    break;
+                }
+            }
+            if (oldEntry == null || oldPos < 0) return null;
+            long stamp = Math.max(System.currentTimeMillis(), oldEntry.updated + 1L);
+            String keptSelected = oldId.equals(newId) ? oldEntry.selected : "";
+            JSONObject updatedObj =
+                    new JSONObject()
+                            .put("id", newId)
+                            .put("origin", cleanOrigin)
+                            .put("name", cleanName)
+                            .put("selected", keptSelected == null ? "" : keptSelected)
+                            .put("digest", newDigest)
+                            .put("updated", stamp);
+            Entry updated = new Entry(updatedObj);
+            File nextContent = content(updated);
+            if (!nextContent.exists()) write(nextContent, newRaw);
+
+            JSONArray nextItems = new JSONArray();
+            Set<String> activeFiles = new HashSet<>();
+            activeFiles.add(nextContent.getName());
+            for (int i = 0; i < items.length(); i++) {
+                if (i == oldPos) {
+                    nextItems.put(updatedObj);
+                    continue;
+                }
+                JSONObject obj = items.getJSONObject(i);
+                Entry cur = new Entry(obj);
+                if (newId.equals(cur.id)) {
+                    continue;
+                }
+                nextItems.put(obj);
+                activeFiles.add(content(cur).getName());
+            }
+            write(new File(directory, "index.json"), nextItems.toString());
+            File oldFile = content(oldEntry);
+            if (!activeFiles.contains(oldFile.getName())) oldFile.delete();
+            return updated;
+        }
+    }
+
     int removeBatch(Collection<String> ids) throws Exception {
         if (ids == null || ids.isEmpty()) return 0;
         Set<String> targetIds = new HashSet<>();
@@ -208,7 +305,7 @@ final class ConfigLibrary {
                 Entry entry = new Entry(obj);
                 // 内置订阅源不可删除
                 if (targetIds.contains(entry.id)
-                        && !SourceController.isBuiltinOrigin(entry.origin)) {
+                        && !isBuiltinOrigin(entry.origin)) {
                     removed.add(entry);
                 } else {
                     kept.put(obj);
@@ -235,7 +332,7 @@ final class ConfigLibrary {
             for (int i = 0; i < items.length(); i++) {
                 Entry entry = new Entry(items.getJSONObject(i));
                 // 内置订阅源不可删除
-                if (id.equals(entry.id) && !SourceController.isBuiltinOrigin(entry.origin)) {
+                if (id.equals(entry.id) && !isBuiltinOrigin(entry.origin)) {
                     removed.add(entry);
                 } else {
                     kept.put(items.getJSONObject(i));

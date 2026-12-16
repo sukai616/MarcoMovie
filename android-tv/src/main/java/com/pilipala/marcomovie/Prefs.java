@@ -116,6 +116,7 @@ final class Prefs {
     static final String AUDIO_TRACK_PREFERENCE = "audio_track_preference";
     static final String PLAYER_ALWAYS_SHOW_CLOCK = "player_always_show_clock";
     static final String TV_PLAYER_TOP_RIGHT_HUD = "tv_player_top_right_hud";
+    static final String TV_LIVE_TOP_RIGHT_CLOCK = "tv_live_top_right_clock";
     static final String TV_EPISODE_CARDS = "tv_episode_cards";
     static final String TV_SEEK_PREVIEW = "tv_seek_preview";
     static final String TV_EPISODE_METADATA = "tv_episode_metadata";
@@ -143,6 +144,7 @@ final class Prefs {
     static final String LOUDNESS_BOOST = "loudness_boost";
     static final String WEBVIEW_JS_FALLBACK = "webview_js_fallback";
     static final String NATIVE_PYTHON_ENABLED = "native_python_enabled";
+    static final String CATPAW_NODE_ENABLED = "catpaw_node_enabled";
     static final String MPV_UNSAFE_DIRECT_CODECS = "mpv_unsafe_direct_codecs";
     static final String SUBSCRIPTION_AUTO_UPDATE = "subscription_auto_update";
     static final String SUBSCRIPTION_LAST_AUTO_UPDATE = "subscription_last_auto_update";

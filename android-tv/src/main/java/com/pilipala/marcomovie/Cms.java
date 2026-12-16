@@ -128,6 +128,7 @@ public final class Cms {
         public final List<Parse> parses = new ArrayList<>();
         public final List<SniffRule> rules = new ArrayList<>();
         public final List<String> ads = new ArrayList<>();
+        public final List<String> danmakuUrls = new ArrayList<>();
         public String raw;
         public String spider;
         public String origin = "", warehouse = "";
@@ -149,10 +150,14 @@ public final class Cms {
         // null for standalone configurations. An empty value for a merged site forbids a fallback.
         private String ownerSpider;
         public String originalKey = "", originalApi = "", group = "默认分组";
+        public String danmakuUrl = "";
         public int type;
         public final Map<String, String> headers = new LinkedHashMap<>();
         public boolean requiresParser;
         public boolean searchable = true;
+        public boolean quickSearch;
+        public boolean changeable = true;
+        public int timeoutSec;
         public Object ext;
         public boolean extTooLarge;
 
@@ -184,8 +189,22 @@ public final class Cms {
             String lowerApi = api == null ? "" : api.toLowerCase(Locale.ROOT);
             String lowerName = name == null ? "" : name.toLowerCase(Locale.ROOT);
             String lowerKey = key == null ? "" : key.toLowerCase(Locale.ROOT);
+            boolean explicitNetdisk =
+                    lowerApi.contains("wogg")
+                            || lowerApi.contains("quark")
+                            || lowerApi.contains("ucpan")
+                            || lowerApi.contains("alipan")
+                            || lowerApi.contains("pan123")
+                            || lowerApi.contains("panbaidu")
+                            || lowerApi.contains("pansou")
+                            || lowerApi.contains("pansearch")
+                            || lowerName.contains("玩偶")
+                            || lowerName.contains("木偶")
+                            || lowerName.contains("网盘")
+                            || lowerName.contains("云盘")
+                            || lowerName.contains("夸克");
             if (lowerName.contains("秒播")
-                    || lowerApi.startsWith("csp_wex")
+                    || (lowerApi.startsWith("csp_wex") && !explicitNetdisk)
                     || lowerApi.contains("ikanbot")
                     || lowerApi.contains("yiys")) {
                 return false;
@@ -1319,6 +1338,11 @@ public final class Cms {
             }
         }
         appendStringList(out.ads, root.opt("ads"));
+        extractConfigDanmakuUrls(out.danmakuUrls, root, origin);
+        JSONObject videoWrapper = root.optJSONObject("video");
+        if (videoWrapper != null) {
+            extractConfigDanmakuUrls(out.danmakuUrls, videoWrapper, origin);
+        }
         String defaultJsonParseUrl = "";
         for (Parse p : out.parses) {
             if (p.type == 1 || p.type == 2 || p.type == 3) {
@@ -1368,6 +1392,9 @@ public final class Cms {
             if (decoded != null && decodedType == s.type) {
                 if (s.playUrl.isEmpty() && s.requiresParser) s.playUrl = defaultJsonParseUrl;
                 s.ext = resolveConfigExt(s.ext, origin);
+                if (s.danmakuUrl == null || s.danmakuUrl.isEmpty()) {
+                    s.danmakuUrl = extractSiteDanmakuUrl(j, s.ext, origin);
+                }
                 out.sites.add(s);
                 continue;
             }
@@ -1377,6 +1404,10 @@ public final class Cms {
                 s.playUrl = defaultJsonParseUrl;
             }
             s.searchable = Json.integer(j, "searchable", 1) != 0;
+            s.quickSearch = Json.integer(j, "quickSearch", 0) != 0;
+            s.changeable = Json.integer(j, "changeable", 1) != 0;
+            int rawTimeout = Json.integer(j, "timeout", 0);
+            s.timeoutSec = rawTimeout > 0 ? Math.min(60, rawTimeout) : 0;
             Object rawExt = j.isNull("ext") ? null : j.opt("ext");
             if (rawExt == JSONObject.NULL
                     || JSONObject.NULL.equals(rawExt)
@@ -1385,6 +1416,7 @@ public final class Cms {
                 rawExt = null;
             }
             s.ext = resolveConfigExt(rawExt, origin);
+            s.danmakuUrl = extractSiteDanmakuUrl(j, s.ext, origin);
             s.requiresParser =
                     !s.playUrl.isEmpty()
                             || Json.integer(j, "parse", 0) == 1
@@ -1435,14 +1467,118 @@ public final class Cms {
         return out;
     }
 
+    private static final String[] DANMAKU_CONFIG_KEYS = {
+        "danmaku",
+        "danmu",
+        "danmakuApi",
+        "danmuApi",
+        "danmaku_api",
+        "danmu_api",
+        "danmakuUrl",
+        "danmuUrl",
+        "danmaku_url",
+        "danmu_url",
+        "danmakuList",
+        "barrage"
+    };
+
+    static void extractConfigDanmakuUrls(List<String> target, JSONObject source, String origin) {
+        if (target == null || source == null) return;
+        for (String key : DANMAKU_CONFIG_KEYS) {
+            if (!source.has(key) || source.isNull(key)) continue;
+            appendDanmakuValue(target, source.opt(key), origin);
+        }
+    }
+
+    private static void appendDanmakuValue(List<String> target, Object raw, String origin) {
+        if (raw == null || raw == JSONObject.NULL || target.size() >= 24) return;
+        if (raw instanceof String) {
+            String text = ((String) raw).trim();
+            if (text.isEmpty() || "null".equalsIgnoreCase(text)) return;
+            for (String part : text.split("[,;\\r\\n]+")) {
+                String item = part.trim();
+                if (item.isEmpty()) continue;
+                if ((item.startsWith("./") || item.startsWith("../"))
+                        && origin != null
+                        && !origin.startsWith("marco-tv-multi://")) {
+                    item = resolve(origin, item);
+                }
+                if ((isHttp(item) || item.startsWith("file://")) && !target.contains(item)) {
+                    target.add(item);
+                    if (target.size() >= 24) return;
+                }
+            }
+        } else if (raw instanceof JSONArray) {
+            JSONArray arr = (JSONArray) raw;
+            for (int i = 0; i < Math.min(32, arr.length()); i++) {
+                appendDanmakuValue(target, arr.opt(i), origin);
+            }
+        } else if (raw instanceof JSONObject) {
+            JSONObject obj = (JSONObject) raw;
+            for (String k :
+                    new String[] {
+                        "url", "api", "link", "src", "address", "default", "urls", "list"
+                    }) {
+                if (obj.has(k) && !obj.isNull(k)) {
+                    appendDanmakuValue(target, obj.opt(k), origin);
+                }
+            }
+        }
+    }
+
+    private static String extractSiteDanmakuUrl(JSONObject siteObj, Object ext, String origin) {
+        List<String> urls = new ArrayList<>(2);
+        extractConfigDanmakuUrls(urls, siteObj, origin);
+        if (urls.isEmpty() && ext instanceof JSONObject) {
+            extractConfigDanmakuUrls(urls, (JSONObject) ext, origin);
+        }
+        return urls.isEmpty() ? "" : urls.get(0);
+    }
+
     private static Object resolveConfigExt(Object ext, String origin) {
-        if (origin == null || origin.isEmpty()) return ext;
+        if (origin == null || origin.isEmpty() || origin.startsWith("marco-tv-multi://")) {
+            return ext;
+        }
         if (ext instanceof String) {
             String path = (String) ext;
+            if (path.contains("$$$")) {
+                String[] segments = path.split("\\$\\$\\$", -1);
+                boolean changed = false;
+                for (int i = 0; i < segments.length; i++) {
+                    String seg = segments[i];
+                    if (seg.startsWith("./") || seg.startsWith("../")) {
+                        String resolved = resolve(origin, seg);
+                        if (!resolved.equals(seg)) {
+                            segments[i] = resolved;
+                            changed = true;
+                        }
+                    }
+                }
+                if (changed) {
+                    StringBuilder sb = new StringBuilder(path.length() + 32);
+                    for (int i = 0; i < segments.length; i++) {
+                        if (i > 0) sb.append("$$$");
+                        sb.append(segments[i]);
+                    }
+                    return sb.toString();
+                }
+                return ext;
+            }
             if (path.startsWith("./") || path.startsWith("../")) return resolve(origin, path);
         } else if (ext instanceof JSONObject) {
             JSONObject object = (JSONObject) ext;
-            for (String field : new String[] {"json", "url", "rule"}) {
+            boolean localOrigin = origin.startsWith("file://") || origin.startsWith("clan://");
+            String[] fields =
+                    localOrigin
+                            ? new String[] {
+                                "json", "url", "rule", "site", "file", "token", "quark", "uc",
+                                "ali", "cookie", "config", "api", "danmaku", "danmu"
+                            }
+                            : new String[] {
+                                "json", "url", "rule", "site", "file", "token", "config", "api",
+                                "danmaku", "danmu"
+                            };
+            for (String field : fields) {
                 String path = optSafeString(object, field, "").trim();
                 if (path.startsWith("./") || path.startsWith("../")) {
                     try {
@@ -2326,15 +2462,27 @@ public final class Cms {
 
         // Phase A: UA fallback (okhttp/3.15 -> Mobile Chrome UA -> TVBox UA -> Safari UA) when
         // blocked (403) or reset after TCP handshake (skip if host failed DNS or refused TCP).
+        boolean fastFail = RequestScope.isSearchFastFail();
         boolean tryUaFallback =
                 !(firstFailure instanceof UnknownHostException)
                         && !(firstFailure instanceof ConnectException)
-                        && !(firstFailure instanceof SocketTimeoutException);
-        String[] fallbackUas = {MOBILE_USER_AGENT, TVBOX_USER_AGENT, SAFARI_USER_AGENT, USER_AGENT};
+                        && !(firstFailure instanceof SocketTimeoutException)
+                        && (!fastFail || RequestScope.remainingBudgetMs() > 1500L);
+        String[] fallbackUas =
+                fastFail
+                        ? new String[] {
+                            primaryUa.equals(MOBILE_USER_AGENT)
+                                    ? TVBOX_USER_AGENT
+                                    : MOBILE_USER_AGENT
+                        }
+                        : new String[] {
+                            MOBILE_USER_AGENT, TVBOX_USER_AGENT, SAFARI_USER_AGENT, USER_AGENT
+                        };
         if (tryUaFallback) {
             for (String candidateUa : fallbackUas) {
                 if (candidateUa.equals(primaryUa)) continue;
-                if (Thread.currentThread().isInterrupted()) throw new InterruptedIOException();
+                RequestScope.checkCurrent();
+                if (fastFail && RequestScope.remainingBudgetMs() <= 1200L) break;
                 try {
                     return fetchOnce(initialUrl, baseForwarded, body, candidateUa, true, false);
                 } catch (NonRetryableFetchException fatal) {
@@ -2345,22 +2493,31 @@ public final class Cms {
                     if (httpErr.status != 403) throw httpErr;
                     firstFailure = httpErr;
                 } catch (IOException ignored) {
-                    if (Thread.currentThread().isInterrupted()) throw new InterruptedIOException();
+                    RequestScope.checkCurrent();
                 }
             }
         }
 
         // Phase B: DoH resolution fallback against DNS pollution / blackhole / edge resets.
+        if (fastFail && RequestScope.remainingBudgetMs() <= 2000L) {
+            throw firstFailure;
+        }
         List<InetAddress> dohAddrs = resolveViaDoh(initialUrl.getHost());
         if (!dohAddrs.isEmpty()) {
             String[] dohUas =
-                    primaryUa.equals(MOBILE_USER_AGENT)
-                            ? new String[] {primaryUa, TVBOX_USER_AGENT, SAFARI_USER_AGENT}
-                            : new String[] {
-                                primaryUa, MOBILE_USER_AGENT, TVBOX_USER_AGENT, SAFARI_USER_AGENT
-                            };
+                    fastFail
+                            ? new String[] {primaryUa}
+                            : primaryUa.equals(MOBILE_USER_AGENT)
+                                    ? new String[] {primaryUa, TVBOX_USER_AGENT, SAFARI_USER_AGENT}
+                                    : new String[] {
+                                        primaryUa,
+                                        MOBILE_USER_AGENT,
+                                        TVBOX_USER_AGENT,
+                                        SAFARI_USER_AGENT
+                                    };
             for (String candidateUa : dohUas) {
-                if (Thread.currentThread().isInterrupted()) throw new InterruptedIOException();
+                RequestScope.checkCurrent();
+                if (fastFail && RequestScope.remainingBudgetMs() <= 1200L) break;
                 try {
                     return fetchOnce(
                             initialUrl,
@@ -2377,7 +2534,7 @@ public final class Cms {
                     if (httpErr.status != 403) throw httpErr;
                     firstFailure = httpErr;
                 } catch (IOException dohErr) {
-                    if (Thread.currentThread().isInterrupted()) throw new InterruptedIOException();
+                    RequestScope.checkCurrent();
                 }
             }
         }
@@ -2399,17 +2556,24 @@ public final class Cms {
         Map<String, RedirectCookie> redirectCookies = new LinkedHashMap<>();
         boolean forceDirect = false;
         for (int hop = 0; hop < 5; hop++) {
-            if (Thread.currentThread().isInterrupted()) throw new InterruptedIOException();
+            RequestScope.checkCurrent();
             InetAddress dohOverride = null;
             if (useDoh) {
                 List<InetAddress> addrs = resolveViaDoh(next.getHost());
                 if (!addrs.isEmpty()) dohOverride = addrs.get(0);
+            } else if (!hasActiveHttpProxy(next)) {
+                dohOverride = preferredIpv4ForDualStackHost(next.getHost());
             }
             boolean canFallbackDirect =
                     !forceDirect && dohOverride == null && hasActiveHttpProxy(next);
             HttpURLConnection c = openConnectionWithOverride(next, dohOverride, forceDirect);
-            c.setConnectTimeout(6500);
-            c.setReadTimeout(11000);
+            boolean fastFail = RequestScope.isSearchFastFail();
+            int connectMs =
+                    RequestScope.boundedTimeoutMs(fastFail ? 2500 : 6500, fastFail ? 700 : 1200);
+            int readMs =
+                    RequestScope.boundedTimeoutMs(fastFail ? 3500 : 11000, fastFail ? 900 : 1500);
+            c.setConnectTimeout(connectMs);
+            c.setReadTimeout(readMs);
             c.setInstanceFollowRedirects(false);
             c.setRequestProperty("User-Agent", effectiveUa != null ? effectiveUa : USER_AGENT);
             for (Map.Entry<String, String> e : forwarded.entrySet()) {
@@ -2510,7 +2674,37 @@ public final class Cms {
         throw new NonRetryableFetchException("来源重定向次数过多");
     }
 
-    private static HttpURLConnection openConnectionWithOverride(
+    /**
+     * When the OS resolver returns an IPv6 address before IPv4 for a dual-stack domain, prefer the
+     * IPv4 address for {@link HttpURLConnection} (which lacks RFC 8305 Happy Eyeballs) so broken
+     * IPv6 routes on Android TV boxes do not stall for the full connect timeout. IPv6-only hosts
+     * and IPv4-first networks return {@code null} and are unaffected.
+     */
+    static InetAddress preferredIpv4ForDualStackHost(String host) {
+        if (host == null) return null;
+        String trimmed = host.trim();
+        if (trimmed.isEmpty() || shouldBypassDoh(trimmed)) return null;
+        try {
+            InetAddress[] addrs = InetAddress.getAllByName(trimmed);
+            return pickPreferredIpv4IfIpv6First(addrs);
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
+    static InetAddress pickPreferredIpv4IfIpv6First(InetAddress[] addrs) {
+        if (addrs == null || addrs.length < 2 || !(addrs[0] instanceof Inet6Address)) {
+            return null;
+        }
+        for (int i = 1; i < addrs.length; i++) {
+            if (addrs[i] instanceof java.net.Inet4Address) {
+                return addrs[i];
+            }
+        }
+        return null;
+    }
+
+    static HttpURLConnection openConnectionWithOverride(
             URL url, InetAddress overrideIp, boolean forceDirect) throws IOException {
         if (overrideIp == null) {
             return openHttpConnection(url, forceDirect);
@@ -2574,7 +2768,11 @@ public final class Cms {
                                     new IndexedDohQueryResult(
                                             epIndex, queryDohEndpoint(endpoint, asciiHost))));
         }
-        long deadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(4000);
+        long dohBudgetMs =
+                RequestScope.isSearchFastFail()
+                        ? RequestScope.boundedTimeoutMs(1800, 600)
+                        : 4000L;
+        long deadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(dohBudgetMs);
         IndexedDohQueryResult[] collected = new IndexedDohQueryResult[endpoints.length];
         boolean hasAnyAnswer = false;
         long mergeDeadlineNs = 0L;
@@ -3034,7 +3232,23 @@ public final class Cms {
 
     static boolean pendingLine(Line line) {
         if (line == null) return false;
-        if (pendingLinkNotice(line.name)) return true;
+        if (pendingLinkNotice(line.name)) {
+            int realPlayable = 0;
+            boolean hasDirectUrl = false;
+            for (Episode ep : line.episodes) {
+                if (ep == null || !hasEpisodeTarget(ep.url) || pendingLinkNotice(ep.name)) {
+                    continue;
+                }
+                realPlayable++;
+                String target = ep.url.trim();
+                if (isHttp(target)
+                        || target.regionMatches(true, 0, "magnet:", 0, 7)
+                        || target.regionMatches(true, 0, "rtmp://", 0, 7)) {
+                    hasDirectUrl = true;
+                }
+            }
+            return realPlayable < 2 && !hasDirectUrl;
+        }
         if (line.episodes.isEmpty()) return false;
         for (Episode ep : line.episodes) {
             if (ep == null || !pendingLinkNotice(ep.name)) return false;

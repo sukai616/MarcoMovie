@@ -45,6 +45,7 @@ class DanmakuView extends View implements AutoCloseable {
     static final long PAUSED_REDRAW_DELAY_MS = 250L;
 
     final Clock clock;
+    private final DanmuInk ink = new DanmuInk(LayoutEngine.MAX_ACTIVE_SLOTS);
     final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.SUBPIXEL_TEXT_FLAG);
     final Paint strokePaint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.SUBPIXEL_TEXT_FLAG);
     final ExecutorService loader = Executors.newSingleThreadExecutor();
@@ -80,8 +81,30 @@ class DanmakuView extends View implements AutoCloseable {
     long timeOffsetMs = 0L;
     int configuredMaxRows = 14;
     float subtitleBottomClearanceDp = MIN_BOTTOM_SAFE_INSET_DP;
+    private boolean pipMode = false;
 
     private long lastDrawNanos = 0L;
+
+    /**
+     * Pure-JVM adaptive font scale for Picture-in-Picture windows: returns {@code 1.0f} outside
+     * PiP, and proportionally shrinks danmaku text, outline stroke, and safe insets inside compact
+     * floating PiP windows so comments remain crisp without crowding the mini video.
+     */
+    static float computePipFontScale(boolean inPip, int viewWidthPx, int viewHeightPx, float density) {
+        if (!inPip) return 1.0f;
+        float d = density > 0f ? density : 1f;
+        if (viewWidthPx <= 0 || viewHeightPx <= 0) return 0.52f;
+        float minSideDp = Math.min(viewWidthPx, viewHeightPx) / d;
+        float ratio = minSideDp / 290f;
+        return Math.max(0.44f, Math.min(0.68f, ratio));
+    }
+
+    void setPipMode(boolean inPip) {
+        if (this.pipMode == inPip) return;
+        this.pipMode = inPip;
+        layoutEngine.reset();
+        invalidate();
+    }
 
     void setMobileStyle(float areaRatio, int opacityPct, int speedPreset) {
         this.area = Math.max(0.15f, Math.min(1.0f, areaRatio));
@@ -177,6 +200,7 @@ class DanmakuView extends View implements AutoCloseable {
         if (config == null) return;
         boolean offsetChanged = timeOffsetMs != config.timeOffsetMs;
         tvMode = config.tvProfile;
+        ink.configure(config.colors);
         opacity = config.opacity;
         area = config.displayArea;
         textSize = config.fontSizeSp;
@@ -684,25 +708,34 @@ class DanmakuView extends View implements AutoCloseable {
         if (pxSize <= 0f) {
             pxSize = textSize * Math.max(1f, density);
         }
-        paint.setTextSize(pxSize);
-        strokePaint.setTextSize(pxSize);
-        strokePaint.setStrokeWidth(Math.max(2f, 2.4f * density));
+        float pipScale = computePipFontScale(pipMode, viewW, viewH, density);
+        float effectivePxSize =
+                pipMode ? Math.max(8f * density, pxSize * pipScale) : pxSize;
+        paint.setTextSize(effectivePxSize);
+        strokePaint.setTextSize(effectivePxSize);
+        strokePaint.setStrokeWidth(Math.max(1.0f, 2.4f * density * pipScale));
 
         int alpha = Math.max(0, Math.min(255, Math.round(opacity * 255f)));
         strokePaint.setAlpha(Math.min(255, Math.round(alpha * 0.90f)));
 
-        int rowCap = tvMode ? tvPacingMonitor.getEffectiveMaxRows() : configuredMaxRows;
-        int itemCap = tvMode ? tvPacingMonitor.getEffectiveMaxItems() : 120;
+        int baseRowCap = tvMode ? tvPacingMonitor.getEffectiveMaxRows() : configuredMaxRows;
+        int rowCap =
+                pipMode
+                        ? Math.max(2, Math.min(baseRowCap, Math.round(baseRowCap * pipScale)))
+                        : baseRowCap;
+        int itemCap = tvMode ? tvPacingMonitor.getEffectiveMaxItems() : (pipMode ? 36 : 120);
         long scrollDurationMs = LayoutEngine.computeScrollDurationMs(tvMode, speedMultiplier);
         float bottomSafeInsetPx =
-                Math.max(MIN_BOTTOM_SAFE_INSET_DP, subtitleBottomClearanceDp) * density;
+                Math.max(MIN_BOTTOM_SAFE_INSET_DP, subtitleBottomClearanceDp)
+                        * density
+                        * pipScale;
 
         layoutEngine.step(
                 effectiveMs,
                 frameItems,
                 viewW,
                 viewH,
-                pxSize,
+                effectivePxSize,
                 getPaddingTop(),
                 bottomSafeInsetPx,
                 area,
@@ -721,9 +754,17 @@ class DanmakuView extends View implements AutoCloseable {
             if (!slot.active || slot.text == null) continue;
             activeDrawn++;
             canvas.drawText(slot.text, slot.x, slot.y, strokePaint);
-            paint.setColor(0xff000000 | (slot.rgbColor & 0xffffff));
-            paint.setAlpha(alpha);
-            canvas.drawText(slot.text, slot.x, slot.y, paint);
+            ink.draw(
+                    canvas,
+                    paint,
+                    i,
+                    slot.colorOrdinal,
+                    slot.text,
+                    slot.x,
+                    slot.y,
+                    slot.widthPx,
+                    slot.rgbColor,
+                    alpha);
         }
 
         scheduleNextFrame(playing, activeDrawn == 0 && frameItems.isEmpty());

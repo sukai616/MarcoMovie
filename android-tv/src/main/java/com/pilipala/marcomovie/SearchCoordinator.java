@@ -29,7 +29,7 @@ public final class SearchCoordinator implements AutoCloseable {
         void source(Cms.Site site, List<Cms.Video> videos, Outcome outcome);
     }
 
-    static final int HTTP_CONCURRENCY = 8;
+    static final int HTTP_CONCURRENCY = 24;
     private static int baseThreads = 6;
     private static int maxPoolThreads = 16;
     private static int wedgedWorkers = 0;
@@ -115,7 +115,7 @@ public final class SearchCoordinator implements AutoCloseable {
     }
 
     static synchronized void configureThreads(int count) {
-        baseThreads = Math.max(2, Math.min(6, count));
+        baseThreads = Math.max(2, Math.min(8, count));
         syncPoolCapacity();
     }
 
@@ -125,7 +125,7 @@ public final class SearchCoordinator implements AutoCloseable {
     }
 
     static int computePoolCapacity(int base, int wedged, int maxCap) {
-        int safeBase = Math.max(2, Math.min(6, base));
+        int safeBase = Math.max(2, Math.min(8, base));
         int safeCap = Math.max(safeBase, Math.min(16, maxCap));
         return Math.max(2, Math.min(safeCap, safeBase + Math.max(0, wedged)));
     }
@@ -237,7 +237,8 @@ public final class SearchCoordinator implements AutoCloseable {
         return site.supported()
                 || HttpT4Engine.eligible(site)
                 || (site.api != null
-                        && (site.api.startsWith("emby://account/")
+                        && (site.api.startsWith("catpaw://")
+                                || site.api.startsWith("emby://account/")
                                 || site.api.startsWith("alist://mount/")));
     }
 
@@ -433,10 +434,15 @@ public final class SearchCoordinator implements AutoCloseable {
             }
             runningThread = Thread.currentThread();
             started = true;
+            long effectiveRequestMs =
+                    site != null && site.timeoutSec > 0
+                            ? Math.min(requestMs, Math.max(2500L, site.timeoutSec * 1000L))
+                            : requestMs;
+            RequestScope.configureSearchBudget(effectiveRequestMs, true);
             timeout =
                     TIMER.schedule(
                             () -> finish(Collections.emptyList(), Outcome.TIMEOUT),
-                            requestMs,
+                            effectiveRequestMs,
                             TimeUnit.MILLISECONDS);
             try {
                 List<Cms.Video> raw = runner.search(site, query);

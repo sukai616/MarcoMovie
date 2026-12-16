@@ -25,11 +25,18 @@ public final class Cms {
     private static final String[] DEFAULT_DOH_ENDPOINTS = {
         "https://223.5.5.5/dns-query", "https://1.12.12.12/dns-query"
     };
+    private static final String[] GLOBAL_DOH_ENDPOINTS = {
+        "https://1.0.0.1/dns-query",
+        "https://doh.dns.sb/dns-query",
+        "https://mozilla.cloudflare-dns.com/dns-query"
+    };
     private static volatile String[] dohEndpoints = DEFAULT_DOH_ENDPOINTS;
     private static final int MAX_DOH_CACHE_ENTRIES = 256;
     private static final long MIN_DOH_TTL_MS = 60_000L;
     private static final long MAX_DOH_TTL_MS = 600_000L;
     private static final ConcurrentHashMap<String, DohCacheEntry> DOH_CACHE =
+            new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<String, DohCacheEntry> GLOBAL_DOH_CACHE =
             new ConcurrentHashMap<>();
     private static final ExecutorService DOH_EXECUTOR =
             Executors.newFixedThreadPool(
@@ -125,10 +132,12 @@ public final class Cms {
                         ? DEFAULT_DOH_ENDPOINTS
                         : endpoints.clone();
         DOH_CACHE.clear();
+        GLOBAL_DOH_CACHE.clear();
     }
 
     static void clearDohCacheForTest() {
         DOH_CACHE.clear();
+        GLOBAL_DOH_CACHE.clear();
     }
 
     /**
@@ -233,6 +242,7 @@ public final class Cms {
         public final List<SniffRule> rules = new ArrayList<>();
         public final List<String> ads = new ArrayList<>();
         public final List<String> flags = new ArrayList<>();
+        public final List<String> danmakuUrls = new ArrayList<>();
         public String raw;
         public String spider;
         public String origin = "", warehouse = "";
@@ -250,6 +260,7 @@ public final class Cms {
         public static final int MAX_EXT_SIZE = 128 * 1024;
 
         public String key = "", name = "", api = "", playUrl = "", jar = "";
+        public String danmakuUrl = "";
         public String originalKey = "", originalApi = "", group = "默认分组", sourceOrigin = "";
         public int type;
         public final Map<String, String> headers = new LinkedHashMap<>();
@@ -502,6 +513,7 @@ public final class Cms {
 
     public static final class Listing {
         public int page = 1, pageCount = 1;
+        public boolean hasExplicitPageCount = false;
         public final List<Video> videos = new ArrayList<>();
     }
 
@@ -920,8 +932,11 @@ public final class Cms {
 
     /** Match CMS data, not just an endpoint-looking URL or an arbitrary JSON list. */
     private static boolean isDirectCmsResponse(JSONObject root) {
-        if (root.has("sites") || root.has("api") || root.has("lives") || Warehouse.isCatalog(root))
-            return false;
+        if (root.has("sites")
+                || root.has("api")
+                || root.has("lives")
+                || root.optJSONObject("video") != null
+                || Warehouse.isCatalog(root)) return false;
         JSONArray videos = root.optJSONArray("list");
         if (videos == null) return false;
         if (root.has("code")) {
@@ -1126,7 +1141,11 @@ public final class Cms {
             root = directCmsConfig(root, directOrigin.isEmpty() ? origin : directOrigin);
             text = root.toString();
         }
+        JSONObject videoSection = root.optJSONObject("video");
         JSONArray sites = root.optJSONArray("sites");
+        if ((sites == null || sites.length() == 0) && videoSection != null) {
+            sites = videoSection.optJSONArray("sites");
+        }
         if ((sites == null || sites.length() == 0)
                 && root.has("api")
                 && !optSafeString(root, "api", "").trim().isEmpty()) {
@@ -1173,6 +1192,9 @@ public final class Cms {
             out.spider = "";
         }
         JSONArray parses = root.optJSONArray("parses");
+        if ((parses == null || parses.length() == 0) && videoSection != null) {
+            parses = videoSection.optJSONArray("parses");
+        }
         if (parses != null) {
             for (int i = 0; i < Math.min(100, parses.length()); i++) {
                 JSONObject pj = parses.optJSONObject(i);
@@ -1221,6 +1243,10 @@ public final class Cms {
             }
         }
         appendStringList(out.ads, root.opt("ads"));
+        collectConfigDanmakuUrls(out.danmakuUrls, root, origin);
+        if (videoSection != null) {
+            collectConfigDanmakuUrls(out.danmakuUrls, videoSection, origin);
+        }
         String defaultJsonParseUrl = "";
         for (Parse p : out.parses) {
             if (p.type == 1 || p.type == 2 || p.type == 3) {
@@ -1262,6 +1288,11 @@ public final class Cms {
                 s.type = hasXmlInUrlPath(s.api) ? 0 : 1;
             }
             s.playUrl = optSafeString(j, "playUrl", "").trim();
+            List<String> siteDmUrls = new ArrayList<>();
+            collectConfigDanmakuUrls(siteDmUrls, j, origin);
+            if (!siteDmUrls.isEmpty()) {
+                s.danmakuUrl = siteDmUrls.get(0);
+            }
             if (s.playUrl.isEmpty()
                     && (Json.integer(j, "parse", 0) == 1 || Json.integer(j, "jx", 0) == 1)) {
                 s.playUrl = defaultJsonParseUrl;
@@ -1354,6 +1385,71 @@ public final class Cms {
             if (!(api instanceof String) || ((String) api).trim().isEmpty()) return false;
         }
         return true;
+    }
+
+    private static final String[] CONFIG_DANMAKU_KEYS = {
+        "danmaku",
+        "danmu",
+        "danmakuApi",
+        "danmuApi",
+        "danmu_api",
+        "danmaku_api",
+        "danmakuUrl",
+        "danmuUrl",
+        "barrage"
+    };
+
+    private static void collectConfigDanmakuUrls(
+            List<String> out, JSONObject container, String origin) {
+        if (out == null || container == null) return;
+        for (String key : CONFIG_DANMAKU_KEYS) {
+            if (!container.has(key) || container.isNull(key)) continue;
+            appendConfigDanmakuCandidate(out, container.opt(key), origin);
+        }
+    }
+
+    private static void appendConfigDanmakuCandidate(List<String> out, Object raw, String origin) {
+        if (raw == null || raw == JSONObject.NULL || out.size() >= 16) return;
+        if (raw instanceof String) {
+            String s = ((String) raw).trim();
+            if (s.isEmpty() || "null".equalsIgnoreCase(s)) return;
+            if (s.startsWith("[")) {
+                try {
+                    appendConfigDanmakuCandidate(out, new JSONArray(s), origin);
+                    return;
+                } catch (JSONException ignored) {
+                }
+            } else if (s.startsWith("{")) {
+                try {
+                    appendConfigDanmakuCandidate(out, new JSONObject(s), origin);
+                    return;
+                } catch (JSONException ignored) {
+                }
+            }
+            String resolved = resolve(origin, s);
+            if (resolved != null
+                    && !resolved.trim().isEmpty()
+                    && (isHttp(resolved) || resolved.regionMatches(true, 0, "proxy://", 0, 8))
+                    && !out.contains(resolved.trim())) {
+                out.add(resolved.trim());
+            }
+            return;
+        }
+        if (raw instanceof JSONObject) {
+            JSONObject obj = (JSONObject) raw;
+            for (String f : new String[] {"url", "api", "path", "src", "server"}) {
+                if (obj.has(f) && !obj.isNull(f)) {
+                    appendConfigDanmakuCandidate(out, obj.opt(f), origin);
+                }
+            }
+            return;
+        }
+        if (raw instanceof JSONArray) {
+            JSONArray arr = (JSONArray) raw;
+            for (int i = 0; i < arr.length(); i++) {
+                appendConfigDanmakuCandidate(out, arr.opt(i), origin);
+            }
+        }
     }
 
     private static boolean needsCommentOrTrailingCommaStrip(String source) {
@@ -3242,6 +3338,70 @@ public final class Cms {
         return http;
     }
 
+    /**
+     * Resolves international API/CDN hosts (such as {@code api.themoviedb.org} and {@code
+     * image.tmdb.org}) via global RFC 8484 DoH resolvers first so ISP/domestic DNS poisoning never
+     * stalls ClearLogo and metadata scraping, falling back to {@link #resolveViaDoh(String)} when
+     * global resolvers are unreachable or overridden by unit tests.
+     */
+    static List<InetAddress> resolveViaGlobalDoh(String hostname) {
+        if (dohEndpoints != DEFAULT_DOH_ENDPOINTS) {
+            return resolveViaDoh(hostname);
+        }
+        if (hostname == null) return Collections.emptyList();
+        String trimmed = hostname.trim();
+        if (trimmed.isEmpty() || shouldBypassDoh(trimmed)) return Collections.emptyList();
+        final String asciiHost;
+        try {
+            asciiHost = IDN.toASCII(trimmed).toLowerCase(Locale.ROOT);
+        } catch (IllegalArgumentException e) {
+            return Collections.emptyList();
+        }
+        long now = System.currentTimeMillis();
+        DohCacheEntry cached = GLOBAL_DOH_CACHE.get(asciiHost);
+        if (cached != null && cached.expireAtMs > now) {
+            return cached.addresses;
+        }
+        CompletionService<DohQueryResult> race = new ExecutorCompletionService<>(DOH_EXECUTOR);
+        List<Future<DohQueryResult>> futures = new ArrayList<>(GLOBAL_DOH_ENDPOINTS.length);
+        for (final String endpoint : GLOBAL_DOH_ENDPOINTS) {
+            futures.add(race.submit(() -> queryDohEndpoint(endpoint, asciiHost)));
+        }
+        long deadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(4000);
+        try {
+            for (int i = 0; i < futures.size(); i++) {
+                long remainingNs = deadlineNs - System.nanoTime();
+                if (remainingNs <= 0) break;
+                Future<DohQueryResult> done = race.poll(remainingNs, TimeUnit.NANOSECONDS);
+                if (done == null) break;
+                try {
+                    DohQueryResult res = done.get();
+                    if (res != null && !res.addresses.isEmpty()) {
+                        long ttlMs =
+                                Math.max(
+                                        MIN_DOH_TTL_MS,
+                                        Math.min(MAX_DOH_TTL_MS, res.ttlSeconds * 1000L));
+                        if (GLOBAL_DOH_CACHE.size() >= MAX_DOH_CACHE_ENTRIES) {
+                            GLOBAL_DOH_CACHE.clear();
+                        }
+                        List<InetAddress> immutable =
+                                Collections.unmodifiableList(new ArrayList<>(res.addresses));
+                        GLOBAL_DOH_CACHE.put(
+                                asciiHost,
+                                new DohCacheEntry(immutable, System.currentTimeMillis() + ttlMs));
+                        return immutable;
+                    }
+                } catch (Exception ignored) {
+                }
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        } finally {
+            for (Future<DohQueryResult> f : futures) f.cancel(true);
+        }
+        return resolveViaDoh(hostname);
+    }
+
     static List<InetAddress> resolveViaDoh(String hostname) {
         if (hostname == null) return Collections.emptyList();
         String trimmed = hostname.trim();
@@ -3898,8 +4058,35 @@ public final class Cms {
                 if (pcM.find()) {
                     declaredPageCount = true;
                     try {
-                        l.pageCount = Math.max(l.page, Integer.parseInt(pcM.group(1)));
+                        int parsedPc = Integer.parseInt(pcM.group(1));
+                        if (parsedPc > 0) {
+                            l.pageCount = Math.max(l.page, parsedPc);
+                            l.hasExplicitPageCount = true;
+                        }
                     } catch (Exception ignored) {
+                    }
+                }
+                if (!l.hasExplicitPageCount) {
+                    java.util.regex.Matcher rcM =
+                            java.util.regex.Pattern.compile(
+                                            "\\brecordcount\\s*=\\s*[\"']?(\\d+)",
+                                            java.util.regex.Pattern.CASE_INSENSITIVE)
+                                    .matcher(attrs);
+                    java.util.regex.Matcher psM =
+                            java.util.regex.Pattern.compile(
+                                            "\\bpagesize\\s*=\\s*[\"']?(\\d+)",
+                                            java.util.regex.Pattern.CASE_INSENSITIVE)
+                                    .matcher(attrs);
+                    if (rcM.find() && psM.find()) {
+                        try {
+                            int rc = Integer.parseInt(rcM.group(1));
+                            int ps = Integer.parseInt(psM.group(1));
+                            if (rc > 0 && ps > 0) {
+                                l.pageCount = Math.max(l.page, (rc + ps - 1) / ps);
+                                l.hasExplicitPageCount = true;
+                            }
+                        } catch (Exception ignored) {
+                        }
                     }
                 }
             }
@@ -3925,18 +4112,28 @@ public final class Cms {
         }
         Listing l = new Listing();
         l.page = Math.max(1, o.optInt("page", 1));
-        boolean declaredPageCount = o.has("pagecount");
-        l.pageCount = Math.max(l.page, o.optInt("pagecount", l.page));
+        int rawPc = o.optInt("pagecount", 0);
+        if (rawPc <= 0) rawPc = o.optInt("pageCount", 0);
+        if (rawPc > 0) {
+            l.pageCount = Math.max(l.page, rawPc);
+            l.hasExplicitPageCount = true;
+        } else {
+            int total = o.optInt("total", 0);
+            int limit = o.optInt("limit", 0);
+            if (total > 0 && limit > 0) {
+                l.pageCount = Math.max(l.page, (total + limit - 1) / limit);
+                l.hasExplicitPageCount = true;
+            } else {
+                l.pageCount = l.page;
+                l.hasExplicitPageCount = false;
+            }
+        }
         JSONArray a = o.optJSONArray("list");
         if (a == null) throw new IOException("来源没有返回 JSON list");
         if (a.length() > 500) throw new IOException("单页超过 500 项限制");
         for (int i = 0; i < a.length(); i++) {
             JSONObject j = a.optJSONObject(i);
             if (j != null) l.videos.add(video(j));
-        }
-        // 来源未声明总页数时允许继续翻页，直到返回空页
-        if (!declaredPageCount && !l.videos.isEmpty()) {
-            l.pageCount = Math.max(l.pageCount, l.page + 1);
         }
         return l;
     }

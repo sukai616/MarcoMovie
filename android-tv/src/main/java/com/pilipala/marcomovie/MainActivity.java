@@ -53,8 +53,8 @@ public final class MainActivity extends Activity {
 
     final Handler ui = new Handler(Looper.getMainLooper());
     final ExecutorService worker = boundedTvPool(4, "tv-worker");
-    final ExecutorService pageWorker = boundedTvPool(3, "tv-page");
-    final ExecutorService details = boundedTvPool(4, "tv-details");
+    final ExecutorService pageWorker = boundedTvPool(8, "tv-page");
+    final ExecutorService details = boundedTvPool(6, "tv-details");
     final DetailCache detailCache = new DetailCache();
     final SingleFlight<String> detailFlights = new SingleFlight<>();
     Future<?> detailPrefetch;
@@ -92,6 +92,7 @@ public final class MainActivity extends Activity {
     CastService castService;
     CastScreen activeCastScreen;
     SpiderGatewayServer spiderGateway;
+    MarcoRemoteManager marcoRemote;
     LiveSession liveSession;
     final LiveEpgService.Flights liveEpgFlights = new LiveEpgService.Flights();
     LiveSession restoredLiveLine;
@@ -557,7 +558,7 @@ public final class MainActivity extends Activity {
         if (intent != null && isManageAllFilesAction(intent.getAction())) {
             try {
                 if (intent.resolveActivity(getPackageManager()) != null) {
-                    super.startActivity(intent, options);
+                    startExternalActivitySafely(intent, options);
                     return;
                 }
             } catch (Throwable ignored) {
@@ -566,7 +567,48 @@ public final class MainActivity extends Activity {
                 return;
             }
         }
-        super.startActivity(intent, options);
+        startExternalActivitySafely(intent, options);
+    }
+
+    private void startExternalActivitySafely(Intent intent, android.os.Bundle options) {
+        try {
+            super.startActivity(intent, options);
+        } catch (android.content.ActivityNotFoundException | SecurityException e) {
+            AppLog.w("MainActivity", "Failed to start external activity: " + intent, e);
+            if (intent != null) {
+                String rawUrl = intent.getDataString();
+                if (rawUrl != null && Cms.isHttp(rawUrl)) {
+                    if (isTvDevice()) {
+                        ui.post(
+                                () -> {
+                                    if (!isFinishing()) {
+                                        TvQrInputHelper.showLanConfigQrDialog(
+                                                this, "手机扫码打开链接", rawUrl);
+                                    }
+                                });
+                        return;
+                    }
+                    if (intent.getPackage() != null || intent.getComponent() != null) {
+                        try {
+                            Intent fallback = new Intent(intent);
+                            fallback.setPackage(null);
+                            fallback.setComponent(null);
+                            if (fallback.resolveActivity(getPackageManager()) != null) {
+                                super.startActivity(fallback, options);
+                                return;
+                            }
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                }
+            }
+            ui.post(
+                    () -> {
+                        if (!isFinishing()) {
+                            toast("设备未安装插件请求的外部应用，请在配置中心扫码或手动配置");
+                        }
+                    });
+        }
     }
 
     void showLanProxyConfigQr(final String rawUrl, final String title) {
@@ -707,7 +749,7 @@ public final class MainActivity extends Activity {
                     if (!seekLightCapsuleMode) {
                         scheduleHide();
                     }
-                    ui.postDelayed(this, 100);
+                    ui.postDelayed(this, 50);
                 }
             };
 
@@ -1212,6 +1254,14 @@ public final class MainActivity extends Activity {
     }
 
     @Override
+    public SharedPreferences getSharedPreferences(String name, int mode) {
+        if (NetdiskCookieSync.recordObservedPluginPref(name)) {
+            AppLog.i("CspEngine", "activity opened SharedPreferences: " + name);
+        }
+        return CspEngine.wrapObservedSharedPreferences(name, super.getSharedPreferences(name, mode));
+    }
+
+    @Override
     public void onCreate(Bundle b) {
         setTheme(R.style.AppTheme);
         super.onCreate(b);
@@ -1272,6 +1322,7 @@ public final class MainActivity extends Activity {
         root.setBackgroundColor(DARK);
         presentRoot(root, false);
         if (isTvDevice()) {
+            marcoRemote = new MarcoRemoteManager(this);
             StartupIntro.show(this);
             observeStartupDraw();
             TvFocusSound.prewarm(this);
@@ -1559,7 +1610,8 @@ public final class MainActivity extends Activity {
         startupBuildMs = SystemClock.elapsedRealtime() - buildStart;
         startupHomeCache = null;
         layoutReady = true;
-        ui.postDelayed(() -> clearStartupBootGuard(getCacheDir()), 3500);
+        CrashReportStore.noteExitState(this, CrashReportStore.ExitPhase.HOME_READY, -1, -1);
+        ui.postDelayed(() -> worker.execute(() -> clearStartupBootGuard(getCacheDir())), 3500);
         ui.postDelayed(
                 () -> {
                     if (isFinishing() || isDestroyed()) return;
@@ -1583,7 +1635,9 @@ public final class MainActivity extends Activity {
             toast("检测到连续异常退出，已清理临时缓存并重置片源");
         } else if (priorBootCrashes == 1) {
             toast("检测到上次异常退出，已自动清理临时缓存");
-        } else if (!privateMode && OnboardingScreen.shouldShow(MainActivity.this)) {
+        } else if (!privateMode
+                && OnboardingScreen.shouldShow(MainActivity.this)
+                && (!isTvDevice() || isFreshTvGuideInstall())) {
             showOnboarding(false);
         } else if (!privateMode
                 && isTvDevice()
@@ -2378,6 +2432,23 @@ public final class MainActivity extends Activity {
         if (scroll instanceof TvScrollView) ((TvScrollView) scroll).cancelMotion();
     }
 
+    private void transitionSearchScreenForPage(boolean navigation) {
+        if (searchScreen == null) return;
+        boolean retainedOnCurrent =
+                !navigation && current != null && current.retainedSearch == searchScreen;
+        if (isTvDevice()
+                && !navigation
+                && (isSearchRetainedInBackStack(searchScreen) || retainedOnCurrent)) {
+            if (!retainedOnCurrent) {
+                searchScreen.pauseForChildPage();
+                searchScreen = null;
+            }
+        } else {
+            searchScreen.close();
+            searchScreen = null;
+        }
+    }
+
     void preparePage(boolean navigation) {
         cancelActiveTransition();
         dismissOnboarding();
@@ -2387,14 +2458,7 @@ public final class MainActivity extends Activity {
         if (current != null) current.home = navigation;
         tvInitialFocus = null;
         activeCastScreen = null;
-        if (searchScreen != null) {
-            if (isTvDevice() && !navigation && isSearchRetainedInBackStack(searchScreen)) {
-                searchScreen.pauseForChildPage();
-            } else {
-                searchScreen.close();
-            }
-            searchScreen = null;
-        }
+        transitionSearchScreenForPage(navigation);
         stopWeb();
         stopMagnet();
         releasePlayer();
@@ -2742,6 +2806,7 @@ public final class MainActivity extends Activity {
         current = s;
         s.render.run();
         restore(s);
+        if (marcoRemote != null) marcoRemote.onScreenChanged();
     }
 
     void open(Screen s, boolean history) {
@@ -2881,6 +2946,17 @@ public final class MainActivity extends Activity {
         }
     }
 
+    private boolean isFreshTvGuideInstall() {
+        try {
+            android.content.pm.PackageInfo info = getPackageManager().getPackageInfo(getPackageName(), 0);
+            return OnboardingScreen.Controller.isFreshInstallation(
+                    info.firstInstallTime, info.lastUpdateTime);
+        } catch (android.content.pm.PackageManager.NameNotFoundException | RuntimeException ignored) {
+            // Missing platform evidence must not trigger a repeat first-run experience on TV.
+            return false;
+        }
+    }
+
     void showOnboarding(boolean isReplay) {
         if (isFinishing() || (Build.VERSION.SDK_INT >= 17 && isDestroyed())) return;
         if (root == null) return;
@@ -2902,6 +2978,7 @@ public final class MainActivity extends Activity {
                         new OnboardingScreen.Callbacks() {
                             @Override
                             public void onImportConfig(String initialEmptyUrl) {
+                                if (isTvDevice()) return; // Legacy mobile walkthrough only.
                                 if (activeOnboarding != null) {
                                     activeOnboarding.getController().complete(false);
                                 }
@@ -2916,6 +2993,7 @@ public final class MainActivity extends Activity {
 
                             @Override
                             public void onOpenSync() {
+                                if (isTvDevice()) return; // TV guide never opens configurations.
                                 if (activeOnboarding != null) {
                                     activeOnboarding.getController().complete(false);
                                 }
@@ -2971,29 +3049,26 @@ public final class MainActivity extends Activity {
                                                                                     ::recreate);
                                                         }),
                                         () -> {
-                                            if (current != null) {
+                                            if (isTvDevice()
+                                                    && (current == null || !current.home)) {
+                                                open(new Screen(MainActivity.this::home), false);
+                                            } else if (current != null) {
                                                 restore(current);
                                             }
                                             if (!isReplay) {
                                                 SourceController.autoImportBuiltinIfEmpty(
                                                         MainActivity.this);
+                                                SourceController.ensureBuiltinOnResume(
+                                                        MainActivity.this);
                                             }
-                                            if (!isReplay
-                                                    && !privateMode
-                                                    && isTvDevice()
-                                                    && TvOfficialNotice.shouldShowOnLaunch(
-                                                            MainActivity.this)) {
-                                                ui.post(
-                                                        () ->
-                                                                TvOfficialNotice
-                                                                        .showFirstLaunchDialog(
-                                                                                MainActivity.this));
-                                            }
+                                            // 首启官方提示改由启动路径统一弹出，此处不再插入，
+                                            // 避免新手引导退出时与其重复。
                                         });
                             }
                         });
         screen.setTag("onboarding-screen");
         if (isTvDevice()) {
+            screen.prepareTvWelcome(!isReplay && isFreshTvGuideInstall(), isReplay);
             screen.setDescendantFocusability(ViewGroup.FOCUS_AFTER_DESCENDANTS);
         } else {
             AuroraSurfaceView aurora = new AuroraSurfaceView(this);
@@ -3161,8 +3236,12 @@ public final class MainActivity extends Activity {
             PlaybackControls.resetTvSessionSpeed();
         }
         if (!isTvDevice() && screen.mobileHome != null && screen.mobileHome.resume()) return;
-        if (isTvDevice() && screen.retainedHome != null && screen.retainedHome.resume()) return;
+        if (isTvDevice() && screen.retainedHome != null && screen.retainedHome.resume()) {
+            if (marcoRemote != null) marcoRemote.onScreenChanged();
+            return;
+        }
         screen.render.run();
+        if (marcoRemote != null) marcoRemote.onScreenChanged();
     }
 
     @Override
@@ -3400,10 +3479,12 @@ public final class MainActivity extends Activity {
 
     void minimizePlayback() {
         PlaybackController.minimizePlayback(this);
+        if (marcoRemote != null) marcoRemote.onScreenChanged();
     }
 
     void expandPlayback() {
         PlaybackController.expandPlayback(this);
+        if (marcoRemote != null) marcoRemote.onScreenChanged();
     }
 
     /**
@@ -3708,6 +3789,7 @@ public final class MainActivity extends Activity {
         String prevSelected = prefs != null ? prefs.getString(Prefs.SELECTED_SITE, "") : "";
         boolean playingNow = player != null || (current != null && current.player);
         closeEngines();
+        SourcePicker.clearCachedShell(this);
         GlobalSearchScreen.invalidateContext(this);
         config = built.config;
         configOrigin = built.effectiveOrigin;
@@ -3859,19 +3941,27 @@ public final class MainActivity extends Activity {
     private volatile int castServiceEpoch;
     private boolean castServiceStarting;
 
-    synchronized void syncCastService() {
-        if (!isTvDevice()
-                || privateMode
-                || prefs == null
-                || !prefs.getBoolean(Prefs.CAST_ENABLED, true)) {
-            castServiceStarting = false;
-            castServiceEpoch++;
+    void syncCastService() {
+        final int epoch;
+        synchronized (castServiceLock) {
+            if (!isTvDevice()
+                    || privateMode
+                    || prefs == null
+                    || !prefs.getBoolean(Prefs.CAST_ENABLED, true)) {
+                castServiceStarting = false;
+                castServiceEpoch++;
+                epoch = -1;
+            } else if ((castService != null && !castService.closed) || castServiceStarting) {
+                return;
+            } else {
+                castServiceStarting = true;
+                epoch = ++castServiceEpoch;
+            }
+        }
+        if (epoch < 0) {
             stopCastService();
             return;
         }
-        if ((castService != null && !castService.closed) || castServiceStarting) return;
-        castServiceStarting = true;
-        final int epoch = ++castServiceEpoch;
         worker.execute(
                 () -> {
                     CastService started = null;
@@ -3887,7 +3977,8 @@ public final class MainActivity extends Activity {
                     } catch (Throwable ignored) {
                     }
                     final CastService ready = started;
-                    synchronized (MainActivity.this) {
+                    CastService staleToClose = null;
+                    synchronized (castServiceLock) {
                         if (epoch == castServiceEpoch) {
                             castServiceStarting = false;
                         }
@@ -3897,13 +3988,20 @@ public final class MainActivity extends Activity {
                                 || privateMode
                                 || prefs == null
                                 || !prefs.getBoolean(Prefs.CAST_ENABLED, true)) {
-                            if (ready != null) ready.close();
-                            return;
+                            staleToClose = ready;
+                        } else {
+                            if (castService != null && castService != ready) {
+                                staleToClose = castService;
+                            }
+                            castService = ready;
                         }
-                        if (castService != null && castService != ready) {
-                            castService.close();
+                    }
+                    if (staleToClose != null) {
+                        try {
+                            staleToClose.close();
+                        } catch (Throwable ignored) {
                         }
-                        castService = ready;
+                        if (staleToClose == ready) return;
                     }
                     ui.post(
                             () -> {
@@ -3914,40 +4012,61 @@ public final class MainActivity extends Activity {
                 });
     }
 
-    synchronized void restartCastService() {
-        castServiceStarting = false;
-        castServiceEpoch++;
+    private final Object castServiceLock = new Object();
+    private final Object spiderGatewayLock = new Object();
+
+    void restartCastService() {
+        synchronized (castServiceLock) {
+            castServiceStarting = false;
+            castServiceEpoch++;
+        }
         stopCastService();
         syncCastService();
     }
 
     void stopCastService() {
         final CastService toClose;
-        synchronized (this) {
+        synchronized (castServiceLock) {
             castServiceStarting = false;
             toClose = castService;
             castService = null;
         }
         if (toClose != null) {
-            toClose.close();
+            // Never close NsdManager / MulticastLock / ServerSocket synchronously on the UI thread.
+            if (Looper.myLooper() == Looper.getMainLooper()) {
+                worker.execute(
+                        () -> {
+                            try {
+                                toClose.close();
+                            } catch (Throwable ignored) {
+                            }
+                        });
+            } else {
+                toClose.close();
+            }
         }
     }
 
     private volatile int spiderGatewayEpoch;
     private boolean spiderGatewayStarting;
 
-    synchronized void syncSpiderGateway() {
+    void syncSpiderGateway() {
         if (privateMode
                 || prefs == null
                 || !prefs.getBoolean(Prefs.SPIDER_GATEWAY_ENABLED, false)) {
-            spiderGatewayStarting = false;
-            spiderGatewayEpoch++;
+            synchronized (spiderGatewayLock) {
+                spiderGatewayStarting = false;
+                spiderGatewayEpoch++;
+            }
             stopSpiderGateway();
             return;
         }
-        if ((spiderGateway != null && !spiderGateway.closed) || spiderGatewayStarting) return;
-        spiderGatewayStarting = true;
-        final int epoch = ++spiderGatewayEpoch;
+        final int epoch;
+        synchronized (spiderGatewayLock) {
+            if ((spiderGateway != null && !spiderGateway.closed) || spiderGatewayStarting) return;
+            spiderGatewayStarting = true;
+            epoch = ++spiderGatewayEpoch;
+        }
         worker.execute(
                 () -> {
                     SpiderGatewayServer started = null;
@@ -3957,7 +4076,8 @@ public final class MainActivity extends Activity {
                         AppLog.w("MainActivity", "spider gateway start failed", err);
                     }
                     final SpiderGatewayServer ready = started;
-                    synchronized (MainActivity.this) {
+                    SpiderGatewayServer staleToClose = null;
+                    synchronized (spiderGatewayLock) {
                         if (epoch == spiderGatewayEpoch) {
                             spiderGatewayStarting = false;
                         }
@@ -3967,29 +4087,51 @@ public final class MainActivity extends Activity {
                                 || privateMode
                                 || prefs == null
                                 || !prefs.getBoolean(Prefs.SPIDER_GATEWAY_ENABLED, false)) {
-                            if (ready != null) ready.close();
-                            return;
+                            staleToClose = ready;
+                        } else {
+                            if (spiderGateway != null && spiderGateway != ready) {
+                                staleToClose = spiderGateway;
+                            }
+                            spiderGateway = ready;
                         }
-                        if (spiderGateway != null && spiderGateway != ready) {
-                            spiderGateway.close();
+                    }
+                    if (staleToClose != null) {
+                        try {
+                            staleToClose.close();
+                        } catch (Throwable ignored) {
                         }
-                        spiderGateway = ready;
                     }
                 });
     }
 
-    synchronized void restartSpiderGateway() {
-        spiderGatewayStarting = false;
-        spiderGatewayEpoch++;
+    void restartSpiderGateway() {
+        synchronized (spiderGatewayLock) {
+            spiderGatewayStarting = false;
+            spiderGatewayEpoch++;
+        }
         stopSpiderGateway();
         syncSpiderGateway();
     }
 
-    synchronized void stopSpiderGateway() {
-        spiderGatewayStarting = false;
-        if (spiderGateway != null) {
-            spiderGateway.close();
+    void stopSpiderGateway() {
+        final SpiderGatewayServer toClose;
+        synchronized (spiderGatewayLock) {
+            spiderGatewayStarting = false;
+            toClose = spiderGateway;
             spiderGateway = null;
+        }
+        if (toClose != null) {
+            if (Looper.myLooper() == Looper.getMainLooper()) {
+                worker.execute(
+                        () -> {
+                            try {
+                                toClose.close();
+                            } catch (Throwable ignored) {
+                            }
+                        });
+            } else {
+                toClose.close();
+            }
         }
     }
 
@@ -4095,6 +4237,7 @@ public final class MainActivity extends Activity {
 
     void leavePlayback() {
         PlaybackController.leavePlayback(this);
+        if (marcoRemote != null) marcoRemote.onScreenChanged();
     }
 
     void showControls(boolean visible) {
@@ -4248,11 +4391,19 @@ public final class MainActivity extends Activity {
     private static final Object WATCH_HISTORY_CACHE_LOCK = new Object();
     private String cachedWatchHistoryRaw;
     private java.util.List<WatchHistory.Entry> cachedWatchHistoryEntries;
+    private String cachedDisplayWatchHistoryRaw;
+    private Cms.Config cachedDisplayWatchHistoryConfig;
+    private int cachedDisplayWatchHistorySiteCount = -1;
+    private java.util.List<WatchHistory.Entry> cachedDisplayWatchHistoryEntries;
 
     void invalidateWatchHistoryCache() {
         synchronized (WATCH_HISTORY_CACHE_LOCK) {
             cachedWatchHistoryRaw = null;
             cachedWatchHistoryEntries = null;
+            cachedDisplayWatchHistoryRaw = null;
+            cachedDisplayWatchHistoryConfig = null;
+            cachedDisplayWatchHistorySiteCount = -1;
+            cachedDisplayWatchHistoryEntries = null;
         }
     }
 
@@ -4262,17 +4413,44 @@ public final class MainActivity extends Activity {
             if (prefs.getBoolean(WatchHistory.CORRUPTED_PREF, false)) return;
             String raw = prefs.getString(Prefs.WATCH_HISTORY, "[]");
             if (raw == null) raw = "[]";
+            Cms.Config snapConfig = config;
+            int snapSiteCount =
+                    snapConfig != null && snapConfig.sites != null ? snapConfig.sites.size() : 0;
+            java.util.List<WatchHistory.Entry> parsed;
             synchronized (WATCH_HISTORY_CACHE_LOCK) {
                 if (cachedWatchHistoryEntries != null && raw.equals(cachedWatchHistoryRaw)) {
-                    return;
+                    parsed = cachedWatchHistoryEntries;
+                    if (cachedDisplayWatchHistoryEntries != null
+                            && raw.equals(cachedDisplayWatchHistoryRaw)
+                            && cachedDisplayWatchHistoryConfig == snapConfig
+                            && cachedDisplayWatchHistorySiteCount == snapSiteCount) {
+                        return;
+                    }
+                } else {
+                    parsed = null;
                 }
             }
-            if (WatchHistory.isMalformed(raw)) return;
-            java.util.List<WatchHistory.Entry> parsed = WatchHistory.read(raw, null);
-            synchronized (WATCH_HISTORY_CACHE_LOCK) {
-                if (!WatchHistory.isCorrupted()) {
-                    cachedWatchHistoryRaw = raw;
-                    cachedWatchHistoryEntries = parsed;
+            if (parsed == null) {
+                if (WatchHistory.isMalformed(raw)) return;
+                parsed = WatchHistory.read(raw, null);
+                synchronized (WATCH_HISTORY_CACHE_LOCK) {
+                    if (!WatchHistory.isCorrupted()) {
+                        cachedWatchHistoryRaw = raw;
+                        cachedWatchHistoryEntries = parsed;
+                    }
+                }
+            }
+            if (!WatchHistory.isCorrupted()) {
+                java.util.List<WatchHistory.Entry> collapsed =
+                        WatchHistory.collapseCrossDeviceDuplicates(
+                                parsed, snapConfig != null ? snapConfig.sites : null);
+                synchronized (WATCH_HISTORY_CACHE_LOCK) {
+                    if (!WatchHistory.isCorrupted() && raw.equals(cachedWatchHistoryRaw)) {
+                        cachedDisplayWatchHistoryRaw = raw;
+                        cachedDisplayWatchHistoryConfig = snapConfig;
+                        cachedDisplayWatchHistorySiteCount = snapSiteCount;
+                        cachedDisplayWatchHistoryEntries = collapsed;
+                    }
                 }
             }
         } catch (Throwable ignored) {
@@ -4335,6 +4513,40 @@ public final class MainActivity extends Activity {
                                         }));
     }
 
+    java.util.List<WatchHistory.Entry> displayWatchHistory() {
+        if (privateMode) return java.util.Collections.emptyList();
+        java.util.List<WatchHistory.Entry> rawEntries = watchHistory();
+        if (rawEntries.size() <= 1) return rawEntries;
+        Cms.Config snapConfig = config;
+        int snapSiteCount =
+                snapConfig != null && snapConfig.sites != null ? snapConfig.sites.size() : 0;
+        String currentRaw;
+        synchronized (WATCH_HISTORY_CACHE_LOCK) {
+            currentRaw = cachedWatchHistoryRaw;
+            if (cachedDisplayWatchHistoryEntries != null
+                    && currentRaw != null
+                    && currentRaw.equals(cachedDisplayWatchHistoryRaw)
+                    && cachedDisplayWatchHistoryConfig == snapConfig
+                    && cachedDisplayWatchHistorySiteCount == snapSiteCount) {
+                return cachedDisplayWatchHistoryEntries;
+            }
+        }
+        java.util.List<WatchHistory.Entry> collapsed =
+                WatchHistory.collapseCrossDeviceDuplicates(
+                        rawEntries, snapConfig != null ? snapConfig.sites : null);
+        if (currentRaw != null && !WatchHistory.isCorrupted()) {
+            synchronized (WATCH_HISTORY_CACHE_LOCK) {
+                if (currentRaw.equals(cachedWatchHistoryRaw)) {
+                    cachedDisplayWatchHistoryRaw = currentRaw;
+                    cachedDisplayWatchHistoryConfig = snapConfig;
+                    cachedDisplayWatchHistorySiteCount = snapSiteCount;
+                    cachedDisplayWatchHistoryEntries = collapsed;
+                }
+            }
+        }
+        return collapsed;
+    }
+
     void removeWatchHistory(final String key, final Runnable onUiComplete) {
         invalidateWatchHistoryCache();
         WatchHistory.enqueueRemove(
@@ -4349,6 +4561,25 @@ public final class MainActivity extends Activity {
                                                 onUiComplete.run();
                                             }
                                         }));
+    }
+
+    void removeWatchHistoryEntry(final WatchHistory.Entry target, final Runnable onUiComplete) {
+        if (target == null) return;
+        final java.util.List<String> keys =
+                WatchHistory.matchingDuplicateKeys(
+                        watchHistory(), target, config != null ? config.sites : null);
+        invalidateWatchHistoryCache();
+        WatchHistory.enqueueRemoveAll(
+                historyPersistence(),
+                keys,
+                () ->
+                        ui.post(
+                                () -> {
+                                    if (!isFinishing() && !isDestroyed()) {
+                                        CloudSyncDialog.onHistoriesDeleted(this, keys);
+                                        if (onUiComplete != null) onUiComplete.run();
+                                    }
+                                }));
     }
 
     boolean overwriteWatchHistory(String validJson) {
@@ -4440,6 +4671,9 @@ public final class MainActivity extends Activity {
 
     @Override
     public boolean dispatchKeyEvent(KeyEvent event) {
+        // Before quick-exit handling or focus dispatch: the matched UP must still belong to
+        // the first welcome after the guide gains focus, even for OK or Back.
+        if (activeOnboarding != null && activeOnboarding.interceptTvWelcomeKey(event)) return true;
         if (event != null && event.getAction() == KeyEvent.ACTION_DOWN && playbackControls != null)
             playbackControls.cancelCommittedSeekPreview();
         if (handleQuickExit(event)) return true;
@@ -4541,6 +4775,7 @@ public final class MainActivity extends Activity {
             }
         }
         SourceController.onActivityFocusChanged(this, focus);
+        if (marcoRemote != null) marcoRemote.onWindowFocusChanged(focus);
     }
 
     @Override
@@ -4590,6 +4825,12 @@ public final class MainActivity extends Activity {
                     tvBackgroundServiceDeferCount = 0;
                     syncCastService();
                     syncSpiderGateway();
+                    if (marcoRemote != null && marcoRemote.isEnabled()) {
+                        worker.execute(
+                                () -> {
+                                    if (marcoRemote != null) marcoRemote.startIfEnabled();
+                                });
+                    }
                 }
             };
 
@@ -4609,6 +4850,12 @@ public final class MainActivity extends Activity {
         } else {
             syncCastService();
             syncSpiderGateway();
+            if (marcoRemote != null && marcoRemote.isEnabled()) {
+                worker.execute(
+                        () -> {
+                            if (marcoRemote != null) marcoRemote.startIfEnabled();
+                        });
+            }
         }
     }
 
@@ -4633,6 +4880,7 @@ public final class MainActivity extends Activity {
             syncCastService();
             syncSpiderGateway();
         }
+        if (marcoRemote != null) marcoRemote.onResume();
         if (layoutReady && !privateMode) {
             SourceController.runDailyAutoUpdateIfNeeded(this, false);
         }
@@ -4687,6 +4935,7 @@ public final class MainActivity extends Activity {
             }
         }
         stopCastService();
+        if (marcoRemote != null) marcoRemote.onStop();
         LiveController.cancelLiveStep(this);
         clearLiveNumber();
         if (startupIntro != null) startupIntro.stopMotion();
@@ -4734,6 +4983,10 @@ public final class MainActivity extends Activity {
         if (phoneConfig != null) phoneConfig.close();
         stopCastService();
         stopSpiderGateway();
+        if (marcoRemote != null) {
+            marcoRemote.onDestroy();
+            marcoRemote = null;
+        }
         TvLanConfigBridge.disarm();
         pendingStartupHome = null;
         if (startupIntro != null) startupIntro.cancel();

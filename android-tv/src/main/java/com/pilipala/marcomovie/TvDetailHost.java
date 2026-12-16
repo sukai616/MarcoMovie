@@ -656,18 +656,25 @@ final class TvDetailHost {
     private static WatchHistory.Entry findBookmark(MainActivity a, Cms.Site site, Cms.Video video) {
         if (a == null || site == null || site.key == null || video == null || video.id == null)
             return null;
-        WatchHistory.Entry aliasMatch = null;
+        WatchHistory.Entry best = null;
+        String normActiveKey = TvMultiSourceStore.normalizeCrossDeviceRawKey(site.key);
         for (WatchHistory.Entry entry : a.watchHistory()) {
             if (entry == null || !Objects.equals(video.id, entry.id)) continue;
-            if (Objects.equals(site.key, entry.site)) {
-                return entry;
-            }
-            if (aliasMatch == null
-                    && TvMultiSourceStore.siteMatchesHistoryKey(a, site, entry.site)) {
-                aliasMatch = entry;
+            boolean matches =
+                    Objects.equals(site.key, entry.site)
+                            || TvMultiSourceStore.siteMatchesHistoryKey(a, site, entry.site)
+                            || (!normActiveKey.isEmpty()
+                                    && normActiveKey.equals(
+                                            TvMultiSourceStore.normalizeCrossDeviceRawKey(
+                                                    entry.site)));
+            if (!matches) continue;
+            if (best == null
+                    || entry.updated > best.updated
+                    || (entry.updated == best.updated && Objects.equals(site.key, entry.site))) {
+                best = entry;
             }
         }
-        return aliasMatch;
+        return best;
     }
 
     private static boolean isGenericPlaceholderVodId(String id) {
@@ -1151,7 +1158,18 @@ final class TvDetailHost {
                 };
 
         Cms.Video cached = cand.effectiveVideo();
-        if (Cms.hasReadyLines(cached)) {
+        boolean suspiciousPartialNetdisk =
+                manualSelection
+                        && cand.site != null
+                        && cand.site.isNetdiskSite()
+                        && cached != null
+                        && cached.lines != null
+                        && cached.lines.size() <= 1
+                        && cand.episodeCount() <= 1
+                        && cand.listing != null
+                        && cand.listing.id != null
+                        && !cand.listing.id.trim().isEmpty();
+        if (Cms.hasReadyLines(cached) && !suspiciousPartialNetdisk) {
             try {
                 applyTarget.accept(cached);
             } catch (Throwable err) {
@@ -1435,6 +1453,7 @@ final class TvDetailHost {
                                     tryAutoBindNextRef[0].run();
                                 } else if (!Cms.hasReadyLines(
                                                 candObj.effectiveVideo())
+                                        && (candObj.site == null || !candObj.site.isNetdiskSite())
                                         && session.detailPrefetchedCount
                                                 < INLINE_DETAIL_PREFETCH_CAP) {
                                     session.detailPrefetchedCount++;
@@ -2337,8 +2356,18 @@ final class TvDetailHost {
                 a.notice("详情数据无法显示，请返回后重试。");
             }
         } else if (initiallyPlayable) {
-            if (!a.reduced
-                    && (listing.description == null || listing.description.trim().isEmpty())) {
+            int initialEpisodeCount = 0;
+            for (Cms.Line initialLine : listing.lines) {
+                if (initialLine != null && initialLine.episodes != null) {
+                    initialEpisodeCount += initialLine.episodes.size();
+                }
+            }
+            boolean needsDetailCompletion =
+                    listing.description == null
+                            || listing.description.trim().isEmpty()
+                            || listing.hasPendingLinkNotice
+                            || (listing.lines.size() <= 1 && initialEpisodeCount <= 1);
+            if (!a.reduced && needsDetailCompletion) {
                 ui.setLoadingStatus("正在补全详情…");
                 a.loadDetail(site, listing.id, bindInPlace, onDetailError);
             }
@@ -2622,6 +2651,7 @@ final class TvDetailHost {
         for (Cms.Site site : SourcePreferences.prioritized(a, a.config.sites)) {
             if (site == null || !site.searchable || !a.available(site)) continue;
             if (SourceController.isConfigOrNetdiskSite(site)) continue;
+            if (AccountPanel.isLikelyConfigCenterSite(site)) continue;
             sources.add(site);
         }
         final String selected = a.prefs.getString(Prefs.SELECTED_SITE, "");
@@ -2633,6 +2663,12 @@ final class TvDetailHost {
                                         || Objects.equals(x.key, selected)),
                                 !(SourcePreferences.isPreferred(a, y)
                                         || Objects.equals(y.key, selected))));
+        sources = GlobalSearchScreen.deduplicateSearchSites(a.config, sources);
+        if (a.isTvDevice() && a.tvSourceCheck != null) {
+            sources =
+                    a.tvSourceCheck.included(
+                            a.config, sources, TvSourceCheck.skipped(a.prefs));
+        }
         return sources;
     }
 
@@ -2658,12 +2694,14 @@ final class TvDetailHost {
     static List<Cms.Video> searchCardMatches(
             MainActivity a, TvSearchContext context, Cms.Site site, Cms.Video target, String query)
             throws Exception {
+        String cleaned = TvTitleNormalizer.normalizeTitleForBackdrop(query);
+        String primaryQuery = (cleaned != null && !cleaned.isEmpty()) ? cleaned : query;
         List<Cms.Video> matches = rankedSiteMatches(
-                site, target, TvNativeCheckClient.fetchPage(a, context, site, query, 1).videos);
+                site, target, TvNativeCheckClient.fetchPage(a, context, site, primaryQuery, 1).videos);
         if (!matches.isEmpty()) return matches;
         String fallback = HistoryResumeMatcher.cleanSearchTitle(query);
-        if (fallback.equals(query)) fallback = TvSeriesScraper.cleanWorkTitle(query);
-        if (!fallback.isEmpty() && !fallback.equals(query)) {
+        if (fallback.equals(primaryQuery)) fallback = TvSeriesScraper.cleanWorkTitle(query);
+        if (!fallback.isEmpty() && !fallback.equals(primaryQuery)) {
             return rankedSiteMatches(
                     site, target, TvNativeCheckClient.fetchPage(a, context, site, fallback, 1).videos);
         }

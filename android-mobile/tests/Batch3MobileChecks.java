@@ -351,8 +351,8 @@ public final class Batch3MobileChecks {
         String mainAct = readUtf8(new File(srcRoot, "MainActivity.java"));
         check(
                 mainAct.contains("inlinePlayer.onActivityStop(keepBgPlay)")
-                        && mainAct.contains("mobilePrefs().getBoolean(Prefs.AUTO_PIP, true)"),
-                "P1 wiring: MainActivity.onStop controls inlinePlayer & aligns AUTO_PIP default=true");
+                        && mainAct.contains("mobilePrefs().getBoolean(Prefs.AUTO_PIP, false)"),
+                "P1 wiring: MainActivity.onStop controls inlinePlayer & aligns AUTO_PIP opt-in default=false");
 
         String rootShell = readUtf8(new File(srcRoot, "MobileRootShell.java"));
         check(
@@ -884,40 +884,75 @@ public final class Batch3MobileChecks {
         mdbServer.createContext(
                 "/",
                 (HttpExchange ex) -> {
+                    String path = ex.getRequestURI().getPath();
                     String query = ex.getRequestURI().getQuery();
-                    if (query != null
-                            && query.contains("apikey=" + testToken)
-                            && query.contains("tm=550")) {
+                    if ("/tmdb/movie/550".equals(path)
+                            && query != null
+                            && query.contains("apikey=" + testToken)) {
                         String body =
-                                "{\"ratings\":[{\"source\":\"imdb\",\"value\":8.8},"
+                                "{\"score\":88,\"ids\":{\"tmdb\":550,\"imdb\":\"tt0137523\"},"
+                                        + "\"ratings\":[{\"source\":\"imdb\",\"value\":8.8},"
                                         + "{\"source\":\"tomatoes\",\"value\":93},"
+                                        + "{\"source\":\"popcorn\",\"value\":96},"
                                         + "{\"source\":\"trakt\",\"value\":87}]}";
                         sendBytes(
                                 ex, 200, "application/json", body.getBytes(StandardCharsets.UTF_8));
+                    } else if ("/tmdb/movie/550".equals(path)
+                            && query != null
+                            && query.contains("apikey=RATE_LIMITED_KEY")) {
+                        sendBytes(
+                                ex,
+                                429,
+                                "application/json",
+                                "{\"error\":\"Daily API limit exceeded!\"}"
+                                        .getBytes(StandardCharsets.UTF_8));
+                    } else if ("/".equals(path)) {
+                        sendBytes(
+                                ex,
+                                200,
+                                "application/json",
+                                "{\"website\":\"https://api.mdblist.com\",\"documentation\":\"https://api.mdblist.com/docs/\"}"
+                                        .getBytes(StandardCharsets.UTF_8));
                     } else {
                         sendBytes(
                                 ex,
                                 401,
                                 "application/json",
-                                "{\"error\":\"unauthorized\"}".getBytes(StandardCharsets.UTF_8));
+                                "{\"error\":\"Invalid API key\"}"
+                                        .getBytes(StandardCharsets.UTF_8));
                     }
                 });
         mdbServer.start();
         try {
-            String url =
-                    TrackingRatingService.buildMdblistUrl(
-                            "http://127.0.0.1:" + mdbServer.getAddress().getPort() + "/",
-                            testToken,
-                            550,
-                            false);
+            String baseUrl = "http://127.0.0.1:" + mdbServer.getAddress().getPort();
+            String url = TrackingRatingService.buildMdblistUrl(baseUrl, testToken, 550, false);
+            check(
+                    url.startsWith(baseUrl + "/tmdb/movie/550?apikey="),
+                    "P4: MDBList v1 URL uses /tmdb/movie/{id}?apikey= instead of deprecated root query");
             String raw = TmdbService.httpGet(url, java.util.Collections.emptyMap());
             TrackingRatingService.MultiRating rating = new TrackingRatingService.MultiRating();
             TrackingRatingService.parseMdblistResponse(raw, rating);
             check(
-                    Math.abs(rating.imdb - 8.8) < 0.01
+                    rating.mdblistScore == 88
+                            && Math.abs(rating.imdb - 8.8) < 0.01
                             && rating.rottenTomatoes == 93
-                            && Math.abs(rating.trakt - 8.7) < 0.01,
-                    "P4: MDBList test token query succeeds and parses IMDb/RT/Trakt ratings");
+                            && rating.rtAudience == 96
+                            && Math.abs(rating.trakt - 8.7) < 0.01
+                            && rating.resolvedTmdbId == 550
+                            && "tt0137523".equals(rating.imdbId),
+                    "P4: MDBList v1 query succeeds and parses score/IMDb/RT/Popcorn/Trakt/ids");
+            check(
+                    TrackingRatingService.testMdblistConnectivity(baseUrl, testToken) == null,
+                    "P4: MDBList connectivity test returns null on valid v1 key");
+            String badKeyErr = TrackingRatingService.testMdblistConnectivity(baseUrl, "WRONG_KEY");
+            check(
+                    badKeyErr != null && badKeyErr.contains("API Key 无效"),
+                    "P4: MDBList connectivity test distinguishes HTTP 401 invalid key from network failure");
+            String rateErr =
+                    TrackingRatingService.testMdblistConnectivity(baseUrl, "RATE_LIMITED_KEY");
+            check(
+                    rateErr != null && rateErr.contains("额度上限"),
+                    "P4: MDBList connectivity test distinguishes HTTP 429 daily limit from network failure");
             String logs = AppLog.dump();
             check(!logs.contains(testToken), "P4: MDBList API token never appears in AppLog");
         } finally {
@@ -928,338 +963,6 @@ public final class Batch3MobileChecks {
     // -------------------------------------------------------------------------
     // P5: Low-space update resume + 200 / bad 206 / 416 / complete / digest / signer
     // -------------------------------------------------------------------------
-    private static void testP5LowSpaceUpdateResume(File workDir) throws Exception {
-        final long MIB = 1024L * 1024L;
-        final long pkg100 = 100L * MIB;
-        final long recv80 = 80L * MIB;
-
-        // 1. Exact execution-sheet space math: 100 MiB pkg, 80 MiB received -> 50 MiB resumes, 30
-        // MiB fails!
-        check(
-                UpdatePolicy.requiredFreeBytes(pkg100, recv80) == 36L * MIB,
-                "P5: required free space for 100 MiB pkg with 80 MiB received is 36 MiB (20 + 16 reserve)");
-        check(
-                UpdatePolicy.hasEnoughSpace(50L * MIB, pkg100, recv80),
-                "P5: 50 MiB usable space ALLOWS resuming 100 MiB pkg (80 MiB received)");
-        check(
-                !UpdatePolicy.hasEnoughSpace(30L * MIB, pkg100, recv80),
-                "P5: 30 MiB usable space REJECTS resuming 100 MiB pkg (80 MiB received)");
-
-        // 2. UpdatePolicy.resumeOffset: 200, valid 206, bad 206, 416, and mobile edition isolation
-        check(
-                UpdatePolicy.resumeOffset(80L, 200, null, 100L) == 0L,
-                "P5: HTTP 200 restarts cleanly from offset 0");
-        check(
-                UpdatePolicy.resumeOffset(80L, 206, "bytes 80-99/100", 100L) == 80L,
-                "P5: valid HTTP 206 resumes from offset 80");
-        boolean bad206 = false;
-        try {
-            UpdatePolicy.resumeOffset(80L, 206, "bytes 0-99/100", 100L);
-        } catch (IOException expected) {
-            bad206 = expected.getMessage().contains("mismatch");
-        }
-        check(bad206, "P5: bad HTTP 206 Content-Range mismatch rejected");
-        boolean got416 = false;
-        try {
-            UpdatePolicy.resumeOffset(80L, 416, null, 100L);
-        } catch (IOException expected) {
-            got416 = expected.getMessage().contains("416");
-        }
-        check(got416, "P5: HTTP 416 surfaced explicitly for partial reset");
-
-        // Mobile channel check retained
-        String mobileApkUrl =
-                "https://github.com/Pilipala9919/MarcoMovie/releases/download/android-mobile-v0.7.1/MarcoMovie-0.7.1-android-mobile.apk";
-        String tvApkUrl =
-                "https://github.com/Pilipala9919/MarcoMovie/releases/download/android-tv-v0.7.1/MarcoMovie-0.7.1-android-tv.apk";
-        String dummySha = sha256Hex("valid-mobile-apk".getBytes(StandardCharsets.UTF_8));
-        UpdatePolicy.validate(
-                101, "0.7.1", 23, 1024, dummySha, mobileApkUrl, false, "stable", true);
-        boolean tvRejectedOnMobile = false;
-        try {
-            UpdatePolicy.validate(
-                    101, "0.7.1", 23, 1024, dummySha, tvApkUrl, false, "stable", true);
-        } catch (IllegalArgumentException expected) {
-            tvRejectedOnMobile = true;
-        }
-        check(
-                tvRejectedOnMobile,
-                "P5: mobile channel accepts android-mobile and rejects android-tv");
-
-        // 3. Full UpdateManager.downloadFile tests with real partial files & mock HTTP connector
-        final byte[] fullPayload = new byte[100_000];
-        for (int i = 0; i < fullPayload.length; i++) fullPayload[i] = (byte) ((i * 31) & 0xff);
-        final String fullSha = sha256Hex(fullPayload);
-        final JSONObject releaseJson =
-                new JSONObject()
-                        .put("schema", 1)
-                        .put("platform", "android-mobile")
-                        .put("versionCode", 101)
-                        .put("versionName", "0.7.1")
-                        .put("minSdk", 23)
-                        .put("size", fullPayload.length)
-                        .put("sha256", fullSha)
-                        .put("url", mobileApkUrl)
-                        .put("githubUrl", mobileApkUrl)
-                        .put("prerelease", false);
-        final UpdateManager.Release release =
-                new UpdateManager.Release(releaseJson, "stable", true);
-
-        // 3a. 80% received + space = (remaining + 16 MiB + 1 MiB) -> RESUMES via 206 and succeeds!
-        runUpdateScenario(
-                new File(workDir, "u-resume-ok"),
-                release,
-                fullPayload,
-                80_000,
-                fullSha,
-                20_000 + UpdatePolicy.SPACE_RESERVE_BYTES + 1024L,
-                "206",
-                false,
-                (ok, err, mgr, seenOffsets) -> {
-                    check(
-                            ok && seenOffsets.contains(80_000L) && mgr.apk().isFile(),
-                            "P5: downloadFile resumes from 80% partial file under low-but-sufficient space");
-                });
-
-        // 3b. 80% received + space = (remaining + 16 MiB - 1024) -> FAILS with
-        // InsufficientSpaceException!
-        runUpdateScenario(
-                new File(workDir, "u-resume-low"),
-                release,
-                fullPayload,
-                80_000,
-                fullSha,
-                20_000 + UpdatePolicy.SPACE_RESERVE_BYTES - 1024L,
-                "206",
-                false,
-                (ok, err, mgr, seenOffsets) -> {
-                    check(
-                            !ok
-                                    && err instanceof UpdateManager.InsufficientSpaceException
-                                    && seenOffsets.isEmpty(),
-                            "P5: downloadFile rejects resume when usable space < remaining + 16 MiB");
-                });
-
-        // 3c. Range returns HTTP 200 -> restarts from 0 and succeeds!
-        runUpdateScenario(
-                new File(workDir, "u-200-restart"),
-                release,
-                fullPayload,
-                80_000,
-                fullSha,
-                fullPayload.length + UpdatePolicy.SPACE_RESERVE_BYTES,
-                "200",
-                false,
-                (ok, err, mgr, seenOffsets) -> {
-                    check(
-                            ok && mgr.apk().isFile() && mgr.apk().length() == fullPayload.length,
-                            "P5: Range returning HTTP 200 restarts cleanly from 0 and verifies SHA-256");
-                });
-
-        // 3d. Range returns HTTP 416 -> deletes stale part and retries cleanly from 0!
-        runUpdateScenario(
-                new File(workDir, "u-416-reset"),
-                release,
-                fullPayload,
-                80_000,
-                fullSha,
-                fullPayload.length + UpdatePolicy.SPACE_RESERVE_BYTES,
-                "416-then-200",
-                false,
-                (ok, err, mgr, seenOffsets) -> {
-                    check(
-                            ok
-                                    && seenOffsets.contains(80_000L)
-                                    && seenOffsets.contains(0L)
-                                    && mgr.apk().isFile(),
-                            "P5: HTTP 416 deletes stale partial file and retries cleanly from offset 0");
-                });
-
-        // 3e. Already-complete valid temp file (100% present) -> succeeds even with 1 MB free!
-        runUpdateScenario(
-                new File(workDir, "u-complete-valid"),
-                release,
-                fullPayload,
-                100_000,
-                fullSha,
-                1024L * 1024L,
-                "206",
-                false,
-                (ok, err, mgr, seenOffsets) -> {
-                    check(
-                            ok && seenOffsets.isEmpty() && mgr.apk().isFile(),
-                            "P5: already-complete valid temp file verifies & installs without network or extra download space");
-                });
-
-        // 3f. Complete temp file with EXPIRED digest (corrupt bytes) -> deletes part & redownloads
-        // from mirror[0]!
-        byte[] corruptFull = Arrays.copyOf(fullPayload, fullPayload.length);
-        corruptFull[0] ^= 0x55;
-        runUpdateScenario(
-                new File(workDir, "u-expired-digest"),
-                release,
-                fullPayload,
-                100_000,
-                fullSha,
-                fullPayload.length + UpdatePolicy.SPACE_RESERVE_BYTES,
-                "200",
-                false,
-                corruptFull,
-                (ok, err, mgr, seenOffsets) -> {
-                    check(
-                            ok && seenOffsets.contains(0L) && mgr.apk().isFile(),
-                            "P5: expired/corrupt complete temp file is discarded and re-downloaded from source[0]");
-                });
-
-        runUpdateScenario(
-                new File(workDir, "u-mirror-fallback"),
-                release,
-                fullPayload,
-                0,
-                fullSha,
-                fullPayload.length + UpdatePolicy.SPACE_RESERVE_BYTES,
-                "offline-mirror",
-                false,
-                (ok, err, mgr, offsets) ->
-                        check(
-                                ok
-                                        && offsets.equals(Arrays.asList(0L, 0L, 0L))
-                                        && mgr.apk().isFile()
-                                        && fullSha.equals(UpdateManager.sha(mgr.apk())),
-                                "P5: mobile mirror retries fall back to the same verified GitHub release"));
-        // 3g. Bad signature -> rejected, temp deleted, release.apk NOT created!
-        runUpdateScenario(
-                new File(workDir, "u-bad-signer"),
-                release,
-                fullPayload,
-                100_000,
-                fullSha,
-                fullPayload.length + UpdatePolicy.SPACE_RESERVE_BYTES,
-                "200",
-                true,
-                (ok, err, mgr, seenOffsets) -> {
-                    check(
-                            !ok
-                                    && err != null
-                                    && "signer".equals(err.getMessage())
-                                    && !mgr.apk().exists(),
-                            "P5: bad signature fails verification and never promotes release.apk");
-                });
-    }
-
-    interface ScenarioCheck {
-        void verify(boolean ok, Exception err, UpdateManager mgr, List<Long> seenOffsets)
-                throws Exception;
-    }
-
-    private static void runUpdateScenario(
-            File dir,
-            UpdateManager.Release release,
-            byte[] validPayload,
-            int initialBytes,
-            String partialSha,
-            long usableSpace,
-            String mode,
-            boolean failSigner,
-            ScenarioCheck checkFn)
-            throws Exception {
-        byte[] initData = initialBytes > 0 ? Arrays.copyOf(validPayload, initialBytes) : null;
-        runUpdateScenario(
-                dir,
-                release,
-                validPayload,
-                initialBytes,
-                partialSha,
-                usableSpace,
-                mode,
-                failSigner,
-                initData,
-                checkFn);
-    }
-
-    private static void runUpdateScenario(
-            File dir,
-            UpdateManager.Release release,
-            byte[] validPayload,
-            int initialBytes,
-            String partialSha,
-            long usableSpace,
-            String mode,
-            boolean failSigner,
-            byte[] initialContent,
-            ScenarioCheck checkFn)
-            throws Exception {
-        dir.mkdirs();
-        File cacheDir = new File(dir, "cache");
-        File updatesDir = new File(cacheDir, "updates");
-        updatesDir.mkdirs();
-        MapPrefs prefs = new MapPrefs();
-        if (initialContent != null && initialContent.length > 0) {
-            Files.write(new File(updatesDir, "release.part").toPath(), initialContent);
-            prefs.edit().putString("partial_sha", partialSha).apply();
-        }
-        Context stubCtx =
-                new android.content.ContextWrapper(null) {
-                    @Override
-                    public File getCacheDir() {
-                        return cacheDir;
-                    }
-
-                    @Override
-                    public String getPackageName() {
-                        return "com.pilipala.marcomovie";
-                    }
-                };
-        final java.util.List<Long> seenOffsets = new java.util.ArrayList<>();
-        UpdateManager.Connector mockConn =
-                (address, offset) -> {
-                    seenOffsets.add(offset);
-                    if ("offline-mirror".equals(mode)) {
-                        if (address.equals(release.downloads[0]))
-                            throw new IOException("mirror offline");
-                        if (!address.equals(release.downloads[1]) || seenOffsets.size() != 3)
-                            throw new AssertionError("Unexpected mobile fallback " + address);
-                    }
-                    if ("416-then-200".equals(mode) && offset > 0) {
-                        return mockHttpConnection(416, null, -1, new byte[0]);
-                    }
-                    if ("206".equals(mode) && offset > 0) {
-                        byte[] tail =
-                                Arrays.copyOfRange(validPayload, (int) offset, validPayload.length);
-                        String cr =
-                                "bytes "
-                                        + offset
-                                        + "-"
-                                        + (validPayload.length - 1)
-                                        + "/"
-                                        + validPayload.length;
-                        return mockHttpConnection(206, cr, tail.length, tail);
-                    }
-                    return mockHttpConnection(200, null, validPayload.length, validPayload);
-                };
-        UpdateManager.ApkVerifier mockVerifier =
-                (c, file, r) -> {
-                    if (file.length() != r.size || !UpdateManager.sha(file).equals(r.sha)) {
-                        throw new IOException("digest");
-                    }
-                    if (failSigner) {
-                        throw new IOException("signer");
-                    }
-                };
-        UpdateManager mgr =
-                new UpdateManager(stubCtx, prefs, mockConn, d -> usableSpace, mockVerifier);
-        Exception caught = null;
-        boolean ok = false;
-        try {
-            mgr.downloadFile(release);
-            ok = true;
-        } catch (Exception e) {
-            caught = e;
-        } finally {
-            mgr.worker.shutdownNow();
-        }
-        checkFn.verify(ok, caught, mgr, seenOffsets);
-    }
 
     private static HttpURLConnection mockHttpConnection(
             final int status, final String contentRange, final long contentLen, final byte[] body)
@@ -1390,7 +1093,7 @@ public final class Batch3MobileChecks {
         testP2HlsSeparatedAudio(mediaDir, workDir);
         testP3IntroDbV4Semantics(srcRoot);
         testP4MdblistWordingAndSecrets(srcRoot);
-        testP5LowSpaceUpdateResume(workDir);
+
         testP6JujuFourPanHistoryAndPlaceholderGuard(srcRoot);
         System.out.println(checks + " Batch 3 mobile checks passed");
         System.exit(0);

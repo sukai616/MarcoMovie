@@ -8,6 +8,37 @@ import org.json.*;
 
 /** Independent saved subscriptions; each retains its own base URL, spider and account settings. */
 final class ConfigLibrary {
+    /** 内置多仓地址：随应用内置、不可从片库删除。 */
+    static final String[] BUILTIN_ORIGINS = {
+        "https://gh-proxy.org/https://raw.githubusercontent.com/wxrjck/-YSC-/refs/heads/main/wx.json",
+        "https://8.163.122.228/ysc",
+        "https://tv.cc0cd.cc.cd",
+        "https://gh-proxy.com/https://raw.githubusercontent.com/noimank/tvbox/main/tvboxmuti.json"
+    };
+
+    /** 内置多仓名称，与 BUILTIN_ORIGINS 一一对应。 */
+    static final String[] BUILTIN_NAMES = {"无邪多仓", "鸟叔多仓", "TV源聚合", "Noimank多仓"};
+
+    /** 内置订阅源的固定名称；非内置源返回空串。 */
+    static String builtinNameFor(String origin) {
+        if (origin == null) return "";
+        String clean = origin.trim();
+        for (int i = 0; i < BUILTIN_ORIGINS.length; i++) {
+            if (BUILTIN_ORIGINS[i].equals(clean)) return BUILTIN_NAMES[i];
+        }
+        return "";
+    }
+
+    /** 判断订阅来源是否属于内置多仓（内置源不允许删除）。 */
+    static boolean isBuiltinOrigin(String origin) {
+        if (origin == null) return false;
+        String clean = origin.trim();
+        for (String url : BUILTIN_ORIGINS) {
+            if (url.equals(clean)) return true;
+        }
+        return false;
+    }
+
     /** Unified single-subscription UTF-8 byte cap shared by download, parse, storage & readback. */
     static final int MAX_SUBSCRIPTION_BYTES = 16 * 1024 * 1024;
 
@@ -1326,7 +1357,7 @@ final class ConfigLibrary {
             Set<String> activeFiles = new HashSet<>();
             for (int i = 0; i < items.length(); i++) {
                 Entry entry = new Entry(items.getJSONObject(i));
-                if (id.equals(entry.id) && !SourceController.isBuiltinOrigin(entry.origin)) {
+                if (id.equals(entry.id) && !isBuiltinOrigin(entry.origin)) {
                     removed.add(entry);
                 } else {
                     kept.put(items.getJSONObject(i));

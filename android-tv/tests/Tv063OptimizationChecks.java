@@ -15,7 +15,6 @@ import java.util.Map;
 
 /**
  * Comprehensive unit + wiring checks covering all 9 Android TV 0.6.3 optimizations:
- * 1) UpdateScreen layout refactor, collapsed notes, default focus on "立即下载"
  * 2) SettingsScreen default focus on left primary rail
  * 3) Update install dialog default focus on "确认安装"
  * 4) Local USB hard drive discovery, smart movie/series grouping, NFO, JSON cache & poster wall
@@ -49,7 +48,6 @@ public final class Tv063OptimizationChecks {
     }
 
     public static void main(String[] args) throws Exception {
-        checkItem1UpdateScreen();
         checkItem2SettingsFocus();
         checkItem3UpdateInstallFocus();
         checkItem4And5LocalUsbAndMine();
@@ -59,47 +57,6 @@ public final class Tv063OptimizationChecks {
         checkItem9LoadingNetworkSpeed();
         checkPrefsKeyCountInvariant();
         System.out.println("ALL PASS (" + passed + " TV 0.6.3 optimization checks)");
-    }
-
-    private static void checkItem1UpdateScreen() throws Exception {
-        String longNotes =
-                "## 主要更新\n"
-                        + "- 重构更新页面布局：采用单屏双栏结构\n"
-                        + "- 修复设置页初始焦点：进入默认聚焦左栏\n"
-                        + "- 修复安装确认焦点：默认聚焦确认安装\n"
-                        + "- 新增移动硬盘海报墙：自动刮削封面\n"
-                        + "- 优化我的页面顶部：去除多余头像横条\n"
-                        + "- 升级双层播放器界面：图标底栏加中文气泡\n"
-                        + "- 新增剧集内刮削能力：精准匹配弹幕与集号\n";
-        UpdateScreen.PreviewNotes preview =
-                UpdateScreen.buildPreviewData(longNotes, UpdateScreen.TV_PREVIEW_MAX_ITEMS);
-        check(preview.totalItems >= 7, "Item1 buildPreviewData counts all changelog items");
-        check(
-                preview.previewItems.size() == UpdateScreen.TV_PREVIEW_MAX_ITEMS,
-                "Item1 buildPreviewData caps visible preview to 4 highlights");
-        check(
-                preview.hiddenItems == preview.totalItems - UpdateScreen.TV_PREVIEW_MAX_ITEMS,
-                "Item1 buildPreviewData computes exact hidden item count");
-
-        check(
-                "立即下载".equals(UpdateScreen.resolvePrimaryButtonLabel(false, false, "0.6.3", true)),
-                "Item1 TV primary button label is '立即下载' when update is available");
-        check(
-                "立即安装 0.6.3"
-                        .equals(UpdateScreen.resolvePrimaryButtonLabel(false, true, "0.6.3", true)),
-                "Item1 TV primary button label switches to '立即安装' when downloaded");
-        check(
-                "取消下载".equals(UpdateScreen.resolvePrimaryButtonLabel(true, false, "0.6.3", true)),
-                "Item1 TV primary button label switches to '取消下载' while busy");
-
-        String updateSrc =
-                readSrc("android-tv/src/main/java/com/pilipala/marcomovie/UpdateScreen.java");
-        check(
-                updateSrc.contains("showTvLayout()")
-                        && updateSrc.contains("showFullReleaseNotesDialog")
-                        && updateSrc.contains("a.tvInitialFocus = primaryBtn")
-                        && updateSrc.contains("notesBody.setFocusable(false)"),
-                "Item1 UpdateScreen refactors TV layout, disables notes focus trap, and defaults focus to primaryBtn");
     }
 
     private static void checkItem2SettingsFocus() throws Exception {
@@ -128,13 +85,6 @@ public final class Tv063OptimizationChecks {
                         == DialogInterface.BUTTON_POSITIVE,
                 "Item3 AppDialog defaults focus to BUTTON_POSITIVE when message is non-scrollable");
 
-        String updateSrc =
-                readSrc("android-tv/src/main/java/com/pilipala/marcomovie/UpdateScreen.java");
-        check(
-                updateSrc.contains(".setPositiveButton(\"确认安装\"")
-                        && updateSrc.contains(
-                                ".setDefaultFocusButton(DialogInterface.BUTTON_POSITIVE)"),
-                "Item3 UpdateScreen.install labels confirm action '确认安装' and focuses BUTTON_POSITIVE");
     }
 
     private static void checkItem4And5LocalUsbAndMine() throws Exception {

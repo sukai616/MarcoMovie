@@ -11,6 +11,7 @@ import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.net.TrafficStats;
 import android.os.BatteryManager;
+import android.os.Build;
 import android.os.SystemClock;
 import android.view.Gravity;
 import android.view.MotionEvent;
@@ -35,7 +36,17 @@ import java.util.Locale;
  */
 final class MobilePlayerOverlay {
     static final int REAL_CORNER_HUD_MASK =
-            Prefs.HUD_CLOCK | Prefs.HUD_BATTERY | Prefs.HUD_NET_SPEED | Prefs.HUD_RESOLUTION;
+            Prefs.HUD_CLOCK
+                    | Prefs.HUD_BATTERY
+                    | Prefs.HUD_NET_SPEED
+                    | Prefs.HUD_RESOLUTION
+                    | Prefs.HUD_PROGRESS;
+
+    static final int HUD_CLOCK_COLOR_IDLE = 0xB8E8EEF6;
+    static final int HUD_META_COLOR_IDLE = 0xA8DCE5F2;
+    static final int HUD_PROGRESS_COLOR_IDLE = 0xA8D4DEEC;
+    static final float HUD_CLOCK_SIZE_SP = 17.5f;
+    static final float HUD_META_SIZE_SP = 12.2f;
 
     static final int ANCHOR_TOP_RIGHT = 0;
     static final int ANCHOR_TOP_LEFT = 1;
@@ -75,11 +86,13 @@ final class MobilePlayerOverlay {
 
     private final MainActivity a;
     private final LinearLayout hudCapsule;
+    private final TextView hudProgressText;
+    private final View hudProgressSep;
     private final TextView hudPrefixText;
-    private final TextView hudBatterySep;
+    private final View hudBatterySep;
     private final MobileIcons.IconView hudBatteryIcon;
     private final TextView hudBatteryText;
-    private final TextView hudClockSep;
+    private final View hudClockSep;
     private final TextView hudClockText;
     private final MiniProgressView miniBar;
     private final MobileArtisticTitleView watermarkView;
@@ -97,6 +110,9 @@ final class MobilePlayerOverlay {
     private boolean watermarkFadeExpired;
     private boolean lastControlsVisibleForWatermark;
     private boolean adjustingPosition;
+    private boolean pipMode;
+    private float appliedPipScale = 1.0f;
+    private String lastHudProgressKey = "";
     private long lastRxBytes = -1;
     private long lastRxTimeMs = 0;
     private String lastSampledNetSpeed = "";
@@ -115,6 +131,7 @@ final class MobilePlayerOverlay {
     private final View.OnLayoutChangeListener containerLayoutListener =
             (v, l, t, r, b, ol, ot, or, ob) -> {
                 if (!closed) {
+                    applyPipAdaptiveScalingNow();
                     updateCapsuleSafeMargins();
                     updateWatermarkLayoutAndMargins();
                 }
@@ -256,11 +273,33 @@ final class MobilePlayerOverlay {
                 + "%";
     }
 
+    static float computePipAdaptiveScale(
+            boolean inPip, int containerWidthPx, int containerHeightPx, float density) {
+        if (!inPip) return 1.0f;
+        float d = density > 0f ? density : 1f;
+        if (containerWidthPx <= 0 || containerHeightPx <= 0) return 0.52f;
+        float minSideDp = Math.min(containerWidthPx, containerHeightPx) / d;
+        float ratio = minSideDp / 280f;
+        return Math.max(0.44f, Math.min(0.68f, ratio));
+    }
+
     static int[] computeWatermarkBoxPx(int scalePercent, float density) {
         float d = density > 0f ? density : 1f;
         float ratio = clampWatermarkScale(scalePercent) / 100f;
         int w = Math.max(48, Math.round(144f * ratio * d));
         int h = Math.max(20, Math.round(44f * ratio * d));
+        return new int[] {w, h};
+    }
+
+    static int[] computeWatermarkBoxPx(int scalePercent, float density, float pipScale) {
+        int[] base = computeWatermarkBoxPx(scalePercent, density);
+        float s =
+                (Float.isNaN(pipScale) || pipScale <= 0f)
+                        ? 1.0f
+                        : Math.max(0.35f, Math.min(1.0f, pipScale));
+        if (Math.abs(s - 1.0f) < 0.005f) return base;
+        int w = Math.max(32, Math.round(base[0] * s));
+        int h = Math.max(14, Math.round(base[1] * s));
         return new int[] {w, h};
     }
 
@@ -536,6 +575,8 @@ final class MobilePlayerOverlay {
         this.activeVideo = video;
         this.activeEpisode = ep;
         this.lastControlsVisibleForWatermark = activity.controlsVisible;
+        this.pipMode =
+                Build.VERSION.SDK_INT >= 24 && activity != null && activity.isInPictureInPictureMode();
 
         // 1. Optional letterbox ambient glow behind VideoOutput
         if (a.mobilePrefs().getBoolean(Prefs.LETTERBOX_BLUR, false) && a.playbackLayer != null) {
@@ -563,36 +604,43 @@ final class MobilePlayerOverlay {
             a.playbackLayer.addView(letterboxGlow, 0, new FrameLayout.LayoutParams(-1, -1));
         }
 
-        // 2. Idle Top-Right Status Micro-Capsule (zero overlap with expanded Top Bar)
+        // 2. Frameless TV-matched floating status typography (no floating pill box;
+        // subtle outline appears ONLY while actively dragging to adjust position)
         hudCapsule = a.row();
         hudCapsule.setTag("mobile-corner-hud");
         hudCapsule.setGravity(Gravity.CENTER_VERTICAL);
         hudCapsule.setClickable(false);
         hudCapsule.setFocusable(false);
-        hudCapsule.setPadding(a.dp(9), a.dp(3.5f), a.dp(9), a.dp(3.5f));
-        GradientDrawable capsuleBg = a.bg(a.isReducedTransparency() ? 0xE6141720 : 0x8F10131A, 999);
-        capsuleBg.setStroke(MobileTheme.hairlinePx(a), 0x24FFFFFF);
-        hudCapsule.setBackground(capsuleBg);
+        hudCapsule.setPadding(0, 0, 0, 0);
+        hudCapsule.setBackground(null);
 
-        hudPrefixText = makeTelemetryText(10.5f, 0xD8F3F5F9, false);
+        hudProgressText = makeTelemetryText(HUD_META_SIZE_SP, HUD_PROGRESS_COLOR_IDLE, false);
+        hudProgressText.setVisibility(View.GONE);
+        hudCapsule.addView(hudProgressText, new LinearLayout.LayoutParams(-2, -2));
+
+        hudProgressSep = PlayerChrome.createHudHairlineDivider(a, 12f);
+        hudProgressSep.setVisibility(View.GONE);
+        hudCapsule.addView(hudProgressSep);
+
+        hudPrefixText = makeTelemetryText(HUD_META_SIZE_SP, HUD_META_COLOR_IDLE, false);
         hudCapsule.addView(hudPrefixText, new LinearLayout.LayoutParams(-2, -2));
 
-        hudBatterySep = makeSeparatorDot();
-        hudCapsule.addView(hudBatterySep, new LinearLayout.LayoutParams(-2, -2));
+        hudBatterySep = PlayerChrome.createHudHairlineDivider(a, 12f);
+        hudCapsule.addView(hudBatterySep);
 
-        hudBatteryIcon = MobileIcons.create(a, MobileIcons.IC_BATTERY, 14f, 0xE6FFFFFF);
-        hudBatteryIcon.setStrokeWidthUnits(1.7f);
-        LinearLayout.LayoutParams batIconLp = new LinearLayout.LayoutParams(a.dp(14), a.dp(14));
-        batIconLp.rightMargin = a.dp(3);
+        hudBatteryIcon = MobileIcons.create(a, MobileIcons.IC_BATTERY, 15.5f, HUD_META_COLOR_IDLE);
+        hudBatteryIcon.setStrokeWidthUnits(1.5f);
+        LinearLayout.LayoutParams batIconLp = new LinearLayout.LayoutParams(a.dp(15.5f), a.dp(15.5f));
+        batIconLp.rightMargin = a.dp(4);
         hudCapsule.addView(hudBatteryIcon, batIconLp);
 
-        hudBatteryText = makeTelemetryText(10.5f, 0xEBF3F5F9, false);
+        hudBatteryText = makeTelemetryText(HUD_META_SIZE_SP, HUD_META_COLOR_IDLE, false);
         hudCapsule.addView(hudBatteryText, new LinearLayout.LayoutParams(-2, -2));
 
-        hudClockSep = makeSeparatorDot();
-        hudCapsule.addView(hudClockSep, new LinearLayout.LayoutParams(-2, -2));
+        hudClockSep = PlayerChrome.createHudHairlineDivider(a, 12f);
+        hudCapsule.addView(hudClockSep);
 
-        hudClockText = makeTelemetryText(10.5f, 0xFFF3F5F9, true);
+        hudClockText = makeTelemetryText(HUD_CLOCK_SIZE_SP, HUD_CLOCK_COLOR_IDLE, true);
         hudCapsule.addView(hudClockText, new LinearLayout.LayoutParams(-2, -2));
 
         hudCapsule.setVisibility(View.GONE);
@@ -628,6 +676,7 @@ final class MobilePlayerOverlay {
         }
         watermarkView.addOnLayoutChangeListener(watermarkLayoutListener);
         bindWatermarkWork();
+        applyPipAdaptiveScalingNow();
         applyWatermarkPrefsNow();
 
         // 4. Community Intro / Credits Skip via TMDB + TheIntroDB v4 (independent of mini-bar)
@@ -693,23 +742,25 @@ final class MobilePlayerOverlay {
         a.ui.post(pulse);
     }
 
-    private TextView makeTelemetryText(float sizeSp, int color, boolean medium) {
+    private TextView makeTelemetryText(float sizeSp, int color, boolean tvClockStyle) {
         TextView tv = a.text("", sizeSp, color);
         tv.setSingleLine(true);
         tv.setIncludeFontPadding(false);
         tv.setFontFeatureSettings("tnum");
-        if (medium) {
-            tv.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        if (tvClockStyle) {
+            tv.setTypeface(Typeface.create(PlayerChrome.HUD_CLOCK_FONT_FAMILY, Typeface.BOLD));
+            if (Build.VERSION.SDK_INT >= 21) {
+                tv.setLetterSpacing(0.04f);
+            }
+            tv.setShadowLayer(a.dp(2.6f), 0, a.dp(1.0f), 0x9A000000);
+        } else {
+            tv.setTypeface(Typeface.create(PlayerChrome.HUD_PROGRESS_FONT_FAMILY, Typeface.NORMAL));
+            if (Build.VERSION.SDK_INT >= 21) {
+                tv.setLetterSpacing(0.025f);
+            }
+            tv.setShadowLayer(a.dp(2.2f), 0, a.dp(0.9f), 0x92000000);
         }
         return tv;
-    }
-
-    private TextView makeSeparatorDot() {
-        TextView dot = a.text("·", 10.5f, 0x66FFFFFF);
-        dot.setSingleLine(true);
-        dot.setIncludeFontPadding(false);
-        dot.setPadding(a.dp(4), 0, a.dp(4), 0);
-        return dot;
     }
 
     private void setIdleCapsuleVisible(boolean show) {
@@ -785,6 +836,78 @@ final class MobilePlayerOverlay {
         }
     }
 
+    void setPipMode(boolean inPip) {
+        if (closed) return;
+        this.pipMode = inPip;
+        appliedPipScale = -1f;
+        applyPipAdaptiveScalingNow();
+        applyWatermarkPrefsNow();
+        updateCapsuleSafeMargins();
+        syncControlsVisibility();
+    }
+
+    private void applyPipAdaptiveScalingNow() {
+        if (closed || a.isFinishing()) return;
+        float density = Math.max(1f, a.getResources().getDisplayMetrics().density);
+        int cw = a.playbackLayer != null ? a.playbackLayer.getWidth() : 0;
+        int ch = a.playbackLayer != null ? a.playbackLayer.getHeight() : 0;
+        float nextScale = computePipAdaptiveScale(pipMode, cw, ch, density);
+        if (Math.abs(nextScale - appliedPipScale) < 0.015f) return;
+        appliedPipScale = nextScale;
+
+        float clockSp = pipMode ? Math.max(9.5f, HUD_CLOCK_SIZE_SP * nextScale) : HUD_CLOCK_SIZE_SP;
+        float metaSp = pipMode ? Math.max(7.5f, HUD_META_SIZE_SP * nextScale) : HUD_META_SIZE_SP;
+        hudClockText.setTextSize(clockSp);
+        hudProgressText.setTextSize(metaSp);
+        hudPrefixText.setTextSize(metaSp);
+        hudBatteryText.setTextSize(metaSp);
+
+        int batSizePx = a.dp(pipMode ? Math.max(9f, 15.5f * nextScale) : 15.5f);
+        if (hudBatteryIcon.getLayoutParams() instanceof LinearLayout.LayoutParams) {
+            LinearLayout.LayoutParams blp =
+                    (LinearLayout.LayoutParams) hudBatteryIcon.getLayoutParams();
+            blp.width = batSizePx;
+            blp.height = batSizePx;
+            blp.rightMargin = a.dp(pipMode ? Math.max(2f, 4f * nextScale) : 4f);
+            hudBatteryIcon.setLayoutParams(blp);
+        }
+        int sepH = a.dp(pipMode ? Math.max(7f, 12f * nextScale) : 12f);
+        int sepGap = a.dp(pipMode ? Math.max(3f, 7f * nextScale) : 7f);
+        updateDividerScale(hudProgressSep, sepH, sepGap);
+        updateDividerScale(hudBatterySep, sepH, sepGap);
+        updateDividerScale(hudClockSep, sepH, sepGap);
+
+        int scale =
+                clampWatermarkScale(
+                        a.mobilePrefs()
+                                .getInt(
+                                        Prefs.PLAYER_ARTISTIC_WATERMARK_SCALE,
+                                        WATERMARK_SCALE_DEFAULT));
+        int pos =
+                clampWatermarkPos(
+                        a.mobilePrefs()
+                                .getInt(
+                                        Prefs.PLAYER_ARTISTIC_WATERMARK_POS,
+                                        WATERMARK_POS_TOP_LEFT));
+        int[] wmBox = computeWatermarkBoxPx(scale, density, nextScale);
+        watermarkView.configureWatermarkLayout(
+                wmBox[0],
+                wmBox[1],
+                pos == WATERMARK_POS_BOTTOM_RIGHT,
+                pos == WATERMARK_POS_TOP_LEFT,
+                (scale / 100f) * nextScale,
+                MobileMotion.isReduced(a));
+    }
+
+    private static void updateDividerScale(View sep, int heightPx, int marginHPx) {
+        if (sep == null || !(sep.getLayoutParams() instanceof LinearLayout.LayoutParams)) return;
+        LinearLayout.LayoutParams lp = (LinearLayout.LayoutParams) sep.getLayoutParams();
+        lp.height = heightPx;
+        lp.leftMargin = marginHPx;
+        lp.rightMargin = marginHPx;
+        sep.setLayoutParams(lp);
+    }
+
     void applyWatermarkPrefsNow() {
         if (closed || a.isFinishing()) return;
         int mode =
@@ -806,11 +929,17 @@ final class MobilePlayerOverlay {
                                         Prefs.PLAYER_ARTISTIC_WATERMARK_SCALE,
                                         WATERMARK_SCALE_DEFAULT));
         float density = Math.max(1f, a.getResources().getDisplayMetrics().density);
-        int[] box = computeWatermarkBoxPx(scale, density);
+        float pipScale = appliedPipScale > 0f ? appliedPipScale : 1.0f;
+        int[] box = computeWatermarkBoxPx(scale, density, pipScale);
         boolean alignRight = pos == WATERMARK_POS_BOTTOM_RIGHT;
         boolean alignTop = pos == WATERMARK_POS_TOP_LEFT;
         watermarkView.configureWatermarkLayout(
-                box[0], box[1], alignRight, alignTop, scale / 100f, MobileMotion.isReduced(a));
+                box[0],
+                box[1],
+                alignRight,
+                alignTop,
+                (scale / 100f) * pipScale,
+                MobileMotion.isReduced(a));
         a.ui.removeCallbacks(watermarkFadeTask);
         if (mode == WATERMARK_MODE_FADE) {
             watermarkFadeExpired = false;
@@ -1002,9 +1131,11 @@ final class MobilePlayerOverlay {
                                 .getInt(
                                         Prefs.PLAYER_ARTISTIC_WATERMARK_SCALE,
                                         WATERMARK_SCALE_DEFAULT));
-        int padHPx = a.dp(14);
-        int padVPx = a.dp(12);
-        int bottomClearancePx = isSlimBarEnabled() ? a.dp(8) : a.dp(2);
+        float pipScale = appliedPipScale > 0f ? appliedPipScale : 1.0f;
+        int padHPx = pipMode ? Math.max(a.dp(5), Math.round(a.dp(14) * pipScale)) : a.dp(14);
+        int padVPx = pipMode ? Math.max(a.dp(4), Math.round(a.dp(12) * pipScale)) : a.dp(12);
+        int bottomClearancePx =
+                isSlimBarEnabled() ? (pipMode ? a.dp(4) : a.dp(8)) : a.dp(2);
 
         int containerW = a.playbackLayer != null ? a.playbackLayer.getWidth() : 0;
         int containerH = a.playbackLayer != null ? a.playbackLayer.getHeight() : 0;
@@ -1027,7 +1158,7 @@ final class MobilePlayerOverlay {
         int wmH = watermarkView.getHeight();
         if (wmW <= 0 || wmH <= 0) {
             float density = Math.max(1f, a.getResources().getDisplayMetrics().density);
-            int[] maxBox = computeWatermarkBoxPx(scale, density);
+            int[] maxBox = computeWatermarkBoxPx(scale, density, pipScale);
             watermarkView.measure(
                     View.MeasureSpec.makeMeasureSpec(maxBox[0], View.MeasureSpec.AT_MOST),
                     View.MeasureSpec.makeMeasureSpec(maxBox[1], View.MeasureSpec.AT_MOST));
@@ -1083,11 +1214,12 @@ final class MobilePlayerOverlay {
         final float density = Math.max(1f, a.getResources().getDisplayMetrics().density);
         final int accent = MobileTheme.of(a).accent;
 
-        // Highlight capsule while dragging
-        GradientDrawable dragBg = a.bg(0xE0141822, 999);
+        // Subtle accent outline ONLY while dragging to make the frameless HUD target easy to grab
+        GradientDrawable dragBg = a.bg(0x4010141C, 12);
         dragBg.setStroke(Math.max(2, a.dp(1.5f)), accent);
+        hudCapsule.setPadding(a.dp(10), a.dp(6), a.dp(10), a.dp(6));
         hudCapsule.setBackground(dragBg);
-        UiCompat.setElevation(hudCapsule, a.dp(12));
+        UiCompat.setElevation(hudCapsule, a.dp(8));
 
         dragOverlayLayer = new FrameLayout(a);
         dragOverlayLayer.setTag("mobile-corner-hud-drag-layer");
@@ -1103,7 +1235,7 @@ final class MobilePlayerOverlay {
         dragBanner.setBackground(bannerBg);
         UiCompat.setElevation(dragBanner, a.dp(10));
 
-        dragCoordHint = a.text("拖动上方状态胶囊调整位置", 12.5f, 0xFFF3F5F9);
+        dragCoordHint = a.text("拖动上方时间与状态信息调整位置", 12.5f, 0xFFF3F5F9);
         dragCoordHint.setSingleLine(true);
         dragBanner.addView(dragCoordHint, new LinearLayout.LayoutParams(-2, -2));
 
@@ -1251,9 +1383,8 @@ final class MobilePlayerOverlay {
         adjustingPosition = false;
         hudCapsule.setOnTouchListener(null);
         hudCapsule.setClickable(false);
-        GradientDrawable capsuleBg = a.bg(a.isReducedTransparency() ? 0xE6141720 : 0x8F10131A, 999);
-        capsuleBg.setStroke(MobileTheme.hairlinePx(a), 0x24FFFFFF);
-        hudCapsule.setBackground(capsuleBg);
+        hudCapsule.setPadding(0, 0, 0, 0);
+        hudCapsule.setBackground(null);
         UiCompat.setElevation(hudCapsule, 0f);
         removeParent(dragOverlayLayer);
         dragOverlayLayer = null;
@@ -1274,8 +1405,6 @@ final class MobilePlayerOverlay {
         int offX = clampOffsetXDp(a.mobilePrefs().getInt(Prefs.PLAYER_CORNER_HUD_OFFSET_X, 0));
         int offY = clampOffsetYDp(a.mobilePrefs().getInt(Prefs.PLAYER_CORNER_HUD_OFFSET_Y, 0));
         boolean customPos = hasCustomCornerHudPosition(anchor, offX, offY);
-        boolean followControlsHide =
-                a.mobilePrefs().getBoolean(Prefs.PLAYER_CORNER_HUD_FOLLOW_CONTROLS, false);
         if (a.miniMode
                 || (a.foldableTabletop != null && a.foldableTabletop.isTabletopActive())
                 || !shouldShowCornerHud(
@@ -1284,24 +1413,35 @@ final class MobilePlayerOverlay {
                         a.playerLocked,
                         customPos,
                         adjustingPosition,
-                        followControlsHide)) {
+                        false)) {
             setIdleCapsuleVisible(false);
             return;
         }
+        applyPipAdaptiveScalingNow();
         updateCapsuleSafeMargins();
 
-        String res =
-                (mask & Prefs.HUD_RESOLUTION) != 0 && a.player != null && a.prepared
-                        ? a.player.videoResolution()
-                        : "";
+        boolean showProgress = false;
+        String progressElapsed = "";
+        String progressTotal = "";
+        if ((mask & Prefs.HUD_PROGRESS) != 0 && !a.isLive() && a.prepared && a.player != null) {
+            try {
+                int dur = a.player.getDuration();
+                int pos = Math.max(0, a.player.getCurrentPosition());
+                if (dur > 0) {
+                    progressElapsed = PlaybackController.formatTime(Math.min(pos, dur));
+                    progressTotal = PlaybackController.formatTime(dur);
+                    showProgress = true;
+                }
+            } catch (Throwable ignored) {
+            }
+        }
         String prefixLine =
-                formatCornerStatusLine(
-                        mask & (Prefs.HUD_NET_SPEED | Prefs.HUD_RESOLUTION), netSpeed, res, -1, "");
+                formatCornerStatusLine(mask & Prefs.HUD_NET_SPEED, netSpeed, "", -1, "");
         boolean showPrefix = !prefixLine.isEmpty();
         boolean showBattery = (mask & Prefs.HUD_BATTERY) != 0 && bat >= 0;
         boolean showClock = (mask & Prefs.HUD_CLOCK) != 0 && !nowClock.isEmpty();
 
-        if (!showPrefix && !showBattery && !showClock) {
+        if (!showProgress && !showPrefix && !showBattery && !showClock) {
             if (!adjustingPosition) {
                 setIdleCapsuleVisible(false);
                 return;
@@ -1310,10 +1450,22 @@ final class MobilePlayerOverlay {
             nowClock = clockFmt.format(new Date());
         }
 
+        hudProgressText.setVisibility(showProgress ? View.VISIBLE : View.GONE);
+        if (showProgress) {
+            String key = progressElapsed + "/" + progressTotal;
+            if (!key.equals(lastHudProgressKey)) {
+                lastHudProgressKey = key;
+                hudProgressText.setText(
+                        PlayerChrome.formatMobileHudProgress(progressElapsed, progressTotal));
+            }
+        }
+        hudProgressSep.setVisibility(showProgress && showPrefix ? View.VISIBLE : View.GONE);
+
         hudPrefixText.setVisibility(showPrefix ? View.VISIBLE : View.GONE);
         if (showPrefix) hudPrefixText.setText(prefixLine);
 
-        hudBatterySep.setVisibility(showPrefix && showBattery ? View.VISIBLE : View.GONE);
+        hudBatterySep.setVisibility(
+                (showProgress || showPrefix) && showBattery ? View.VISIBLE : View.GONE);
         hudBatteryIcon.setVisibility(showBattery ? View.VISIBLE : View.GONE);
         hudBatteryText.setVisibility(showBattery ? View.VISIBLE : View.GONE);
         if (showBattery) {
@@ -1323,9 +1475,11 @@ final class MobilePlayerOverlay {
         }
 
         hudClockSep.setVisibility(
-                (showPrefix || showBattery) && showClock ? View.VISIBLE : View.GONE);
+                (showProgress || showPrefix || showBattery) && showClock
+                        ? View.VISIBLE
+                        : View.GONE);
         hudClockText.setVisibility(showClock ? View.VISIBLE : View.GONE);
-        if (showClock) hudClockText.setText(nowClock);
+        if (showClock) hudClockText.setText(PlayerChrome.styledWallTime(nowClock));
 
         setIdleCapsuleVisible(true);
     }
@@ -1364,8 +1518,9 @@ final class MobilePlayerOverlay {
         int offYDp = clampOffsetYDp(a.mobilePrefs().getInt(Prefs.PLAYER_CORNER_HUD_OFFSET_Y, 0));
         int offXPx = a.dp(offXDp);
         int offYPx = a.dp(offYDp);
-        int basePadHPx = a.dp(12);
-        int basePadVPx = a.dp(10);
+        float pipScale = appliedPipScale > 0f ? appliedPipScale : 1.0f;
+        int basePadHPx = pipMode ? Math.max(a.dp(5), Math.round(a.dp(12) * pipScale)) : a.dp(12);
+        int basePadVPx = pipMode ? Math.max(a.dp(4), Math.round(a.dp(10) * pipScale)) : a.dp(10);
 
         int containerW = a.playbackLayer != null ? a.playbackLayer.getWidth() : 0;
         int containerH = a.playbackLayer != null ? a.playbackLayer.getHeight() : 0;

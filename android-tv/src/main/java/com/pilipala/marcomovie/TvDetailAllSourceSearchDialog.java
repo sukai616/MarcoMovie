@@ -26,6 +26,7 @@ import android.widget.HorizontalScrollView;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.TextView;
+import androidx.recyclerview.widget.DiffUtil;
 import androidx.recyclerview.widget.GridLayoutManager;
 import androidx.recyclerview.widget.RecyclerView;
 import java.util.ArrayList;
@@ -80,14 +81,14 @@ final class TvDetailAllSourceSearchDialog {
         float effective = dialogWidthDp / Math.max(1f, fontScale);
         if (effective >= 1080f) return 6;
         if (effective >= 740f) return 5;
-        return 4;
+        if (effective >= 440f) return 4;
+        if (effective >= 300f) return 3;
+        return 2;
     }
 
     static int[] computeDialogBoundsPx(int screenW, int screenH) {
-        int safeW = Math.max(640, screenW);
-        int safeH = Math.max(360, screenH);
-        int w = Math.max(580, Math.round(safeW * 0.93f));
-        int h = Math.max(324, Math.round(safeH * 0.91f));
+        int w = Math.max(1, Math.round(screenW * 0.93f));
+        int h = Math.max(1, Math.round(screenH * 0.91f));
         return new int[] {w, h};
     }
 
@@ -207,7 +208,10 @@ final class TvDetailAllSourceSearchDialog {
         boolean closed = false;
         boolean navigatedToResult = false;
         boolean userMovedFocus = false;
+        boolean suppressFocusTrack = false;
         boolean initialCardFocused = false;
+        String lastFocusedResultTag = "";
+        int lastFocusedResultPos = -1;
         int searchSerial = 0;
         int sourceCount = 0;
         int finished = 0;
@@ -232,7 +236,7 @@ final class TvDetailAllSourceSearchDialog {
         Button closeBtn;
         HorizontalScrollView filterScroll;
         LinearLayout filterRow;
-        LinearLayout emptyBox;
+        TvScrollView emptyScroll;
         TextView emptyText;
         Button retryBtn;
         RecyclerView recycler;
@@ -279,6 +283,9 @@ final class TvDetailAllSourceSearchDialog {
             backdrop.setTag("app-dialog");
             backdrop.setBackgroundColor(0xb804070d);
             backdrop.setClickable(true);
+            backdrop.setFocusable(false);
+            backdrop.setFocusableInTouchMode(false);
+            backdrop.setDescendantFocusability(ViewGroup.FOCUS_AFTER_DESCENDANTS);
             backdrop.setOnClickListener(
                     v -> {
                         if (dialog != null) dialog.dismiss();
@@ -287,6 +294,9 @@ final class TvDetailAllSourceSearchDialog {
             LinearLayout root = a.vertical();
             root.setTag("detail-all-source-search-dialog");
             root.setClickable(true);
+            root.setFocusable(false);
+            root.setFocusableInTouchMode(false);
+            root.setDescendantFocusability(ViewGroup.FOCUS_AFTER_DESCENDANTS);
             root.setClipChildren(false);
             root.setClipToPadding(false);
             root.setPadding(innerPadPx, a.dp(12), innerPadPx, a.dp(10));
@@ -324,7 +334,8 @@ final class TvDetailAllSourceSearchDialog {
             header.addView(headerMeta, metaLp);
 
             groupBtn = makeHeaderPill("全部分组 ▾", "popup-search-group", this::chooseGroup);
-            LinearLayout.LayoutParams gpLp = new LinearLayout.LayoutParams(-2, a.dp(32));
+            groupBtn.setMaxWidth(Math.min(a.dp(176), Math.max(a.dp(56), dialogW / 4)));
+            LinearLayout.LayoutParams gpLp = new LinearLayout.LayoutParams(-2, -2);
             gpLp.rightMargin = a.dp(6);
             header.addView(groupBtn, gpLp);
 
@@ -335,13 +346,15 @@ final class TvDetailAllSourceSearchDialog {
                             () -> {
                                 if (dialog != null) dialog.dismiss();
                             });
-            header.addView(closeBtn, new LinearLayout.LayoutParams(-2, a.dp(32)));
+            header.addView(closeBtn, new LinearLayout.LayoutParams(-2, -2));
 
             root.addView(header, new LinearLayout.LayoutParams(-1, -2));
 
             // 2. Horizontal Source Filter Capsule Rail
             filterScroll = new HorizontalScrollView(a);
             filterScroll.setTag("popup-search-filters");
+            filterScroll.setFocusable(false);
+            filterScroll.setFocusableInTouchMode(false);
             filterScroll.setHorizontalScrollBarEnabled(false);
             filterScroll.setClipChildren(true);
             filterScroll.setClipToPadding(true);
@@ -351,7 +364,7 @@ final class TvDetailAllSourceSearchDialog {
             filterRow.setClipToPadding(false);
             filterRow.setPadding(a.dp(2), a.dp(6), a.dp(8), a.dp(6));
             filterScroll.addView(filterRow, new FrameLayout.LayoutParams(-2, -2));
-            LinearLayout.LayoutParams fsLp = new LinearLayout.LayoutParams(-1, a.dp(38));
+            LinearLayout.LayoutParams fsLp = new LinearLayout.LayoutParams(-1, -2);
             fsLp.topMargin = a.dp(4);
             root.addView(filterScroll, fsLp);
 
@@ -370,7 +383,7 @@ final class TvDetailAllSourceSearchDialog {
             bodyWrap.setClipChildren(false);
             bodyWrap.setClipToPadding(false);
 
-            emptyBox = a.vertical();
+            LinearLayout emptyBox = a.vertical();
             emptyBox.setGravity(Gravity.CENTER_VERTICAL);
             emptyBox.setPadding(a.dp(18), a.dp(18), a.dp(18), a.dp(18));
             GradientDrawable emptyBg = new GradientDrawable();
@@ -379,6 +392,8 @@ final class TvDetailAllSourceSearchDialog {
             emptyBox.setBackground(emptyBg);
             emptyText = a.text("正在全源并发检索「" + query + "」…", 13.5f, TEXT_SECONDARY);
             emptyText.setLineSpacing(a.dp(3), 1.12f);
+            emptyText.setMaxLines(3);
+            emptyText.setEllipsize(TextUtils.TruncateAt.END);
             emptyBox.addView(emptyText, new LinearLayout.LayoutParams(-1, -2));
 
             LinearLayout emptyActions = a.row();
@@ -393,10 +408,17 @@ final class TvDetailAllSourceSearchDialog {
             retryBtn.setVisibility(View.GONE);
             emptyActions.addView(retryBtn, new LinearLayout.LayoutParams(-2, a.dp(36)));
 
-            bodyWrap.addView(emptyBox, new FrameLayout.LayoutParams(-1, -2, Gravity.TOP));
+            emptyScroll = new TvScrollView(a);
+            emptyScroll.setFocusable(false);
+            emptyScroll.setVerticalScrollBarEnabled(false);
+            emptyScroll.addView(emptyBox, new android.widget.ScrollView.LayoutParams(-1, -2));
+            bodyWrap.addView(emptyScroll, new FrameLayout.LayoutParams(-1, -1));
 
             recycler = new RecyclerView(a);
             recycler.setTag("popup-search-grid");
+            recycler.setFocusable(false);
+            recycler.setFocusableInTouchMode(false);
+            recycler.setDescendantFocusability(ViewGroup.FOCUS_AFTER_DESCENDANTS);
             recycler.setHasFixedSize(true);
             recycler.setItemViewCacheSize(8);
             recycler.setItemAnimator(null);
@@ -426,7 +448,8 @@ final class TvDetailAllSourceSearchDialog {
             root.addView(bodyWrap, new LinearLayout.LayoutParams(-1, 0, 1f));
 
             TextView footerHint = a.text("↑↓←→ 选择结果  ·  确认键直达该源详情  ·  返回键关闭弹窗", 11.5f, TEXT_MUTED);
-            footerHint.setSingleLine(true);
+            footerHint.setMaxLines(2);
+            footerHint.setEllipsize(TextUtils.TruncateAt.END);
             footerHint.setGravity(Gravity.CENTER_HORIZONTAL);
             LinearLayout.LayoutParams fhLp = new LinearLayout.LayoutParams(-1, -2);
             fhLp.topMargin = a.dp(6);
@@ -462,8 +485,13 @@ final class TvDetailAllSourceSearchDialog {
             }
             startSearch();
             Button initialTab = filterButtons.get("");
-            TvDialogFocusCoordinator.ensureDialogInitialFocus(
-                    dialog, initialTab != null ? initialTab : closeBtn);
+            suppressFocusTrack = true;
+            try {
+                TvDialogFocusCoordinator.ensureDialogInitialFocus(
+                        dialog, initialTab != null ? initialTab : closeBtn);
+            } finally {
+                suppressFocusTrack = false;
+            }
             return dialog;
         }
 
@@ -474,13 +502,14 @@ final class TvDetailAllSourceSearchDialog {
             b.setAllCaps(false);
             b.setSingleLine(true);
             b.setGravity(Gravity.CENTER);
+            b.setEllipsize(TextUtils.TruncateAt.END);
             b.setIncludeFontPadding(false);
             b.setStateListAnimator(null);
             b.setOutlineProvider(null);
             b.setMinWidth(a.dp(56));
             b.setMinimumWidth(a.dp(56));
-            b.setMinHeight(0);
-            b.setMinimumHeight(0);
+            b.setMinHeight(a.dp(36));
+            b.setMinimumHeight(a.dp(36));
             b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
             b.setTypeface(null, Typeface.BOLD);
             b.setPadding(a.dp(12), 0, a.dp(12), 0);
@@ -499,7 +528,7 @@ final class TvDetailAllSourceSearchDialog {
                     });
             b.setOnFocusChangeListener(
                     (v, focused) -> {
-                        if (focused) userMovedFocus = true;
+                        if (focused && !suppressFocusTrack) userMovedFocus = true;
                         stylePill(b, focused, b.isSelected());
                     });
             b.setOnKeyListener(
@@ -540,43 +569,73 @@ final class TvDetailAllSourceSearchDialog {
         private void refreshGroupButton() {
             if (groupBtn == null) return;
             List<String> groups = GlobalSearchScreen.collectSearchableGroups(allAvailableSites);
-            if (!activeSearchGroup.isEmpty() && !groups.contains(activeSearchGroup)) {
+            boolean multiDepots = GlobalSearchScreen.hasMultipleDepots(a.config);
+            boolean allDepotsSelected =
+                    GlobalSearchScreen.SEARCH_SCOPE_ALL_DEPOTS.equals(activeSearchGroup);
+            if (allDepotsSelected && !multiDepots) {
+                activeSearchGroup = "";
+                allDepotsSelected = false;
+            } else if (!allDepotsSelected
+                    && !activeSearchGroup.isEmpty()
+                    && !groups.contains(activeSearchGroup)) {
                 activeSearchGroup = "";
             }
-            if (groups.size() < 2) {
+            if (groups.size() < 2 && !multiDepots) {
                 activeSearchGroup = "";
                 groupBtn.setVisibility(View.GONE);
                 return;
             }
             groupBtn.setVisibility(View.VISIBLE);
-            groupBtn.setText(activeSearchGroup.isEmpty() ? "全部分组 ▾" : (activeSearchGroup + " ▾"));
+            String groupLabel =
+                    allDepotsSelected
+                            ? ("全部子仓(" + GlobalSearchScreen.depotCount(a.config) + ")")
+                            : (activeSearchGroup.isEmpty() ? "全部分组" : activeSearchGroup);
+            groupBtn.setText(groupLabel + " ▾");
+            groupBtn.setContentDescription("搜索范围：" + groupLabel);
             groupBtn.setSelected(!activeSearchGroup.isEmpty());
             stylePill(groupBtn, groupBtn.hasFocus(), groupBtn.isSelected());
         }
 
         private void chooseGroup() {
             List<String> groups = GlobalSearchScreen.collectSearchableGroups(allAvailableSites);
-            if (groups.size() < 2) return;
-            String[] labels = new String[groups.size() + 1];
-            labels[0] =
+            boolean multiDepots = GlobalSearchScreen.hasMultipleDepots(a.config);
+            if (groups.size() < 2 && !multiDepots) return;
+            List<String> labels = new ArrayList<>();
+            final List<String> values = new ArrayList<>();
+            labels.add(
                     (activeSearchGroup.isEmpty() ? "● " : "")
-                            + "全部分组（"
+                            + "当前仓库全部分组（"
                             + allAvailableSites.size()
-                            + "）";
-            for (int i = 0; i < groups.size(); i++) {
-                String g = groups.get(i);
-                int cnt = 0;
-                for (Cms.Site s : allAvailableSites) {
-                    if (g.equals(SourcePicker.siteGroup(s))) cnt++;
+                            + "）");
+            values.add("");
+            if (multiDepots) {
+                labels.add(
+                        (GlobalSearchScreen.SEARCH_SCOPE_ALL_DEPOTS.equals(activeSearchGroup)
+                                        ? "● "
+                                        : "")
+                                + "全部子仓合并搜索（共 "
+                                + GlobalSearchScreen.depotCount(a.config)
+                                + " 仓）");
+                values.add(GlobalSearchScreen.SEARCH_SCOPE_ALL_DEPOTS);
+            }
+            if (groups.size() >= 2) {
+                for (int i = 0; i < groups.size(); i++) {
+                    String g = groups.get(i);
+                    int cnt = 0;
+                    for (Cms.Site s : allAvailableSites) {
+                        if (g.equals(SourcePicker.siteGroup(s))) cnt++;
+                    }
+                    labels.add((g.equals(activeSearchGroup) ? "● " : "") + g + "（" + cnt + "）");
+                    values.add(g);
                 }
-                labels[i + 1] = (g.equals(activeSearchGroup) ? "● " : "") + g + "（" + cnt + "）";
             }
             new AppDialog.Builder(a)
-                    .setTitle("选择搜索分组")
+                    .setTitle("选择搜索范围")
                     .setItems(
-                            labels,
+                            labels.toArray(new String[0]),
                             (d, which) -> {
-                                String next = which <= 0 ? "" : groups.get(which - 1);
+                                if (which < 0 || which >= values.size()) return;
+                                String next = values.get(which);
                                 if (!next.equals(activeSearchGroup)) {
                                     activeSearchGroup = next;
                                     refreshGroupButton();
@@ -600,10 +659,49 @@ final class TvDetailAllSourceSearchDialog {
             matched = 0;
             initialCardFocused = false;
             userMovedFocus = false;
+            lastFocusedResultTag = "";
+            lastFocusedResultPos = -1;
 
+            if (GlobalSearchScreen.SEARCH_SCOPE_ALL_DEPOTS.equals(activeSearchGroup)
+                    && GlobalSearchScreen.hasMultipleDepots(a.config)) {
+                searchSites.clear();
+                sourceCount = 0;
+                statusView.setText(
+                        "正在汇集全部 " + GlobalSearchScreen.depotCount(a.config) + " 个子仓站点…");
+                emptyText.setText("正在汇集多仓子仓库并发检索「" + query + "」…");
+                emptyScroll.setVisibility(View.VISIBLE);
+                recycler.setVisibility(View.GONE);
+                GlobalSearchScreen.loadAllDepotSearchSitesAsync(
+                        a,
+                        allAvailableSites,
+                        merged -> {
+                            if (!alive() || serial != searchSerial) return;
+                            startSearchWithSites(merged, serial);
+                        });
+                return;
+            }
+            startSearchWithSites(
+                    GlobalSearchScreen.filterSitesByGroup(allAvailableSites, activeSearchGroup),
+                    serial);
+        }
+
+        private void startSearchWithSites(List<Cms.Site> targetSites, final int serial) {
             searchSites.clear();
-            searchSites.addAll(
-                    GlobalSearchScreen.filterSitesByGroup(allAvailableSites, activeSearchGroup));
+            List<Cms.Site> deduped =
+                    GlobalSearchScreen.deduplicateSearchSites(a.config, targetSites);
+            String preferredSite = a.prefs.getString(Prefs.SELECTED_SITE, "");
+            if (a.isTvDevice() && a.tvSourceCheck != null && !deduped.isEmpty()) {
+                a.tvSourceCheck.loadPersistedTimings(a.prefs, a.config, a.privateMode);
+                deduped =
+                        a.tvSourceCheck.prioritizeSearch(
+                                a.config,
+                                a.privateMode,
+                                a.engineEpoch,
+                                GlobalSearchScreen.tierColdSearchSites(a, deduped),
+                                preferredSite,
+                                android.os.SystemClock.elapsedRealtime());
+            }
+            searchSites.addAll(deduped);
             sourceCount = searchSites.size();
             renderSearch();
 
@@ -611,30 +709,43 @@ final class TvDetailAllSourceSearchDialog {
                 statusView.setText(formatPopupStatus(0, 0, 0, 0));
                 headerMeta.setText("0 项");
                 emptyText.setText("当前仓库没有可搜索来源，请检查订阅配置。");
-                emptyBox.setVisibility(View.VISIBLE);
+                emptyScroll.setVisibility(View.VISIBLE);
                 recycler.setVisibility(View.GONE);
                 retryBtn.setVisibility(View.GONE);
                 return;
             }
 
             int threads =
-                    GlobalSearchScreen.computeEffectiveSearchThreads(
-                            a.prefs.getInt(Prefs.SEARCH_THREADS, 8), true, false);
+                    GlobalSearchScreen.computeRuntimeSearchThreads(
+                            a, a.prefs.getInt(Prefs.SEARCH_THREADS, 8), true, true);
             SearchCoordinator.configureMaxPoolThreads(16);
             SearchCoordinator.configureThreads(threads);
             long rawTimeoutMs =
                     Prefs.clampSearchTimeoutSeconds(a.prefs.getInt(Prefs.SEARCH_TIMEOUT, 20))
                             * 1000L;
             long perSourceMs =
-                    sourceCount >= 60
-                            ? Math.min(7500L, rawTimeoutMs)
-                            : Math.min(9500L, rawTimeoutMs);
+                    sourceCount >= 200
+                            ? Math.min(3500L, rawTimeoutMs)
+                            : sourceCount >= 40
+                                    ? Math.min(4500L, rawTimeoutMs)
+                                    : Math.min(6000L, rawTimeoutMs);
             long sessionMs =
                     SearchCoordinator.computeSessionTimeoutMs(sourceCount, perSourceMs, threads);
+            final java.util.concurrent.ConcurrentHashMap<String, Long> latency =
+                    new java.util.concurrent.ConcurrentHashMap<>();
 
             coordinator =
                     new SearchCoordinator(
-                            (site, keyword) -> searchSingleSite(site, keyword),
+                            (site, keyword) -> {
+                                long started = android.os.SystemClock.elapsedRealtime();
+                                try {
+                                    return searchSingleSite(site, keyword);
+                                } finally {
+                                    latency.put(
+                                            site.key,
+                                            1L + android.os.SystemClock.elapsedRealtime() - started);
+                                }
+                            },
                             (site, videos, outcome) ->
                                     a.ui.post(
                                             () -> {
@@ -653,6 +764,20 @@ final class TvDetailAllSourceSearchDialog {
                                                                         && retained.isEmpty()
                                                                 ? SearchCoordinator.Outcome.EMPTY
                                                                 : outcome;
+                                                Long observedMs = latency.remove(site.key);
+                                                if (a.isTvDevice() && a.tvSourceCheck != null) {
+                                                    a.tvSourceCheck.recordSearchTiming(
+                                                            site,
+                                                            eff,
+                                                            observedMs == null ? 0L : observedMs,
+                                                            android.os.SystemClock
+                                                                    .elapsedRealtime());
+                                                    if ((finished + 1) % 15 == 0
+                                                            || finished + 1 >= sourceCount) {
+                                                        a.tvSourceCheck.savePersistedTimings(
+                                                                a.prefs, a.config, a.privateMode);
+                                                    }
+                                                }
                                                 results.put(
                                                         site.key,
                                                         new GlobalSearchScreen.SourceResult(
@@ -674,10 +799,14 @@ final class TvDetailAllSourceSearchDialog {
             if (Thread.currentThread().isInterrupted() || !alive()) return Collections.emptyList();
             Cms.Listing listing = TvNativeCheckClient.fetchPage(a, searchContext, site, keyword, 1);
             if (listing == null || listing.videos == null) return Collections.emptyList();
+            SearchVariants.VideoMatch matcher = TvSearchMatcher.queryRelevantMatcher(keyword);
             List<Cms.Video> videos = new ArrayList<>();
             Set<String> seen = new HashSet<>();
             for (Cms.Video video : listing.videos) {
-                if (TvSearchMatcher.isSourceVideo(video) && seen.add(video.id)) videos.add(video);
+                if (matcher.test(video) && seen.add(video.id)) videos.add(video);
+            }
+            if (videos.size() > 1 && matcher instanceof SearchVariants.VideoRanker) {
+                ((SearchVariants.VideoRanker) matcher).rank(videos, site != null ? site.name : "");
             }
             return videos;
         }
@@ -690,7 +819,7 @@ final class TvDetailAllSourceSearchDialog {
                         if (!alive() || serial != searchSerial) return;
                         renderSearch();
                     };
-            a.ui.postDelayed(pendingRender, 100L);
+            a.ui.postDelayed(pendingRender, 160L);
         }
 
         private void renderSearch() {
@@ -715,11 +844,12 @@ final class TvDetailAllSourceSearchDialog {
         private void renderFilters() {
             if (filterRow == null) return;
             int allCount = rankedResults.size();
+            String allLabel = "全部 (" + allCount + ")";
             Button allBtn = filterButtons.get("");
             if (allBtn == null) {
-                allBtn = addFilterPill("", "全部 (" + allCount + ")");
-            } else {
-                allBtn.setText("全部 (" + allCount + ")");
+                allBtn = addFilterPill("", allLabel);
+            } else if (!allLabel.equals(String.valueOf(allBtn.getText()))) {
+                allBtn.setText(allLabel);
             }
             allBtn.setSelected(activeFilter.isEmpty());
             stylePill(allBtn, allBtn.hasFocus(), allBtn.isSelected());
@@ -738,7 +868,7 @@ final class TvDetailAllSourceSearchDialog {
                 Button btn = filterButtons.get(site.key);
                 if (btn == null) {
                     btn = addFilterPill(site.key, label);
-                } else {
+                } else if (!label.equals(String.valueOf(btn.getText()))) {
                     btn.setText(label);
                 }
                 btn.setSelected(site.key.equals(activeFilter));
@@ -753,13 +883,14 @@ final class TvDetailAllSourceSearchDialog {
             b.setAllCaps(false);
             b.setSingleLine(true);
             b.setGravity(Gravity.CENTER);
+            b.setEllipsize(TextUtils.TruncateAt.END);
             b.setIncludeFontPadding(false);
             b.setStateListAnimator(null);
             b.setOutlineProvider(null);
             b.setMinWidth(a.dp(54));
             b.setMinimumWidth(a.dp(54));
-            b.setMinHeight(0);
-            b.setMinimumHeight(0);
+            b.setMinHeight(a.dp(36));
+            b.setMinimumHeight(a.dp(36));
             b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
             b.setTypeface(null, Typeface.BOLD);
             b.setPadding(a.dp(12), 0, a.dp(12), 0);
@@ -782,7 +913,7 @@ final class TvDetailAllSourceSearchDialog {
             b.setOnFocusChangeListener(
                     (v, focused) -> {
                         if (focused) {
-                            userMovedFocus = true;
+                            if (!suppressFocusTrack) userMovedFocus = true;
                             ensureFilterVisible(b);
                         }
                         stylePill(b, focused, key.equals(activeFilter));
@@ -858,7 +989,58 @@ final class TvDetailAllSourceSearchDialog {
             return true;
         }
 
+        private boolean isDescendantOf(View view, View ancestor) {
+            if (view == null || ancestor == null) return false;
+            View cur = view;
+            while (cur != null) {
+                if (cur == ancestor) return true;
+                if (!(cur.getParent() instanceof View)) return false;
+                cur = (View) cur.getParent();
+            }
+            return false;
+        }
+
+        private void restoreGridFocus(
+                final String targetTag, final int fallbackPos, final int serial) {
+            if (!alive() || serial != searchSerial || recycler == null || adapter == null) return;
+            if (recycler.findFocus() != null) return;
+            int targetIdx = -1;
+            if (targetTag != null && targetTag.startsWith("popup-result:")) {
+                String wantedKey = targetTag.substring("popup-result:".length());
+                targetIdx = adapter.indexOfStableKey(wantedKey);
+            }
+            if (targetIdx < 0 && fallbackPos >= 0 && adapter.getItemCount() > 0) {
+                targetIdx = Math.min(fallbackPos, adapter.getItemCount() - 1);
+            }
+            if (targetIdx < 0) {
+                if (!focusFirstGridCard()) {
+                    focusActiveFilterPill();
+                }
+                return;
+            }
+            final int focusIndex = targetIdx;
+            RecyclerView.ViewHolder vh = recycler.findViewHolderForAdapterPosition(focusIndex);
+            if (vh != null && vh.itemView != null && vh.itemView.isFocusable()) {
+                vh.itemView.requestFocus();
+                return;
+            }
+            recycler.scrollToPosition(focusIndex);
+            recycler.post(
+                    () -> {
+                        if (!alive() || serial != searchSerial || recycler == null) return;
+                        if (recycler.findFocus() != null) return;
+                        RecyclerView.ViewHolder delayed =
+                                recycler.findViewHolderForAdapterPosition(focusIndex);
+                        if (delayed != null && delayed.itemView != null) {
+                            delayed.itemView.requestFocus();
+                        } else if (!focusFirstGridCard()) {
+                            focusActiveFilterPill();
+                        }
+                    });
+        }
+
         private void renderResults() {
+            final int serial = searchSerial;
             List<TvSearchMatcher.Hit> hits =
                     activeFilter.isEmpty() ? rankedResults : rankedBySite.get(activeFilter);
             if (hits == null) hits = Collections.emptyList();
@@ -870,8 +1052,10 @@ final class TvDetailAllSourceSearchDialog {
                             : (allHitsCount + " 项"));
 
             if (hits.isEmpty()) {
+                View curFocus = dialog != null ? dialog.getCurrentFocus() : null;
+                boolean lostGridFocus = curFocus != null && isDescendantOf(curFocus, recycler);
                 recycler.setVisibility(View.GONE);
-                emptyBox.setVisibility(View.VISIBLE);
+                emptyScroll.setVisibility(View.VISIBLE);
                 if (finished < sourceCount) {
                     emptyText.setText(
                             "正在搜索"
@@ -888,20 +1072,57 @@ final class TvDetailAllSourceSearchDialog {
                     retryBtn.setVisibility(View.VISIBLE);
                 }
                 adapter.setItems(Collections.emptyList());
+                if (lostGridFocus) {
+                    if (!focusActiveFilterPill() && closeBtn != null) {
+                        closeBtn.requestFocus();
+                    }
+                }
                 return;
             }
 
-            emptyBox.setVisibility(View.GONE);
+            View curFocus = dialog != null ? dialog.getCurrentFocus() : null;
+            boolean focusInGrid = curFocus != null && isDescendantOf(curFocus, recycler);
+            String focusedTag =
+                    focusInGrid && curFocus.getTag() instanceof String
+                            ? (String) curFocus.getTag()
+                            : lastFocusedResultTag;
+            int focusedPos =
+                    focusInGrid ? recycler.getChildAdapterPosition(curFocus) : lastFocusedResultPos;
+            boolean hadNoFocus = curFocus == null;
+
+            emptyScroll.setVisibility(View.GONE);
             recycler.setVisibility(View.VISIBLE);
             adapter.setItems(hits);
-            if (!initialCardFocused && !userMovedFocus) {
+            if (focusInGrid) {
+                if (recycler.findFocus() == null) {
+                    restoreGridFocus(focusedTag, focusedPos, serial);
+                } else {
+                    final String snapTag = focusedTag;
+                    final int snapPos = focusedPos;
+                    recycler.post(
+                            () -> {
+                                if (!alive() || serial != searchSerial) return;
+                                View after = dialog != null ? dialog.getCurrentFocus() : null;
+                                if (after == null || !after.isShown()) {
+                                    restoreGridFocus(snapTag, snapPos, serial);
+                                }
+                            });
+                }
+            } else if (!initialCardFocused && !userMovedFocus) {
                 initialCardFocused = true;
                 recycler.post(
                         () -> {
-                            if (alive() && !userMovedFocus) {
-                                focusFirstGridCard();
+                            if (alive() && serial == searchSerial && !userMovedFocus) {
+                                suppressFocusTrack = true;
+                                try {
+                                    focusFirstGridCard();
+                                } finally {
+                                    suppressFocusTrack = false;
+                                }
                             }
                         });
+            } else if (hadNoFocus && userMovedFocus) {
+                restoreGridFocus(focusedTag, focusedPos, serial);
             }
         }
 
@@ -984,11 +1205,88 @@ final class TvDetailAllSourceSearchDialog {
 
         private final class CompactResultAdapter extends RecyclerView.Adapter<CompactCardHolder> {
             List<TvSearchMatcher.Hit> items = Collections.emptyList();
+            private final Map<String, Long> stableIds = new LinkedHashMap<>();
+            private long nextId = 1L;
+
+            CompactResultAdapter() {
+                setHasStableIds(true);
+            }
+
+            @Override
+            public long getItemId(int position) {
+                if (position < 0 || position >= items.size()) return RecyclerView.NO_ID;
+                String key = items.get(position).stableKey();
+                Long existing = stableIds.get(key);
+                if (existing != null) return existing;
+                long assigned = nextId++;
+                stableIds.put(key, assigned);
+                return assigned;
+            }
+
+            int indexOfStableKey(String key) {
+                if (key == null || key.isEmpty()) return -1;
+                for (int i = 0; i < items.size(); i++) {
+                    if (key.equals(items.get(i).stableKey())) return i;
+                }
+                return -1;
+            }
 
             void setItems(List<TvSearchMatcher.Hit> next) {
-                if (items == next) return;
-                items = next;
-                notifyDataSetChanged();
+                final List<TvSearchMatcher.Hit> oldList = items;
+                final List<TvSearchMatcher.Hit> newList =
+                        next == null || next.isEmpty()
+                                ? Collections.emptyList()
+                                : new ArrayList<>(next);
+                if (oldList.isEmpty() && newList.isEmpty()) return;
+                if (oldList.isEmpty()) {
+                    items = newList;
+                    notifyItemRangeInserted(0, newList.size());
+                    return;
+                }
+                if (newList.isEmpty()) {
+                    int prev = oldList.size();
+                    items = newList;
+                    notifyItemRangeRemoved(0, prev);
+                    return;
+                }
+                DiffUtil.DiffResult diff =
+                        DiffUtil.calculateDiff(
+                                new DiffUtil.Callback() {
+                                    @Override
+                                    public int getOldListSize() {
+                                        return oldList.size();
+                                    }
+
+                                    @Override
+                                    public int getNewListSize() {
+                                        return newList.size();
+                                    }
+
+                                    @Override
+                                    public boolean areItemsTheSame(int oldPos, int newPos) {
+                                        return oldList.get(oldPos)
+                                                .stableKey()
+                                                .equals(newList.get(newPos).stableKey());
+                                    }
+
+                                    @Override
+                                    public boolean areContentsTheSame(int oldPos, int newPos) {
+                                        TvSearchMatcher.Hit aHit = oldList.get(oldPos);
+                                        TvSearchMatcher.Hit bHit = newList.get(newPos);
+                                        return TextUtils.equals(
+                                                        aHit.video.title, bHit.video.title)
+                                                && TextUtils.equals(
+                                                        aHit.video.poster, bHit.video.poster)
+                                                && TextUtils.equals(
+                                                        aHit.video.remarks, bHit.video.remarks)
+                                                && TextUtils.equals(
+                                                        resultSourceLabel(aHit.site),
+                                                        resultSourceLabel(bHit.site));
+                                    }
+                                },
+                                true);
+                items = newList;
+                diff.dispatchUpdatesTo(this);
             }
 
             @Override
@@ -1121,7 +1419,13 @@ final class TvDetailAllSourceSearchDialog {
                 holder.applyFocus(holder.itemView.hasFocus());
                 holder.itemView.setOnFocusChangeListener(
                         (v, focused) -> {
-                            if (focused) userMovedFocus = true;
+                            if (focused) {
+                                if (!suppressFocusTrack) userMovedFocus = true;
+                                Object t = v.getTag();
+                                if (t instanceof String) lastFocusedResultTag = (String) t;
+                                int p = holder.getBindingAdapterPosition();
+                                if (p != RecyclerView.NO_POSITION) lastFocusedResultPos = p;
+                            }
                             holder.applyFocus(focused);
                         });
                 holder.itemView.setOnClickListener(

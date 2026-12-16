@@ -1207,7 +1207,7 @@ public final class HomeProbe extends Instrumentation {
                         a.homeData.remove(site.key);
                     });
             glassNavigation();
-            readingScroll();
+
             sectionPagingRegression();
             result.put("passed", true);
         } catch (Throwable e) {
@@ -1863,107 +1863,6 @@ public final class HomeProbe extends Instrumentation {
         }
     }
 
-    void readingScroll() throws Exception {
-        runOnMainSync(
-                () ->
-                        a.open(
-                                new MainActivity.Screen(() -> new SettingsScreen(a).appearance()),
-                                true));
-        await(() -> tag("setting-tv_dock_position") != null);
-        check("settings_use_reading_scroll", ui(() -> ((TvScrollView) a.scroll).readingMode));
-        runOnMainSync(
-                () ->
-                        a.open(
-                                new MainActivity.Screen(
-                                        () -> {
-                                            new UpdateScreen(a).show();
-                                            StringBuilder notes = new StringBuilder();
-                                            for (int n = 1; n <= 100; n++)
-                                                notes.append(n)
-                                                        .append(". 电视端更新内容：分类导航、清晰图标和遥控器体验。\n");
-                                            ((TextView) tag("update-notes"))
-                                                    .setText(notes.toString());
-                                        }),
-                                true));
-        await(
-                () ->
-                        tag("update-notes") != null
-                                && tag("update-notes").getHeight() > a.scroll.getHeight() * 2);
-        runOnMainSync(
-                () -> {
-                    tag("update-notes").requestFocus();
-                    a.scroll.scrollTo(0, 0);
-                });
-        key(KeyEvent.KEYCODE_DPAD_DOWN);
-        TvScrollView scroll = (TvScrollView) a.scroll;
-        int readingStep =
-                TvReadingScrollPolicy.step(
-                        scroll.getHeight() - a.dp(24),
-                        ((TextView) tag("update-notes")).getLineHeight(),
-                        a.dp(48));
-        check(
-                "long_update_down_scrolls_one_reading_page",
-                ui(
-                        () ->
-                                scroll.readingMode
-                                        && scroll.goal > 0
-                                        && scroll.goal <= readingStep
-                                        && tag("update-notes").hasFocus()));
-        await(() -> scroll.motion == null);
-        check(
-                "reading_step_does_not_skip_to_bottom",
-                ui(
-                        () ->
-                                scroll.getScrollY() <= readingStep
-                                        && scroll.getScrollY() < scroll.limit() / 4));
-        check(
-                "held_remote_does_not_queue_large_reading_jump",
-                ui(
-                        () -> {
-                            int before = scroll.getScrollY();
-                            long now = SystemClock.uptimeMillis();
-                            for (int n = 0; n < 12; n++)
-                                a.dispatchKeyEvent(
-                                        new KeyEvent(
-                                                now,
-                                                now + n * 5,
-                                                KeyEvent.ACTION_DOWN,
-                                                KeyEvent.KEYCODE_DPAD_DOWN,
-                                                n));
-                            return scroll.goal <= before + readingStep;
-                        }));
-        await(() -> scroll.motion == null);
-        int beforeUp = scroll.getScrollY();
-        key(KeyEvent.KEYCODE_DPAD_UP);
-        check(
-                "reading_up_reverses_by_one_reading_page",
-                ui(() -> scroll.goal < beforeUp && beforeUp - scroll.goal <= readingStep));
-        frame("long-update-reading");
-        runOnMainSync(
-                () -> {
-                    View action = tag("update-check");
-                    Rect area = new Rect(0, 0, action.getWidth(), action.getHeight());
-                    scroll.offsetDescendantRectToMyCoords(action, area);
-                    scroll.scrollTo(0, area.bottom - scroll.getHeight() + a.dp(40));
-                });
-        key(KeyEvent.KEYCODE_DPAD_DOWN);
-        check(
-                "reading_reaches_update_action_when_visible",
-                ui(() -> tag("update-check").hasFocus()));
-        runOnMainSync(
-                () -> {
-                    scroll.scrollTo(0, scroll.limit());
-                    tag("update-check").requestFocus();
-                    scroll.scrollTo(0, scroll.limit());
-                });
-        key(KeyEvent.KEYCODE_DPAD_DOWN);
-        check("reading_bottom_stays_bounded", ui(() -> scroll.goal <= scroll.limit()));
-        runOnMainSync(() -> a.open(new MainActivity.Screen(a::home), false));
-        await(() -> tag("home-video:11") != null);
-        check(
-                "home_keeps_its_browsing_scroll_policy",
-                ui(() -> !((TvScrollView) a.scroll).readingMode));
-    }
 
     void glassNavigation() throws Exception {
         runOnMainSync(

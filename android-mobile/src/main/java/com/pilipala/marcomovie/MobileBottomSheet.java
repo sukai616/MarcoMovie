@@ -139,6 +139,22 @@ final class MobileBottomSheet {
         return Math.max(minScrollBodyPx, maxSheetHeightPx - Math.max(0, chromeHeightPx));
     }
 
+    static int boundedWidth(int available, int margin, int cap) {
+        int safe = Math.max(0, available);
+        return Math.min(cap, safe - Math.min(safe / 4, Math.max(0, margin)));
+    }
+
+    /**
+     * Uses a centered floating rounded card capped at 520dp on landscape screens AND on portrait
+     * large foldables / tablets (&ge; 560dp wide) so dialogs never stretch 700–850dp edge-to-edge.
+     */
+    static boolean shouldUseCenteredSheetCard(int widthPx, int heightPx, float density) {
+        if (widthPx <= 0 || heightPx <= 0) return false;
+        if (widthPx > heightPx) return true;
+        float safeDensity = density > 0f ? density : 1f;
+        return (widthPx / safeDensity) >= 560f;
+    }
+
     private static boolean isActivityGone(MainActivity a) {
         return a == null || a.isFinishing() || (Build.VERSION.SDK_INT >= 17 && a.isDestroyed());
     }
@@ -183,22 +199,42 @@ final class MobileBottomSheet {
         dlg.requestWindowFeature(Window.FEATURE_NO_TITLE);
         configureSheetWindow(a, dlg, false);
 
-        final FrameLayout backdrop = new FrameLayout(a);
+        final float sheetDensity =
+                a.getResources() != null && a.getResources().getDisplayMetrics() != null
+                        ? Math.max(1f, a.getResources().getDisplayMetrics().density)
+                        : 1f;
+
+        // Match the current window, not the display at the time this sheet was opened.
+        final FrameLayout backdrop =
+                new FrameLayout(a) {
+                    @Override
+                    protected void onMeasure(int w, int h) {
+                        if (getChildCount() > 0
+                                && MeasureSpec.getMode(w) != MeasureSpec.UNSPECIFIED) {
+                            int usable =
+                                    MeasureSpec.getSize(w) - getPaddingLeft() - getPaddingRight();
+                            boolean wide =
+                                    shouldUseCenteredSheetCard(
+                                            MeasureSpec.getSize(w),
+                                            MeasureSpec.getSize(h),
+                                            sheetDensity);
+                            ViewGroup.LayoutParams lp = getChildAt(0).getLayoutParams();
+                            lp.width =
+                                    wide
+                                            ? boundedWidth(usable, a.dp(48), a.dp(520))
+                                            : LayoutParams.MATCH_PARENT;
+                        }
+                        super.onMeasure(w, h);
+                    }
+                };
         backdrop.setTag(DRAWER_TAG);
         backdrop.setBackgroundColor(p.scrimBackdrop);
         backdrop.setOnClickListener(v -> dlg.dismissByUser());
 
         boolean portrait = a.isPortrait();
-        int dmW = a.getResources().getDisplayMetrics().widthPixels;
-        int winW =
-                a.windowWidth() > 0 && dmW > 0
-                        ? Math.min(a.windowWidth(), dmW)
-                        : Math.max(a.windowWidth(), dmW);
+        int winW = a.windowWidth();
         int winH = a.windowHeight();
-        int sheetWidth =
-                portrait
-                        ? ViewGroup.LayoutParams.MATCH_PARENT
-                        : Math.min(Math.max(a.dp(300), winW - a.dp(48)), a.dp(520));
+        boolean centeredCard = shouldUseCenteredSheetCard(winW, winH, sheetDensity);
         int navInset = a.navigationBarHeight();
         int maxH = computeSafeSheetMaxHeightPx(winH, a.statusBarHeight(), navInset);
 
@@ -206,15 +242,19 @@ final class MobileBottomSheet {
         sheet.setTag(DRAWER_TAG);
         sheet.setOrientation(LinearLayout.VERTICAL);
         sheet.setClickable(true);
-        sheet.setPadding(a.dp(18), a.dp(10), a.dp(18), portrait ? navInset + a.dp(16) : a.dp(16));
+        sheet.setPadding(
+                a.dp(18),
+                a.dp(10),
+                a.dp(18),
+                centeredCard ? a.dp(16) : (portrait ? navInset + a.dp(16) : a.dp(16)));
 
         GradientDrawable sheetBg = new GradientDrawable();
         sheetBg.setColor(p.bgSheet);
         float r = a.dp(24);
-        if (portrait) {
-            sheetBg.setCornerRadii(new float[] {r, r, r, r, 0f, 0f, 0f, 0f});
-        } else {
+        if (centeredCard) {
             sheetBg.setCornerRadius(r);
+        } else {
+            sheetBg.setCornerRadii(new float[] {r, r, r, r, 0f, 0f, 0f, 0f});
         }
         sheet.setBackground(sheetBg);
         UiCompat.setElevation(sheet, a.dp(16));
@@ -234,7 +274,21 @@ final class MobileBottomSheet {
         TextView subtitleView = null;
         TextView actionBtn = null;
         if (hasTitle || hasSub || hasAction || onAction != null) {
-            LinearLayout header = a.row();
+            LinearLayout header =
+                    new LinearLayout(a) {
+                        @Override
+                        protected void onMeasure(int w, int h) {
+                            // Preserve space for the close affordance and title even with long
+                            // actions.
+                            if (getChildCount() == 3
+                                    && MeasureSpec.getMode(w) != MeasureSpec.UNSPECIFIED) {
+                                TextView action = (TextView) getChildAt(1);
+                                int cap = Math.max(1, (MeasureSpec.getSize(w) - a.dp(38)) / 2);
+                                if (action.getMaxWidth() != cap) action.setMaxWidth(cap);
+                            }
+                            super.onMeasure(w, h);
+                        }
+                    };
             header.setGravity(Gravity.CENTER_VERTICAL);
 
             LinearLayout titleCol = a.vertical();
@@ -258,6 +312,8 @@ final class MobileBottomSheet {
                 actionBtn.setTypeface(null, Typeface.BOLD);
                 actionBtn.setGravity(Gravity.CENTER);
                 actionBtn.setPadding(a.dp(10), a.dp(6), a.dp(10), a.dp(6));
+                actionBtn.setMaxLines(2);
+                actionBtn.setEllipsize(TextUtils.TruncateAt.END);
                 actionBtn.setVisibility(hasAction ? View.VISIBLE : View.GONE);
                 MobileMotion.bindPress(actionBtn, 0.92f);
                 actionBtn.setOnClickListener(
@@ -284,14 +340,14 @@ final class MobileBottomSheet {
 
         FrameLayout.LayoutParams sheetLp =
                 new FrameLayout.LayoutParams(
-                        sheetWidth,
+                        ViewGroup.LayoutParams.MATCH_PARENT,
                         ViewGroup.LayoutParams.WRAP_CONTENT,
                         Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
-        if (!portrait) {
-            sheetLp.bottomMargin = navInset + a.dp(12);
+        if (centeredCard) {
+            sheetLp.bottomMargin = navInset + a.dp(16);
         }
         backdrop.addView(sheet, sheetLp);
-        bindImeInsets(a, backdrop, sheet, portrait, navInset, winH, a.statusBarHeight());
+        bindImeInsets(a, backdrop, sheet, !centeredCard, navInset, winH, a.statusBarHeight());
 
         dlg.setContentView(
                 backdrop,
@@ -644,7 +700,8 @@ final class MobileBottomSheet {
         }
         backdrop.addView(sheet, sheetLp);
         if (!sideMode) {
-            bindImeInsets(a, backdrop, sheet, true, a.navigationBarHeight(), winH, a.statusBarHeight());
+            bindImeInsets(
+                    a, backdrop, sheet, true, a.navigationBarHeight(), winH, a.statusBarHeight());
         }
 
         dlg.setContentView(
@@ -768,7 +825,11 @@ final class MobileBottomSheet {
                     if (lastIme[0] == ime && lastNav[0] == nav) return;
                     lastIme[0] = ime;
                     lastNav[0] = nav;
-                    backdrop.setPadding(0, 0, 0, ime);
+                    backdrop.setPadding(
+                            backdrop.getPaddingLeft(),
+                            backdrop.getPaddingTop(),
+                            backdrop.getPaddingRight(),
+                            ime);
                     int sheetBottom =
                             ime > 0
                                     ? baseBottomPad
@@ -776,16 +837,33 @@ final class MobileBottomSheet {
                     if (sheet.getPaddingBottom() != sheetBottom) {
                         sheet.setPadding(padL, padT, padR, sheetBottom);
                     }
-                    int availH = Math.max(a.dp(200), winH - ime);
+                    int liveHeight = backdrop.getHeight() > 0 ? backdrop.getHeight() : winH;
+                    int safeTop = Math.max(statusBarH, backdrop.getPaddingTop());
                     int cap =
                             ime > 0
-                                    ? Math.max(a.dp(180), availH - statusBarH - a.dp(16))
-                                    : computeSafeSheetMaxHeightPx(winH, statusBarH, nav);
+                                    ? Math.max(1, liveHeight - ime - safeTop - a.dp(16))
+                                    : computeSafeSheetMaxHeightPx(liveHeight, safeTop, nav);
                     sheet.setMaxHeightPx(cap);
                 };
 
+        backdrop.addOnLayoutChangeListener(
+                (view, l, t, r, b, oldL, oldT, oldR, oldB) -> {
+                    if (lastIme[0] < 0 || b - t == oldB - oldT) return;
+                    int ime = lastIme[0];
+                    lastIme[0] = -1;
+                    applyInsets.apply(ime, lastNav[0]);
+                });
         backdrop.setOnApplyWindowInsetsListener(
                 (v, insets) -> {
+                    int left = insets.getSystemWindowInsetLeft();
+                    int right = insets.getSystemWindowInsetRight();
+                    int top = insets.getSystemWindowInsetTop();
+                    if (Build.VERSION.SDK_INT >= 28 && insets.getDisplayCutout() != null) {
+                        left = Math.max(left, insets.getDisplayCutout().getSafeInsetLeft());
+                        right = Math.max(right, insets.getDisplayCutout().getSafeInsetRight());
+                        top = Math.max(top, insets.getDisplayCutout().getSafeInsetTop());
+                    }
+                    backdrop.setPadding(left, top, right, backdrop.getPaddingBottom());
                     if (Build.VERSION.SDK_INT >= 30) {
                         int imeB = insets.getInsets(android.view.WindowInsets.Type.ime()).bottom;
                         int navB =

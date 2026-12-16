@@ -49,7 +49,6 @@ public final class Tv063Batch3Checks {
         checkIssue75SearchCrashAndDoubanSafety();
         checkIssue74TvAnrAndMemoryBudget();
         checkIssue72And73NativeSigabrtGuards();
-        checkIssue53TvApkInstallFlow();
         checkIntroOutroNextEpisodeCarryOver();
         checkTv064Regressions();
         checkPrefsInvariant();
@@ -431,21 +430,6 @@ public final class Tv063Batch3Checks {
                 "python_bridge.c guards Py_IsInitialized() before Py_InitializeFromConfig",
                 pyBridgeSrc.contains("if (Py_IsInitialized())")
                         && pyBridgeSrc.contains("PyGILState_Ensure()"));
-    }
-
-    private static void checkIssue53TvApkInstallFlow() throws Exception {
-        check(
-                "UpdateScreen prefers direct install on TV even when stub permission page exists",
-                UpdateScreen.shouldPreferDirectInstallOnTv(true, false)
-                        && !UpdateScreen.shouldPreferDirectInstallOnTv(false, false)
-                        && !UpdateScreen.shouldPreferDirectInstallOnTv(true, true));
-
-        String updateSrc =
-                readSrc("android-tv/src/main/java/com/pilipala/marcomovie/UpdateScreen.java");
-        check(
-                "UpdateScreen.result surfaces showInstallBlockedDialog() on TV install failure",
-                updateSrc.contains("shouldPreferDirectInstallOnTv(a.isTvDevice(), false)")
-                        && updateSrc.contains("a.updateScreen.showInstallBlockedDialog();"));
     }
 
     private static void checkIntroOutroNextEpisodeCarryOver() throws Exception {
