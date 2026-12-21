@@ -77,6 +77,17 @@ public final class SystemPlayer extends MoviePlayer {
                             (player, percent) -> {
                                 if (!released && player == nativePlayer) bufferedPercent = percent;
                             });
+                    nativePlayer.setOnInfoListener(
+                            (player, what, extra) -> {
+                                if (released || player != nativePlayer) return false;
+                                if (what == MediaPlayer.MEDIA_INFO_BUFFERING_START) {
+                                    notifyBufferingChanged(true);
+                                } else if (what == MediaPlayer.MEDIA_INFO_BUFFERING_END
+                                        || what == MediaPlayer.MEDIA_INFO_VIDEO_RENDERING_START) {
+                                    notifyBufferingChanged(false);
+                                }
+                                return false;
+                            });
                     nativePlayer.setOnSeekCompleteListener(
                             player -> {
                                 if (!released && prepared)
@@ -86,6 +97,7 @@ public final class SystemPlayer extends MoviePlayer {
                             player -> {
                                 if (released) return;
                                 prepared = true;
+                                notifyBufferingChanged(false);
                                 if (preparedListener != null)
                                     preparedListener.onPrepared(SystemPlayer.this);
                                 JSONArray tracks = options.optJSONArray("subtitles");
@@ -108,7 +120,9 @@ public final class SystemPlayer extends MoviePlayer {
                             });
                     nativePlayer.setOnCompletionListener(
                             player -> {
-                                if (!released && completionListener != null)
+                                if (released) return;
+                                notifyBufferingChanged(false);
+                                if (completionListener != null)
                                     completionListener.onCompletion(SystemPlayer.this);
                             });
                     nativePlayer.setOnVideoSizeChangedListener(
@@ -123,6 +137,7 @@ public final class SystemPlayer extends MoviePlayer {
                             (player, what, extra) -> {
                                 if (released) return true;
                                 prepared = false;
+                                notifyBufferingChanged(false);
                                 lastError = "SYSTEM_" + what + "_" + extra;
                                 return errorListener == null
                                         || errorListener.onError(SystemPlayer.this, what, extra);
@@ -503,17 +518,6 @@ public final class SystemPlayer extends MoviePlayer {
             }
         } catch (Throwable ignored) {
         }
-        String meta = combinedMetadataLower();
-        if (meta.contains("dolby vision")
-                || meta.contains("dolby.vision")
-                || meta.contains("dovi")
-                || meta.contains("杜比视界")
-                || meta.contains("dv.")) {
-            return "DOLBY VISION";
-        }
-        if (meta.contains("hdr10+") || meta.contains("hdr10plus")) return "HDR10+";
-        if (meta.contains("hdr")) return "HDR10";
-        if (meta.contains("hlg")) return "HLG HDR";
         return codecLabel;
     }
 
@@ -602,7 +606,138 @@ public final class SystemPlayer extends MoviePlayer {
 
     @Override
     public JSONObject decoderDiagnostics() {
-        return new JSONObject();
+        return onMain(
+                () -> {
+                    JSONObject info = new JSONObject();
+                    try {
+                        info.put("engine", "system");
+                        info.put("playing", prepared && !released && nativePlayer != null && nativePlayer.isPlaying());
+                        info.put("playback_speed", speed);
+                        info.put("width", width);
+                        info.put("height", height);
+                        info.put("display_width", width);
+                        info.put("display_height", height);
+                        info.put("buffered_pct", bufferedPercent);
+                        info.put("media_uri", mediaUri != null ? mediaUri.toString() : "");
+                        if (prepared && !released && nativePlayer != null) {
+                            int pos = Math.max(0, nativePlayer.getCurrentPosition());
+                            int dur = Math.max(0, nativePlayer.getDuration());
+                            info.put("position_ms", pos).put("duration_ms", dur);
+                            if (dur > 0 && bufferedPercent >= 0) {
+                                long bufEnd = (long) (dur * (bufferedPercent / 100.0));
+                                info.put("buffered_ms", Math.max(0L, bufEnd - pos));
+                            }
+                            if (mediaUri != null && "file".equalsIgnoreCase(mediaUri.getScheme())) {
+                                String path = mediaUri.getPath();
+                                if (path != null && !path.isEmpty()) {
+                                    java.io.File f = new java.io.File(path);
+                                    if (f.isFile()) info.put("file_size_bytes", f.length());
+                                }
+                            }
+                            MediaPlayer.TrackInfo[] tracks = nativePlayer.getTrackInfo();
+                            int vSel =
+                                    nativePlayer.getSelectedTrack(
+                                            MediaPlayer.TrackInfo.MEDIA_TRACK_TYPE_VIDEO);
+                            int aSel =
+                                    nativePlayer.getSelectedTrack(
+                                            MediaPlayer.TrackInfo.MEDIA_TRACK_TYPE_AUDIO);
+                            MediaPlayer.TrackInfo vTrack =
+                                    (tracks != null && vSel >= 0 && vSel < tracks.length)
+                                            ? tracks[vSel]
+                                            : null;
+                            MediaPlayer.TrackInfo aTrack =
+                                    (tracks != null && aSel >= 0 && aSel < tracks.length)
+                                            ? tracks[aSel]
+                                            : null;
+                            if (tracks != null) {
+                                for (MediaPlayer.TrackInfo t : tracks) {
+                                    if (t == null) continue;
+                                    if (vTrack == null
+                                            && t.getTrackType()
+                                                    == MediaPlayer.TrackInfo.MEDIA_TRACK_TYPE_VIDEO)
+                                        vTrack = t;
+                                    if (aTrack == null
+                                            && t.getTrackType()
+                                                    == MediaPlayer.TrackInfo.MEDIA_TRACK_TYPE_AUDIO)
+                                        aTrack = t;
+                                }
+                            }
+                            if (vTrack != null && vTrack.getFormat() != null) {
+                                MediaFormat vf = vTrack.getFormat();
+                                String vm = vf.getString(MediaFormat.KEY_MIME);
+                                if (vm != null) info.put("video_mime", vm);
+                                try {
+                                    if (vf.containsKey(MediaFormat.KEY_FRAME_RATE)) {
+                                        info.put(
+                                                "frame_rate",
+                                                vf.getInteger(MediaFormat.KEY_FRAME_RATE));
+                                    }
+                                } catch (Throwable ignored) {
+                                    try {
+                                        info.put(
+                                                "frame_rate",
+                                                vf.getFloat(MediaFormat.KEY_FRAME_RATE));
+                                    } catch (Throwable ignored2) {
+                                    }
+                                }
+                                try {
+                                    if (vf.containsKey(MediaFormat.KEY_BIT_RATE)) {
+                                        info.put(
+                                                "video_bitrate",
+                                                vf.getInteger(MediaFormat.KEY_BIT_RATE));
+                                    }
+                                } catch (Throwable ignored) {
+                                }
+                                if (android.os.Build.VERSION.SDK_INT >= 24) {
+                                    try {
+                                        if (vf.containsKey(MediaFormat.KEY_COLOR_STANDARD))
+                                            info.put(
+                                                    "color_space",
+                                                    vf.getInteger(MediaFormat.KEY_COLOR_STANDARD));
+                                        if (vf.containsKey(MediaFormat.KEY_COLOR_TRANSFER)) {
+                                            int tr = vf.getInteger(MediaFormat.KEY_COLOR_TRANSFER);
+                                            info.put("color_transfer", tr);
+                                            info.put(
+                                                    "hdr",
+                                                    tr == MediaFormat.COLOR_TRANSFER_ST2084
+                                                            || tr == MediaFormat.COLOR_TRANSFER_HLG);
+                                        }
+                                        if (vf.containsKey(MediaFormat.KEY_COLOR_RANGE))
+                                            info.put(
+                                                    "color_range",
+                                                    vf.getInteger(MediaFormat.KEY_COLOR_RANGE));
+                                    } catch (Throwable ignored) {
+                                    }
+                                }
+                            }
+                            if (aTrack != null && aTrack.getFormat() != null) {
+                                MediaFormat af = aTrack.getFormat();
+                                String am = af.getString(MediaFormat.KEY_MIME);
+                                if (am != null) info.put("audio_mime", am);
+                                try {
+                                    if (af.containsKey(MediaFormat.KEY_CHANNEL_COUNT))
+                                        info.put(
+                                                "channels",
+                                                af.getInteger(MediaFormat.KEY_CHANNEL_COUNT));
+                                    if (af.containsKey(MediaFormat.KEY_SAMPLE_RATE))
+                                        info.put(
+                                                "sample_rate",
+                                                af.getInteger(MediaFormat.KEY_SAMPLE_RATE));
+                                    if (af.containsKey(MediaFormat.KEY_BIT_RATE))
+                                        info.put(
+                                                "audio_bitrate",
+                                                af.getInteger(MediaFormat.KEY_BIT_RATE));
+                                } catch (Throwable ignored) {
+                                }
+                                if (aTrack.getLanguage() != null) {
+                                    info.put("audio_language", aTrack.getLanguage());
+                                }
+                            }
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                    return info;
+                });
     }
 
     @Override
@@ -838,103 +973,114 @@ public final class SystemPlayer extends MoviePlayer {
                 });
         final String safeName = name == null ? "" : name.trim();
         final long mountTicket = subtitleMountGen.incrementAndGet();
-        Thread load =
-                new Thread(
-                        () -> {
-                            File file = null;
-                            boolean posted = false;
-                            try {
-                                file =
-                                        File.createTempFile(
-                                                "movie-subtitle-", ".srt", context.getCacheDir());
-                                try (InputStream in = subtitleInput(uri);
-                                        OutputStream out = new FileOutputStream(file)) {
-                                    byte[] buffer = new byte[8192];
-                                    int total = 0, n;
-                                    while ((n = in.read(buffer)) != -1) {
-                                        if (released || subtitleMountGen.get() != mountTicket)
-                                            throw new InterruptedIOException(
-                                                    "Subtitle load cancelled");
-                                        total += n;
-                                        if (total > AiAssistantService.MAX_DISK_CACHE_BYTES)
-                                            throw new IOException("字幕文件超过4MiB");
-                                        out.write(buffer, 0, n);
-                                    }
-                                }
-                                final File ready = file;
-                                posted =
-                                        main.post(
-                                                () -> {
-                                                    if (released
-                                                            || !prepared
-                                                            || subtitleMountGen.get()
-                                                                    != mountTicket) {
-                                                        ready.delete();
-                                                        return;
-                                                    }
-                                                    try {
-                                                        if (replacePriorAiTrack
-                                                                && activeAiTrackIndex >= 0) {
-                                                            replacedExternalTracks.add(
-                                                                    activeAiTrackIndex);
-                                                            try {
-                                                                nativePlayer.deselectTrack(
-                                                                        activeAiTrackIndex);
-                                                            } catch (Exception ignored) {
-                                                            }
-                                                        }
-                                                        int before =
-                                                                nativePlayer.getTrackInfo().length;
-                                                        nativePlayer.addTimedTextSource(
-                                                                ready.getAbsolutePath(),
-                                                                MediaPlayer
-                                                                        .MEDIA_MIMETYPE_TEXT_SUBRIP);
-                                                        captionFiles.add(ready);
-                                                        MediaPlayer.TrackInfo[] tracks =
-                                                                nativePlayer.getTrackInfo();
-                                                        boolean selectedNew = false;
-                                                        for (int i = before; i < tracks.length; i++)
-                                                            if (tracks[i].getTrackType()
-                                                                    == MediaPlayer.TrackInfo
-                                                                            .MEDIA_TRACK_TYPE_TIMEDTEXT) {
-                                                                externalTracks.add(i);
-                                                                if (!safeName.isEmpty()) {
-                                                                    externalTrackLabels.put(
-                                                                            i, safeName);
-                                                                }
-                                                                if (replacePriorAiTrack) {
-                                                                    activeAiTrackIndex = i;
-                                                                }
-                                                                nativePlayer.selectTrack(i);
-                                                                selectedNew = true;
-                                                                break;
-                                                            }
-                                                        if (selectedNew && onMounted != null) {
-                                                            onMounted.run();
-                                                        }
-                                                    } catch (Exception unsupported) {
-                                                        ready.delete();
-                                                        lastError =
-                                                                "外挂SRT字幕加载失败："
-                                                                        + unsupported
-                                                                                .getClass()
-                                                                                .getSimpleName();
-                                                        AppLog.w(
-                                                                "SystemPlayer",
-                                                                "addTimedTextSource failed",
-                                                                unsupported);
-                                                    }
-                                                });
-                            } catch (Exception error) {
-                                lastError = "外挂SRT字幕读取失败：" + error.getClass().getSimpleName();
-                                AppLog.w("SystemPlayer", "subtitle load failed", error);
-                            } finally {
-                                if (!posted && file != null) file.delete();
+        SUBTITLE_EXECUTOR.execute(
+                () -> {
+                    File file = null;
+                    boolean posted = false;
+                    try {
+                        file =
+                                File.createTempFile(
+                                        "movie-subtitle-", ".srt", context.getCacheDir());
+                        try (InputStream in = subtitleInput(uri);
+                                OutputStream out = new FileOutputStream(file)) {
+                            byte[] buffer = new byte[8192];
+                            int total = 0, n;
+                            while ((n = in.read(buffer)) != -1) {
+                                if (released || subtitleMountGen.get() != mountTicket)
+                                    throw new InterruptedIOException("Subtitle load cancelled");
+                                total += n;
+                                if (total > 9 * 1024 * 1024) throw new IOException("字幕文件超过9MiB");
+                                out.write(buffer, 0, n);
                             }
-                        },
-                        "system-subtitle-load");
-        load.setDaemon(true);
-        load.start();
+                        }
+                        final File ready = file;
+                        posted =
+                                main.post(
+                                        () -> {
+                                            if (released
+                                                    || !prepared
+                                                    || subtitleMountGen.get() != mountTicket) {
+                                                ready.delete();
+                                                return;
+                                            }
+                                            try {
+                                                if (replacePriorAiTrack && activeAiTrackIndex >= 0) {
+                                                    replacedExternalTracks.add(activeAiTrackIndex);
+                                                    try {
+                                                        nativePlayer.deselectTrack(
+                                                                activeAiTrackIndex);
+                                                    } catch (Exception ignored) {
+                                                    }
+                                                }
+                                                int before = nativePlayer.getTrackInfo().length;
+                                                nativePlayer.addTimedTextSource(
+                                                        ready.getAbsolutePath(),
+                                                        MediaPlayer.MEDIA_MIMETYPE_TEXT_SUBRIP);
+                                                captionFiles.add(ready);
+                                                MediaPlayer.TrackInfo[] tracks =
+                                                        nativePlayer.getTrackInfo();
+                                                boolean selectedNew = false;
+                                                for (int i = before; i < tracks.length; i++)
+                                                    if (tracks[i].getTrackType()
+                                                            == MediaPlayer.TrackInfo
+                                                                    .MEDIA_TRACK_TYPE_TIMEDTEXT) {
+                                                        externalTracks.add(i);
+                                                        if (!safeName.isEmpty()) {
+                                                            externalTrackLabels.put(i, safeName);
+                                                        }
+                                                        if (replacePriorAiTrack) {
+                                                            activeAiTrackIndex = i;
+                                                        }
+                                                        nativePlayer.selectTrack(i);
+                                                        selectedNew = true;
+                                                        break;
+                                                    }
+                                                if (selectedNew && onMounted != null) {
+                                                    onMounted.run();
+                                                }
+                                            } catch (Exception unsupported) {
+                                                ready.delete();
+                                                lastError =
+                                                        "外挂SRT字幕加载失败："
+                                                                + unsupported
+                                                                        .getClass()
+                                                                        .getSimpleName();
+                                                AppLog.w(
+                                                        "SystemPlayer",
+                                                        "addTimedTextSource failed",
+                                                        unsupported);
+                                            }
+                                        });
+                    } catch (Exception error) {
+                        lastError = "外挂SRT字幕读取失败：" + error.getClass().getSimpleName();
+                        AppLog.w("SystemPlayer", "subtitle load failed", error);
+                    } finally {
+                        if (!posted && file != null) file.delete();
+                    }
+                });
+    }
+
+    private static final java.util.concurrent.ThreadPoolExecutor SUBTITLE_EXECUTOR =
+            createBoundedDaemonPool("system-subtitle-load", 2);
+    private static final java.util.concurrent.ThreadPoolExecutor RELEASE_EXECUTOR =
+            createBoundedDaemonPool("sys-player-release", 2);
+
+    private static java.util.concurrent.ThreadPoolExecutor createBoundedDaemonPool(
+            final String name, int maxThreads) {
+        java.util.concurrent.ThreadPoolExecutor exec =
+                new java.util.concurrent.ThreadPoolExecutor(
+                        maxThreads,
+                        maxThreads,
+                        30L,
+                        TimeUnit.SECONDS,
+                        new java.util.concurrent.LinkedBlockingQueue<Runnable>(),
+                        r -> {
+                            Thread t = new Thread(r, name);
+                            t.setDaemon(true);
+                            return t;
+                        });
+        exec.allowCoreThreadTimeOut(true);
+        return exec;
     }
 
     private InputStream subtitleInput(Uri uri) throws IOException {
@@ -955,52 +1101,56 @@ public final class SystemPlayer extends MoviePlayer {
                 request.put(item.getKey(), item.getValue());
         for (int i = 0; i < 6; i++) {
             HttpURLConnection connection = ProxyAddress.openHttpConnection(next);
-            connection.setConnectTimeout(10000);
-            connection.setReadTimeout(15000);
-            connection.setInstanceFollowRedirects(false);
-            for (Map.Entry<String, String> item : request.entrySet())
-                connection.setRequestProperty(item.getKey(), item.getValue());
-            int code = connection.getResponseCode();
-            if (code >= 300 && code < 400) {
-                String location = connection.getHeaderField("Location");
-                if (location == null) {
-                    connection.disconnect();
-                    throw new IOException("字幕重定向缺少地址");
-                }
-                URL redirected = new URL(next, location);
-                if (!redirected.getProtocol().equals("http")
-                        && !redirected.getProtocol().equals("https")) {
-                    connection.disconnect();
-                    throw new IOException("字幕重定向协议不受支持");
-                }
-                if (!next.getHost().equalsIgnoreCase(redirected.getHost())) {
-                    for (Iterator<String> it = request.keySet().iterator(); it.hasNext(); ) {
-                        String key = it.next();
-                        if (key.equalsIgnoreCase("Cookie")
-                                || key.equalsIgnoreCase("Authorization")) {
-                            it.remove();
+            boolean handedOff = false;
+            try {
+                connection.setConnectTimeout(10000);
+                connection.setReadTimeout(15000);
+                connection.setInstanceFollowRedirects(false);
+                for (Map.Entry<String, String> item : request.entrySet())
+                    connection.setRequestProperty(item.getKey(), item.getValue());
+                int code = connection.getResponseCode();
+                if (code >= 300 && code < 400) {
+                    String location = connection.getHeaderField("Location");
+                    if (location == null) {
+                        throw new IOException("字幕重定向缺少地址");
+                    }
+                    URL redirected = new URL(next, location);
+                    if (!redirected.getProtocol().equals("http")
+                            && !redirected.getProtocol().equals("https")) {
+                        throw new IOException("字幕重定向协议不受支持");
+                    }
+                    if (!next.getHost().equalsIgnoreCase(redirected.getHost())) {
+                        for (Iterator<String> it = request.keySet().iterator(); it.hasNext(); ) {
+                            String key = it.next();
+                            if (key.equalsIgnoreCase("Cookie")
+                                    || key.equalsIgnoreCase("Authorization")) {
+                                it.remove();
+                            }
                         }
                     }
+                    next = redirected;
+                    continue;
                 }
-                connection.disconnect();
-                next = redirected;
-                continue;
-            }
-            if (code < 200 || code >= 300) {
-                connection.disconnect();
-                throw new IOException("字幕返回HTTP " + code);
-            }
-            InputStream in = connection.getInputStream();
-            return new FilterInputStream(in) {
-                @Override
-                public void close() throws IOException {
-                    try {
-                        super.close();
-                    } finally {
-                        connection.disconnect();
+                if (code < 200 || code >= 300) {
+                    throw new IOException("字幕返回HTTP " + code);
+                }
+                InputStream in = connection.getInputStream();
+                handedOff = true;
+                return new FilterInputStream(in) {
+                    @Override
+                    public void close() throws IOException {
+                        try {
+                            super.close();
+                        } finally {
+                            connection.disconnect();
+                        }
                     }
+                };
+            } finally {
+                if (!handedOff) {
+                    connection.disconnect();
                 }
-            };
+            }
         }
         throw new IOException("字幕重定向次数过多");
     }
@@ -1073,7 +1223,6 @@ public final class SystemPlayer extends MoviePlayer {
                     captionFiles.clear();
                     if (audio != null && focusHeld) audio.abandonAudioFocus(focusChange);
                     focusHeld = false;
-                    main.removeCallbacksAndMessages(null);
                     caption("");
                     if (doomed != null) {
                         try {
@@ -1088,23 +1237,19 @@ public final class SystemPlayer extends MoviePlayer {
                         }
                         // Issue #291: Offload blocking MediaPlayer.release() binder IPC off main
                         // thread so mediaserver stalls cannot trigger a 5s Input Dispatching ANR.
-                        Thread releaser =
-                                new Thread(
-                                        () -> {
-                                            try {
-                                                doomed.release();
-                                            } catch (Throwable ignored) {
-                                            }
-                                            for (File file : doomedCaptions) {
-                                                try {
-                                                    file.delete();
-                                                } catch (Throwable ignored) {
-                                                }
-                                            }
-                                        },
-                                        "sys-player-release");
-                        releaser.setDaemon(true);
-                        releaser.start();
+                        RELEASE_EXECUTOR.execute(
+                                () -> {
+                                    try {
+                                        doomed.release();
+                                    } catch (Throwable ignored) {
+                                    }
+                                    for (File file : doomedCaptions) {
+                                        try {
+                                            file.delete();
+                                        } catch (Throwable ignored) {
+                                        }
+                                    }
+                                });
                     }
                     return null;
                 });

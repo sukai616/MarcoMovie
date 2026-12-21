@@ -60,8 +60,8 @@ import java.util.regex.Pattern;
 final class BlurayIsoProxy implements Closeable {
     static final int SECTOR_SIZE = 2048;
     static final int MOUNT_BLOCK_SIZE = 256 * 1024;
-    static final int MAX_CACHED_MOUNT_BLOCKS = 16;
-    static final long DEFAULT_MOUNT_TIMEOUT_MS = 12_000L;
+    static final int MAX_CACHED_MOUNT_BLOCKS = 64;
+    static final long DEFAULT_MOUNT_TIMEOUT_MS = 25_000L;
     private static final int STREAM_COPY_BUFFER_BYTES = 64 * 1024;
     private static final int MAX_CONCURRENT_REQUESTS = 16;
     private static final int MAX_REDIRECTS = 8;
@@ -75,13 +75,22 @@ final class BlurayIsoProxy implements Closeable {
                                     "cookie",
                                     "cookie2",
                                     "x-api-key",
+                                    "x-auth-token",
                                     "x-emby-token",
+                                    "x-mediabrowser-token",
                                     "x-plex-token")));
 
     private static final Pattern CONTENT_RANGE_TOTAL_PATTERN =
             Pattern.compile("^bytes\\s+\\d+-\\d+/(\\d+)$", Pattern.CASE_INSENSITIVE);
+    private static final Pattern CONTENT_RANGE_DETAIL_PATTERN =
+            Pattern.compile("^bytes\\s+(\\d+)-(\\d+)/(\\d+|\\*)$", Pattern.CASE_INSENSITIVE);
     private static final Pattern DVD_VOB_PATTERN =
             Pattern.compile("^VTS_(\\d{2})_([1-9])\\.VOB$", Pattern.CASE_INSENSITIVE);
+    private static final String QUARK_DEFAULT_UA =
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
+                    + "quark-cloud-drive/3.14.2 Chrome/112.0.5615.165 Electron/24.1.3.8 "
+                    + "Safari/537.36 Channel/pckk_other_ch";
+    private static final long MAX_HTTP_200_SKIP_BYTES = 2L * 1024L * 1024L;
 
     static final class BlurayIsoException extends IOException {
         final String code;
@@ -239,8 +248,14 @@ final class BlurayIsoProxy implements Closeable {
             if (closed || isoOffset < 0L || length <= 0L) return;
             try (RandomAccessFile local = new RandomAccessFile(file, "r")) {
                 long total = local.length();
-                if (isoOffset >= total) return;
-                long remaining = Math.min(length, total - isoOffset);
+                if (isoOffset >= total) {
+                    throw new EOFException(
+                            "ISO local stream offset past EOF: offset="
+                                    + isoOffset
+                                    + " total="
+                                    + total);
+                }
+                long remaining = length;
                 local.seek(isoOffset);
                 byte[] buf = new byte[STREAM_COPY_BUFFER_BYTES];
                 while (remaining > 0L && !closed && !cancelled.get()) {
@@ -249,6 +264,9 @@ final class BlurayIsoProxy implements Closeable {
                     if (n < 0) break;
                     out.write(buf, 0, n);
                     remaining -= n;
+                }
+                if (remaining > 0L && !closed && !cancelled.get()) {
+                    throw new EOFException("ISO local stream truncated: remaining=" + remaining);
                 }
             }
         }
@@ -267,10 +285,22 @@ final class BlurayIsoProxy implements Closeable {
     }
 
     static final class HttpRangeIsoReader implements IsoRangeReader {
+        private static final class CachedRedirect {
+            final URI uri;
+            final boolean crossedOrigin;
+            final boolean leftVendorCloud;
+
+            CachedRedirect(URI uri, boolean crossedOrigin, boolean leftVendorCloud) {
+                this.uri = uri;
+                this.crossedOrigin = crossedOrigin;
+                this.leftVendorCloud = leftVendorCloud;
+            }
+        }
+
         private final URI initialUri;
         private final Map<String, String> headers;
         private final boolean allowPrivateOrigin;
-        private volatile URI resolvedUri;
+        private volatile CachedRedirect resolvedRedirect;
         private volatile long totalLength = -1L;
         private volatile boolean closed;
 
@@ -297,30 +327,141 @@ final class BlurayIsoProxy implements Closeable {
             return pa == pb;
         }
 
-        private static boolean isPrivateOrLoopbackHost(String host) {
+        static boolean isPrivateOrLoopbackHost(String host) {
             if (host == null || host.trim().isEmpty()) return false;
             String h = host.trim().toLowerCase(Locale.ROOT);
-            if (ProxyAddress.isLoopbackHost(h) || "localhost".equals(h)) return true;
-            if (h.startsWith("10.")
-                    || h.startsWith("192.168.")
-                    || h.startsWith("169.254.")
-                    || h.startsWith("127.")) {
+            while (h.endsWith(".")) {
+                h = h.substring(0, h.length() - 1);
+            }
+            if (h.startsWith("[") && h.endsWith("]") && h.length() >= 2) {
+                h = h.substring(1, h.length() - 1);
+            }
+            int zoneIdx = h.indexOf('%');
+            if (zoneIdx > 0) {
+                h = h.substring(0, zoneIdx);
+            }
+            if (h.isEmpty()) return false;
+            if (ProxyAddress.isLoopbackHost(h)
+                    || "localhost".equals(h)
+                    || h.endsWith(".localhost")
+                    || "0.0.0.0".equals(h)) {
                 return true;
             }
-            if (h.startsWith("172.")) {
-                String[] parts = h.split("\\.");
-                if (parts.length >= 2) {
-                    try {
-                        int second = Integer.parseInt(parts[1]);
-                        if (second >= 16 && second <= 31) return true;
-                    } catch (NumberFormatException ignored) {
+            if (h.indexOf(':') >= 0) {
+                // Literal IPv6 address (never triggers DNS when restricted to hex/colon/dot).
+                for (int i = 0; i < h.length(); i++) {
+                    char c = h.charAt(i);
+                    boolean ok =
+                            (c >= '0' && c <= '9')
+                                    || (c >= 'a' && c <= 'f')
+                                    || c == ':'
+                                    || c == '.';
+                    if (!ok) return true;
+                }
+                try {
+                    InetAddress addr = InetAddress.getByName(h);
+                    return isPrivateOrLoopbackAddress(addr);
+                } catch (Exception ignored) {
+                    return true;
+                }
+            }
+            // Check IPv4 / non-canonical numeric/octal/hex IP literals without DNS lookups.
+            String[] parts = h.split("\\.", -1);
+            boolean allNumericOrHex = parts.length >= 1;
+            for (String p : parts) {
+                if (p.isEmpty()) {
+                    allNumericOrHex = false;
+                    break;
+                }
+                boolean hex = p.startsWith("0x");
+                int start = hex ? 2 : 0;
+                if (start >= p.length()) {
+                    allNumericOrHex = false;
+                    break;
+                }
+                for (int i = start; i < p.length(); i++) {
+                    char c = p.charAt(i);
+                    boolean ok =
+                            (c >= '0' && c <= '9')
+                                    || (hex && c >= 'a' && c <= 'f');
+                    if (!ok) {
+                        allNumericOrHex = false;
+                        break;
                     }
+                }
+                if (!allNumericOrHex) break;
+            }
+            if (allNumericOrHex) {
+                if (parts.length != 4) {
+                    // Reject shorthand IPv4 / integer IP literals (e.g. 127.1, 2130706433, 0x7f000001).
+                    return true;
+                }
+                int[] octets = new int[4];
+                for (int i = 0; i < 4; i++) {
+                    String p = parts[i];
+                    if (p.startsWith("0x") || (p.length() > 1 && p.startsWith("0"))) {
+                        // Treat octal/hex IPv4 literals as non-public to prevent SSRF bypasses.
+                        return true;
+                    }
+                    try {
+                        int v = Integer.parseInt(p);
+                        if (v < 0 || v > 255) return true;
+                        octets[i] = v;
+                    } catch (NumberFormatException ignored) {
+                        return true;
+                    }
+                }
+                return isPrivateOrLoopbackIpv4(octets[0], octets[1]);
+            }
+            return false;
+        }
+
+        private static boolean isPrivateOrLoopbackIpv4(int b0, int b1) {
+            if (b0 == 0 || b0 == 10 || b0 == 127) return true;
+            if (b0 == 169 && b1 == 254) return true;
+            if (b0 == 172 && b1 >= 16 && b1 <= 31) return true;
+            if (b0 == 192 && b1 == 168) return true;
+            if (b0 == 100 && b1 >= 64 && b1 <= 127) return true; // RFC 6598 CGNAT
+            return b0 >= 224; // Multicast / reserved
+        }
+
+        private static boolean isPrivateOrLoopbackAddress(InetAddress addr) {
+            if (addr == null) return true;
+            if (addr.isAnyLocalAddress()
+                    || addr.isLoopbackAddress()
+                    || addr.isLinkLocalAddress()
+                    || addr.isSiteLocalAddress()
+                    || addr.isMulticastAddress()) {
+                return true;
+            }
+            byte[] raw = addr.getAddress();
+            if (raw.length == 4) {
+                return isPrivateOrLoopbackIpv4(raw[0] & 0xFF, raw[1] & 0xFF);
+            }
+            if (raw.length == 16) {
+                int b0 = raw[0] & 0xFF;
+                int b1 = raw[1] & 0xFF;
+                // IPv6 ULA fc00::/7 or link-local fe80::/10
+                if ((b0 & 0xFE) == 0xFC) return true;
+                if (b0 == 0xFE && (b1 & 0xC0) == 0x80) return true;
+                // IPv4-mapped / IPv4-compatible / NAT64 embedded IPv4
+                boolean allZeroPrefix = true;
+                for (int i = 0; i < 10; i++) {
+                    if (raw[i] != 0) {
+                        allZeroPrefix = false;
+                        break;
+                    }
+                }
+                if (allZeroPrefix
+                        && (((raw[10] & 0xFF) == 0xFF && (raw[11] & 0xFF) == 0xFF)
+                                || (raw[10] == 0 && raw[11] == 0))) {
+                    return isPrivateOrLoopbackIpv4(raw[12] & 0xFF, raw[13] & 0xFF);
                 }
             }
             return false;
         }
 
-        private boolean isAllowedTarget(URI next) {
+        private boolean isAllowedTarget(URI current, URI next) {
             if (next == null) return false;
             String scheme =
                     next.getScheme() == null ? "" : next.getScheme().toLowerCase(Locale.ROOT);
@@ -328,22 +469,95 @@ final class BlurayIsoProxy implements Closeable {
             if (next.getHost() == null || next.getHost().isEmpty() || next.getUserInfo() != null) {
                 return false;
             }
-            if (sameOrigin(next, initialUri) || allowPrivateOrigin) return true;
-            return !isPrivateOrLoopbackHost(next.getHost());
+            if (!isPrivateOrLoopbackHost(next.getHost())) return true;
+            return allowPrivateOrigin
+                    && current != null
+                    && isPrivateOrLoopbackHost(current.getHost());
         }
 
-        private void applyHeaders(HttpURLConnection conn, URI target, String range) {
-            boolean sameOrigin = sameOrigin(target, initialUri);
-            boolean targetIsLoopback = ProxyAddress.isLoopbackHost(target.getHost());
+        private static boolean isBaiduHost(String host) {
+            return host != null
+                    && (host.endsWith(".baidu.com") || host.endsWith(".baidupcs.com"));
+        }
+
+        private static String filterScopedVendorCookie(String targetHost, String rawCookie) {
+            if (targetHost == null || rawCookie == null || rawCookie.trim().isEmpty()) return "";
+            boolean isQuark = targetHost.endsWith(".quark.cn");
+            boolean isUc = !isQuark && targetHost.endsWith(".uc.cn");
+            boolean isBaidu = !isQuark && !isUc && isBaiduHost(targetHost);
+            if (!isQuark && !isUc && !isBaidu) return "";
+            StringBuilder out = new StringBuilder();
+            for (String pair : rawCookie.split(";")) {
+                String trimmed = pair.trim();
+                int eq = trimmed.indexOf('=');
+                if (eq <= 0) continue;
+                String name = trimmed.substring(0, eq).trim();
+                String value = trimmed.substring(eq + 1).trim();
+                if (value.isEmpty()) continue;
+                boolean allowed;
+                if (isQuark) {
+                    allowed = "__pus".equalsIgnoreCase(name) || "__puus".equalsIgnoreCase(name);
+                } else if (isUc) {
+                    allowed =
+                            "__pus".equalsIgnoreCase(name)
+                                    || "__puus".equalsIgnoreCase(name)
+                                    || "__pugs".equalsIgnoreCase(name);
+                } else {
+                    allowed =
+                            "BDUSS".equalsIgnoreCase(name)
+                                    || "STOKEN".equalsIgnoreCase(name)
+                                    || "BAIDUID".equalsIgnoreCase(name);
+                }
+                if (!allowed) continue;
+                if (out.length() > 0) out.append("; ");
+                out.append(name).append('=').append(value);
+            }
+            return out.toString();
+        }
+
+        private boolean isVendorCloudHostForInitial(URI target) {
+            if (target == null) return false;
+            if (!"https".equalsIgnoreCase(target.getScheme()) || target.getUserInfo() != null) {
+                return false;
+            }
+            int port = target.getPort();
+            if (port != -1 && port != 443) return false;
             String targetHost =
                     target.getHost() == null ? "" : target.getHost().toLowerCase(Locale.ROOT);
             String initHost =
                     initialUri.getHost() == null
                             ? ""
                             : initialUri.getHost().toLowerCase(Locale.ROOT);
-            boolean sameQuarkRoot =
-                    initHost.endsWith(".quark.cn") && targetHost.endsWith(".quark.cn");
-            for (Map.Entry<String, String> entry : headers.entrySet()) {
+            return ((initHost.endsWith(".quark.cn") || allowPrivateOrigin)
+                            && targetHost.endsWith(".quark.cn"))
+                    || ((initHost.endsWith(".uc.cn") || allowPrivateOrigin)
+                            && targetHost.endsWith(".uc.cn"))
+                    || ((isBaiduHost(initHost) || allowPrivateOrigin)
+                            && isBaiduHost(targetHost));
+        }
+
+        private void applyHeaders(
+                HttpURLConnection conn,
+                URI target,
+                String range,
+                boolean forceQuarkUa,
+                boolean crossedOrigin,
+                boolean leftVendorCloud) {
+            boolean sameOrigin = !crossedOrigin && sameOrigin(target, initialUri);
+            boolean targetIsLoopback = ProxyAddress.isLoopbackHost(target.getHost());
+            String targetPath = target.getPath() == null ? "" : target.getPath();
+            boolean isCloudLeaseLoopback = targetIsLoopback && targetPath.startsWith("/cloud/");
+            String targetHost =
+                    target.getHost() == null ? "" : target.getHost().toLowerCase(Locale.ROOT);
+            boolean sameCloudRoot = !leftVendorCloud && isVendorCloudHostForInitial(target);
+            Map<String, String> sourceHeaders =
+                    targetIsLoopback
+                            ? ProxyAddress.sanitizeLoopbackHeaders(target.getHost(), headers)
+                            : headers;
+            boolean hasUa = false;
+            boolean hasReferer = false;
+            boolean hasOrigin = false;
+            for (Map.Entry<String, String> entry : sourceHeaders.entrySet()) {
                 String k = entry.getKey();
                 String v = entry.getValue();
                 if (k == null || v == null || k.isEmpty() || v.isEmpty()) continue;
@@ -355,16 +569,38 @@ final class BlurayIsoProxy implements Closeable {
                         || "connection".equals(lower)) {
                     continue;
                 }
+                if (forceQuarkUa && "user-agent".equals(lower)) {
+                    continue;
+                }
                 if (targetIsLoopback
-                        && ("cookie".equals(lower)
-                                || "authorization".equals(lower)
-                                || "proxy-authorization".equals(lower))) {
+                        && (isCloudLeaseLoopback || !sameOrigin)
+                        && ORIGIN_BOUND_HEADERS.contains(lower)) {
                     continue;
                 }
-                if (!sameOrigin && !sameQuarkRoot && ORIGIN_BOUND_HEADERS.contains(lower)) {
+                if (!sameOrigin && ORIGIN_BOUND_HEADERS.contains(lower)) {
+                    if (sameCloudRoot && "cookie".equals(lower)) {
+                        String scoped = filterScopedVendorCookie(targetHost, v);
+                        if (!scoped.isEmpty()) {
+                            conn.setRequestProperty(k, scoped);
+                        }
+                    }
                     continue;
                 }
+                if ("user-agent".equals(lower)) hasUa = true;
+                else if ("referer".equals(lower)) hasReferer = true;
+                else if ("origin".equals(lower)) hasOrigin = true;
                 conn.setRequestProperty(k, v);
+            }
+            if (!targetIsLoopback && targetHost.endsWith(".quark.cn")) {
+                if (forceQuarkUa || !hasUa) {
+                    conn.setRequestProperty("User-Agent", QUARK_DEFAULT_UA);
+                }
+                if (!hasReferer) {
+                    conn.setRequestProperty("Referer", "https://pan.quark.cn/");
+                }
+                if (!hasOrigin) {
+                    conn.setRequestProperty("Origin", "https://pan.quark.cn");
+                }
             }
             conn.setRequestProperty("Accept-Encoding", "identity");
             if (range != null && !range.isEmpty()) {
@@ -374,22 +610,84 @@ final class BlurayIsoProxy implements Closeable {
 
         private HttpURLConnection openRangeConnection(
                 String range, int connectTimeoutMs, int readTimeoutMs) throws IOException {
-            URI current = resolvedUri != null ? resolvedUri : initialUri;
+            CachedRedirect cached = resolvedRedirect;
+            boolean usedCachedRedirect = cached != null;
+            HttpURLConnection conn =
+                    openRangeConnectionFrom(
+                            usedCachedRedirect ? cached.uri : initialUri,
+                            usedCachedRedirect && cached.crossedOrigin,
+                            usedCachedRedirect && cached.leftVendorCloud,
+                            range,
+                            connectTimeoutMs,
+                            readTimeoutMs);
+            if (usedCachedRedirect) {
+                int status;
+                try {
+                    status = conn.getResponseCode();
+                } catch (Throwable e) {
+                    try {
+                        conn.disconnect();
+                    } catch (Throwable ignored) {
+                    }
+                    if (e instanceof IOException) throw (IOException) e;
+                    if (e instanceof RuntimeException) throw (RuntimeException) e;
+                    throw new IOException("Cached redirect probe failed", e);
+                }
+                if (status == 401 || status == 403 || status == 410 || status == 412) {
+                    conn.disconnect();
+                    resolvedRedirect = null;
+                    return openRangeConnectionFrom(
+                            initialUri, false, false, range, connectTimeoutMs, readTimeoutMs);
+                }
+            }
+            return conn;
+        }
+
+        private HttpURLConnection openRangeConnectionFrom(
+                URI startUri,
+                boolean initialCrossedOrigin,
+                boolean initialLeftVendorCloud,
+                String range,
+                int connectTimeoutMs,
+                int readTimeoutMs)
+                throws IOException {
+            URI current = startUri;
+            boolean crossedOrigin = initialCrossedOrigin;
+            boolean leftVendorCloud = initialLeftVendorCloud;
+            boolean forceQuarkUa = false;
+            boolean retriedQuark412 = false;
             for (int hop = 0; hop <= MAX_REDIRECTS; hop++) {
                 if (closed) throw new IOException("ISO reader closed");
+                if (!sameOrigin(current, initialUri)) {
+                    crossedOrigin = true;
+                    if (!isVendorCloudHostForInitial(current)) {
+                        leftVendorCloud = true;
+                    }
+                }
                 HttpURLConnection conn =
                         ProxyAddress.openHttpConnection(new URL(current.toString()));
                 conn.setInstanceFollowRedirects(false);
                 conn.setConnectTimeout(connectTimeoutMs);
                 conn.setReadTimeout(readTimeoutMs);
                 conn.setRequestMethod("GET");
-                applyHeaders(conn, current, range);
+                applyHeaders(
+                        conn, current, range, forceQuarkUa, crossedOrigin, leftVendorCloud);
                 int status;
                 try {
                     status = conn.getResponseCode();
                 } catch (IOException io) {
                     conn.disconnect();
                     throw io;
+                }
+                if (status == 412
+                        && !retriedQuark412
+                        && current.getHost() != null
+                        && current.getHost().toLowerCase(Locale.ROOT).endsWith(".quark.cn")) {
+                    conn.disconnect();
+                    retriedQuark412 = true;
+                    forceQuarkUa = true;
+                    hop--;
+                    continue;
                 }
                 if (status == 301
                         || status == 302
@@ -401,12 +699,24 @@ final class BlurayIsoProxy implements Closeable {
                     if (loc == null || loc.trim().isEmpty() || hop >= MAX_REDIRECTS) {
                         throw new IOException("ISO 重定向失败");
                     }
-                    URI next = current.resolve(loc.trim());
-                    if (!isAllowedTarget(next)) {
+                    URI next;
+                    try {
+                        String resolvedStr = new URL(current.toURL(), loc.trim()).toString();
+                        next = URI.create(ProxyAddress.normalizeMediaHttpUrl(resolvedStr));
+                    } catch (Exception badLoc) {
+                        throw new IOException("ISO 重定向地址无效", badLoc);
+                    }
+                    if (!isAllowedTarget(current, next)) {
                         throw new IOException("ISO 重定向目标不受信任");
                     }
+                    if (!sameOrigin(next, initialUri)) {
+                        crossedOrigin = true;
+                        if (!isVendorCloudHostForInitial(next)) {
+                            leftVendorCloud = true;
+                        }
+                    }
                     current = next;
-                    resolvedUri = next;
+                    resolvedRedirect = new CachedRedirect(next, crossedOrigin, leftVendorCloud);
                     continue;
                 }
                 return conn;
@@ -422,6 +732,23 @@ final class BlurayIsoProxy implements Closeable {
                 return Long.parseLong(m.group(1));
             } catch (NumberFormatException ignored) {
                 return -1L;
+            }
+        }
+
+        /** Parses {@code bytes start-end/total} -> {@code [start, end, totalOrNeg1]}, or null. */
+        static long[] parseContentRangeDetail(String cr) {
+            if (cr == null || cr.trim().isEmpty()) return null;
+            Matcher m = CONTENT_RANGE_DETAIL_PATTERN.matcher(cr.trim());
+            if (!m.matches()) return null;
+            try {
+                long start = Long.parseLong(m.group(1));
+                long end = Long.parseLong(m.group(2));
+                String totStr = m.group(3);
+                long tot = "*".equals(totStr) ? -1L : Long.parseLong(totStr);
+                if (end < start) return null;
+                return new long[] {start, end, tot};
+            } catch (NumberFormatException ignored) {
+                return null;
             }
         }
 
@@ -451,6 +778,16 @@ final class BlurayIsoProxy implements Closeable {
 
         @Override
         public byte[] readAt(long offset, int length) throws IOException {
+            return readAt(offset, length, 6000, 15000, 16);
+        }
+
+        byte[] readAt(
+                long offset,
+                int length,
+                int connectTimeoutMs,
+                int readTimeoutMs,
+                int maxSubReqs)
+                throws IOException {
             if (closed || offset < 0L || length <= 0) return new byte[0];
             if (totalLength >= 0L && offset >= totalLength) return new byte[0];
             long end =
@@ -459,30 +796,74 @@ final class BlurayIsoProxy implements Closeable {
                             : offset + length - 1L;
             int expected = (int) Math.max(0L, end - offset + 1L);
             if (expected <= 0) return new byte[0];
-            HttpURLConnection conn = openRangeConnection("bytes=" + offset + "-" + end, 5000, 9000);
-            try {
-                int status = conn.getResponseCode();
-                if (status == 416) return new byte[0];
-                if (status != 206 && status != 200) {
-                    throw new IOException("ISO Range HTTP " + status);
-                }
-                captureTotalLength(conn, status);
-                try (InputStream in = conn.getInputStream()) {
-                    if (status == 200 && offset > 0L) {
-                        skipFully(in, offset);
+            byte[] out = new byte[expected];
+            int got = 0;
+            int limit = Math.max(1, maxSubReqs);
+            for (int subReq = 0; subReq < limit && got < expected && !closed; subReq++) {
+                long reqStart = offset + got;
+                long reqEnd =
+                        totalLength > 0L
+                                ? Math.min(offset + expected - 1L, totalLength - 1L)
+                                : offset + expected - 1L;
+                if (reqEnd < reqStart) break;
+                int wantNow = (int) Math.min(expected - got, reqEnd - reqStart + 1L);
+                HttpURLConnection conn =
+                        openRangeConnection(
+                                "bytes=" + reqStart + "-" + reqEnd,
+                                connectTimeoutMs,
+                                readTimeoutMs);
+                try {
+                    int status = conn.getResponseCode();
+                    if (status == 416) break;
+                    if (status != 206 && status != 200) {
+                        throw new IOException("ISO Range HTTP " + status);
                     }
-                    byte[] out = new byte[expected];
-                    int got = 0;
-                    while (got < expected && !closed) {
-                        int n = in.read(out, got, expected - got);
-                        if (n < 0) break;
-                        got += n;
+                    if (status == 206) {
+                        long[] cr = parseContentRangeDetail(conn.getHeaderField("Content-Range"));
+                        if (cr != null && cr[0] != reqStart) {
+                            throw new IOException(
+                                    "ISO Range start mismatch: expected="
+                                            + reqStart
+                                            + " actual="
+                                            + cr[0]);
+                        }
+                    } else if (reqStart > MAX_HTTP_200_SKIP_BYTES) {
+                        throw new IOException("ISO upstream ignored Range header (HTTP 200)");
                     }
-                    return got == expected ? out : Arrays.copyOf(out, got);
+                    captureTotalLength(conn, status);
+                    if (totalLength > 0L) {
+                        int cappedExpected =
+                                (int) Math.min(expected, Math.max(0L, totalLength - offset));
+                        if (cappedExpected < expected) {
+                            expected = cappedExpected;
+                            wantNow = Math.min(wantNow, expected - got);
+                        }
+                    }
+                    if (wantNow <= 0) break;
+                    int readThisConn = 0;
+                    boolean hitShortEof = false;
+                    try (InputStream in = conn.getInputStream()) {
+                        if (status == 200 && reqStart > 0L) {
+                            try {
+                                skipFully(in, reqStart);
+                            } catch (EOFException eof) {
+                                hitShortEof = true;
+                            }
+                        }
+                        while (!hitShortEof && readThisConn < wantNow && !closed) {
+                            int n = in.read(out, got + readThisConn, wantNow - readThisConn);
+                            if (n < 0) break;
+                            readThisConn += n;
+                        }
+                    }
+                    got += readThisConn;
+                    if (hitShortEof || readThisConn <= 0) break;
+                    if (totalLength > 0L && offset + got >= totalLength) break;
+                } finally {
+                    conn.disconnect();
                 }
-            } finally {
-                conn.disconnect();
             }
+            return got == out.length ? out : Arrays.copyOf(out, got);
         }
 
         @Override
@@ -506,9 +887,27 @@ final class BlurayIsoProxy implements Closeable {
                 try {
                     if (cancelled.get() || closed) return;
                     int status = conn.getResponseCode();
-                    if (status == 416) return;
+                    if (status == 416) {
+                        throw new EOFException("ISO stream HTTP 416: remaining=" + remaining);
+                    }
                     if (status != 206 && status != 200) {
                         throw new IOException("ISO stream HTTP " + status);
+                    }
+                    long promisedChunkLen = -1L;
+                    if (status == 206) {
+                        long[] cr = parseContentRangeDetail(conn.getHeaderField("Content-Range"));
+                        if (cr != null) {
+                            if (cr[0] != cursor) {
+                                throw new IOException(
+                                        "ISO stream Range start mismatch: expected="
+                                                + cursor
+                                                + " actual="
+                                                + cr[0]);
+                            }
+                            promisedChunkLen = cr[1] - cr[0] + 1L;
+                        }
+                    } else if (cursor > MAX_HTTP_200_SKIP_BYTES) {
+                        throw new IOException("ISO stream upstream ignored Range header (HTTP 200)");
                     }
                     captureTotalLength(conn, status);
                     long streamedThisConn = 0L;
@@ -529,7 +928,15 @@ final class BlurayIsoProxy implements Closeable {
                         }
                     }
                     if (remaining > 0L && !closed && !cancelled.get()) {
-                        if (streamedThisConn > 0L && shortReadRetries < 2) {
+                        boolean cleanServerCappedChunk =
+                                status == 206
+                                        && promisedChunkLen > 0L
+                                        && streamedThisConn >= promisedChunkLen;
+                        if (cleanServerCappedChunk) {
+                            shortReadRetries = 0;
+                            continue;
+                        }
+                        if (streamedThisConn > 0L && shortReadRetries < 4) {
                             shortReadRetries++;
                             continue;
                         }
@@ -539,6 +946,9 @@ final class BlurayIsoProxy implements Closeable {
                     if (activeConns != null) activeConns.remove(conn);
                     conn.disconnect();
                 }
+            }
+            if (remaining > 0L && !closed && !cancelled.get()) {
+                throw new EOFException("ISO stream truncated: remaining=" + remaining);
             }
         }
 
@@ -706,12 +1116,18 @@ final class BlurayIsoProxy implements Closeable {
         final boolean isDir;
         final long sector;
         final long size;
+        final boolean multiExtent;
 
         Iso9660Child(String name, boolean isDir, long sector, long size) {
+            this(name, isDir, sector, size, false);
+        }
+
+        Iso9660Child(String name, boolean isDir, long sector, long size, boolean multiExtent) {
             this.name = name;
             this.isDir = isDir;
             this.sector = sector;
             this.size = size;
+            this.multiExtent = multiExtent;
         }
     }
 
@@ -782,55 +1198,25 @@ final class BlurayIsoProxy implements Closeable {
 
             long mvdsLength = u32LE(avdp, 16);
             long mvdsLocation = u32LE(avdp, 20);
-            if (mvdsLength < SECTOR_SIZE || mvdsLocation <= 0L) return null;
+            long rvdsLength = u32LE(avdp, 24);
+            long rvdsLocation = u32LE(avdp, 28);
 
-            int mvdsSectors = (int) Math.min((mvdsLength + SECTOR_SIZE - 1L) / SECTOR_SIZE, 64L);
             Map<Integer, UdfPartition> physParts = new LinkedHashMap<>();
             List<UdfPartitionMap> rawMaps = new ArrayList<>();
-            int lvdBlockSize = 0;
-            long fsdLength = 0L;
-            long fsdBlock = 0L;
-            int fsdPartRef = 0;
-
-            for (int i = 0; i < mvdsSectors; i++) {
-                byte[] sec = reader.readSector(mvdsLocation + i);
-                if (sec.length < 16) break;
-                int tagId = u16LE(sec, 0);
-                if (tagId == 8) break; // Terminating Descriptor
-                if (tagId == 5 && sec.length >= 196) {
-                    int partNum = u16LE(sec, 22);
-                    long startSec = u32LE(sec, 188);
-                    long lenSec = u32LE(sec, 192);
-                    physParts.put(partNum, new UdfPartition(startSec, lenSec));
-                } else if (tagId == 6 && sec.length >= 440) {
-                    long bs = u32LE(sec, 212);
-                    lvdBlockSize = bs > 0L && bs <= 65536L ? (int) bs : SECTOR_SIZE;
-                    fsdLength = u32LE(sec, 248);
-                    fsdBlock = u32LE(sec, 252);
-                    fsdPartRef = u16LE(sec, 256);
-                    long mapTableLen = u32LE(sec, 264);
-                    long numMaps = u32LE(sec, 268);
-                    int mapOff = 440;
-                    int mapLimit = (int) Math.min(sec.length, 440L + mapTableLen);
-                    for (int m = 0; m < numMaps && mapOff + 2 <= mapLimit; m++) {
-                        int mType = sec[mapOff] & 0xFF;
-                        int mLen = sec[mapOff + 1] & 0xFF;
-                        if (mLen < 2 || mapOff + mLen > mapLimit) break;
-                        if (mType == 1 && mLen >= 6) {
-                            int pNum = u16LE(sec, mapOff + 4);
-                            rawMaps.add(UdfPartitionMap.physical(pNum));
-                        } else if (mType == 2 && mLen >= 64) {
-                            int pNum = u16LE(sec, mapOff + 38);
-                            long metaLoc = u32LE(sec, mapOff + 40);
-                            long metaMirrorLoc = u32LE(sec, mapOff + 44);
-                            rawMaps.add(UdfPartitionMap.metadata(pNum, metaLoc, metaMirrorLoc));
-                        } else {
-                            rawMaps.add(UdfPartitionMap.physical(0));
-                        }
-                        mapOff += mLen;
-                    }
-                }
+            long[] lvdMeta = new long[4]; // [blockSize, fsdLength, fsdBlock, fsdPartRef]
+            parseUdfVds(reader, mvdsLocation, mvdsLength, physParts, rawMaps, lvdMeta);
+            if ((physParts.isEmpty() || lvdMeta[0] <= 0L || lvdMeta[1] == 0L)
+                    && rvdsLength >= SECTOR_SIZE
+                    && rvdsLocation > 0L) {
+                physParts.clear();
+                rawMaps.clear();
+                Arrays.fill(lvdMeta, 0L);
+                parseUdfVds(reader, rvdsLocation, rvdsLength, physParts, rawMaps, lvdMeta);
             }
+            int lvdBlockSize = (int) lvdMeta[0];
+            long fsdLength = lvdMeta[1];
+            long fsdBlock = lvdMeta[2];
+            int fsdPartRef = (int) lvdMeta[3];
 
             if (physParts.isEmpty() || lvdBlockSize <= 0 || fsdLength == 0L) {
                 return null;
@@ -854,7 +1240,9 @@ final class BlurayIsoProxy implements Closeable {
                 if (phys == null) continue;
                 long[] locs = new long[] {map.metadataFileLoc, map.metadataMirrorLoc};
                 for (long candidateLoc : locs) {
-                    if (candidateLoc == 0L && map.metadataMirrorLoc != 0L) continue;
+                    // In UDF 2.50, 0xFFFFFFFF indicates an unused metadata file/mirror slot;
+                    // block 0 inside the physical partition is valid and commonly used!
+                    if (candidateLoc == 0xFFFFFFFFL) continue;
                     long feOffset = (phys.startSector + candidateLoc) * (long) lvdBlockSize;
                     byte[] feBytes = reader.readBytes(feOffset, lvdBlockSize);
                     ParsedUdfFileEntry parsed =
@@ -875,6 +1263,85 @@ final class BlurayIsoProxy implements Closeable {
             mounted.udfRootBlock = u32LE(fsdBytes, 404);
             mounted.udfRootPartRef = u16LE(fsdBytes, 408);
             return mounted;
+        }
+
+        private static void parseUdfVds(
+                BlockCachedReader reader,
+                long vdsLocation,
+                long vdsLength,
+                Map<Integer, UdfPartition> physParts,
+                List<UdfPartitionMap> rawMaps,
+                long[] lvdMeta)
+                throws IOException {
+            if (vdsLength < SECTOR_SIZE || vdsLocation <= 0L) return;
+            long curLoc = vdsLocation;
+            long curLen = vdsLength;
+            for (int chain = 0; chain < 4; chain++) {
+                int sectors = (int) Math.min((curLen + SECTOR_SIZE - 1L) / SECTOR_SIZE, 64L);
+                boolean jumped = false;
+                for (int i = 0; i < sectors; i++) {
+                    byte[] sec = reader.readSector(curLoc + i);
+                    if (sec.length < 16) break;
+                    int tagId = u16LE(sec, 0);
+                    if (tagId == 8) return; // Terminating Descriptor
+                    if (tagId == 3 && sec.length >= 28) {
+                        // Volume Descriptor Pointer: continue scanning at next VDS extent
+                        long nextLen = u32LE(sec, 20);
+                        long nextLoc = u32LE(sec, 24);
+                        if (nextLen >= SECTOR_SIZE && nextLoc > 0L) {
+                            curLen = nextLen;
+                            curLoc = nextLoc;
+                            jumped = true;
+                        }
+                        break;
+                    }
+                    if (tagId == 5 && sec.length >= 196) {
+                        int partNum = u16LE(sec, 22);
+                        long startSec = u32LE(sec, 188);
+                        long lenSec = u32LE(sec, 192);
+                        physParts.put(partNum, new UdfPartition(startSec, lenSec));
+                    } else if (tagId == 6 && sec.length >= 440) {
+                        long bs = u32LE(sec, 212);
+                        lvdMeta[0] = bs > 0L && bs <= 65536L ? bs : SECTOR_SIZE;
+                        lvdMeta[1] = u32LE(sec, 248);
+                        lvdMeta[2] = u32LE(sec, 252);
+                        lvdMeta[3] = u16LE(sec, 256);
+                        long mapTableLen = u32LE(sec, 264);
+                        long numMaps = u32LE(sec, 268);
+                        rawMaps.clear();
+                        int mapOff = 440;
+                        int mapLimit = (int) Math.min(sec.length, 440L + mapTableLen);
+                        for (int m = 0; m < numMaps && mapOff + 2 <= mapLimit; m++) {
+                            int mType = sec[mapOff] & 0xFF;
+                            int mLen = sec[mapOff + 1] & 0xFF;
+                            if (mLen < 2 || mapOff + mLen > mapLimit) break;
+                            if (mType == 1 && mLen >= 6) {
+                                int pNum = u16LE(sec, mapOff + 4);
+                                rawMaps.add(UdfPartitionMap.physical(pNum));
+                            } else if (mType == 2 && mLen >= 64) {
+                                int pNum = u16LE(sec, mapOff + 38);
+                                String typeId =
+                                        new String(
+                                                sec, mapOff + 4, 32, StandardCharsets.ISO_8859_1);
+                                boolean nonMetadataType2 =
+                                        typeId.contains("Sparable") || typeId.contains("Virtual");
+                                if (!nonMetadataType2) {
+                                    long metaLoc = u32LE(sec, mapOff + 40);
+                                    long metaMirrorLoc = u32LE(sec, mapOff + 44);
+                                    rawMaps.add(
+                                            UdfPartitionMap.metadata(pNum, metaLoc, metaMirrorLoc));
+                                } else {
+                                    rawMaps.add(UdfPartitionMap.physical(pNum));
+                                }
+                            } else {
+                                rawMaps.add(UdfPartitionMap.physical(0));
+                            }
+                            mapOff += mLen;
+                        }
+                    }
+                }
+                if (!jumped) return;
+            }
         }
 
         private long resolveUdfBlockOffset(int partitionRef, long logicalBlock) {
@@ -974,7 +1441,9 @@ final class BlurayIsoProxy implements Closeable {
                         isoOff = resolveUdfBlockOffset(defaultPartRef, blk);
                     }
                     if (extType == 3 && isoOff >= 0L) {
-                        byte[] aed = reader.readBytes(isoOff, blockSize);
+                        int aedReadLen =
+                                (int) Math.min(Math.max(len, (long) blockSize), 256L * 1024L);
+                        byte[] aed = reader.readBytes(isoOff, aedReadLen);
                         if (aed.length >= 24 && u16LE(aed, 0) == 258) {
                             long nextLAd = u32LE(aed, 20);
                             parseUdfAdList(
@@ -1003,7 +1472,42 @@ final class BlurayIsoProxy implements Closeable {
                     if (len == 0L) continue;
                     long isoOff = resolveUdfBlockOffset(pRef, blk);
                     if (extType == 3 && isoOff >= 0L) {
-                        byte[] aed = reader.readBytes(isoOff, blockSize);
+                        int aedReadLen =
+                                (int) Math.min(Math.max(len, (long) blockSize), 256L * 1024L);
+                        byte[] aed = reader.readBytes(isoOff, aedReadLen);
+                        if (aed.length >= 24 && u16LE(aed, 0) == 258) {
+                            long nextLAd = u32LE(aed, 20);
+                            parseUdfAdList(
+                                    aed,
+                                    24,
+                                    (int) Math.min(aed.length, 24L + nextLAd),
+                                    allocType,
+                                    defaultPartRef,
+                                    forcePhysicalPartNum,
+                                    extents,
+                                    depth + 1);
+                        }
+                    } else if (extType == 0 && isoOff >= 0L) {
+                        extents.add(new IsoExtent(isoOff, len));
+                    }
+                }
+            } else if (allocType == 2) {
+                // ext_ad (20 bytes)
+                while (pos + 20 <= end) {
+                    long rawLen = u32LE(buf, pos);
+                    int extType = (int) ((rawLen >>> 30) & 0x03L);
+                    long extLen = rawLen & 0x3FFFFFFFL;
+                    long infoLen = u32LE(buf, pos + 8) & 0x3FFFFFFFL;
+                    long blk = u32LE(buf, pos + 12);
+                    int pRef = u16LE(buf, pos + 16);
+                    pos += 20;
+                    long len = infoLen > 0L ? infoLen : extLen;
+                    if (len == 0L) continue;
+                    long isoOff = resolveUdfBlockOffset(pRef, blk);
+                    if (extType == 3 && isoOff >= 0L) {
+                        int aedReadLen =
+                                (int) Math.min(Math.max(extLen, (long) blockSize), 256L * 1024L);
+                        byte[] aed = reader.readBytes(isoOff, aedReadLen);
                         if (aed.length >= 24 && u16LE(aed, 0) == 258) {
                             long nextLAd = u32LE(aed, 20);
                             parseUdfAdList(
@@ -1239,7 +1743,13 @@ final class BlurayIsoProxy implements Closeable {
                         if (semi >= 0) name = name.substring(0, semi);
                         name = name.trim();
                         if (!name.isEmpty()) {
-                            out.add(new Iso9660Child(name, (flags & 0x02) != 0, extLoc, dataLen));
+                            out.add(
+                                    new Iso9660Child(
+                                            name,
+                                            (flags & 0x02) != 0,
+                                            extLoc,
+                                            dataLen,
+                                            (flags & 0x80) != 0));
                         }
                     }
                 }
@@ -1270,20 +1780,34 @@ final class BlurayIsoProxy implements Closeable {
             }
             List<Iso9660Child> children = readIso9660Dir(curSector, curSize);
             List<IsoDirEntry> result = new ArrayList<>(children.size());
-            for (Iso9660Child c : children) {
+            int idx = 0;
+            while (idx < children.size()) {
+                Iso9660Child c = children.get(idx);
                 if (c.isDir) {
                     result.add(new IsoDirEntry(c.name, true, null));
+                    idx++;
                 } else {
-                    IsoExtent extent = new IsoExtent(c.sector * (long) blockSize, c.size);
+                    List<IsoExtent> extents = new ArrayList<>();
+                    long totalSize = 0L;
+                    extents.add(new IsoExtent(c.sector * (long) blockSize, c.size));
+                    totalSize += c.size;
+                    boolean more = c.multiExtent;
+                    idx++;
+                    while (more && idx < children.size()) {
+                        Iso9660Child next = children.get(idx);
+                        if (next.isDir || !c.name.equalsIgnoreCase(next.name)) {
+                            break;
+                        }
+                        extents.add(new IsoExtent(next.sector * (long) blockSize, next.size));
+                        totalSize += next.size;
+                        more = next.multiExtent;
+                        idx++;
+                    }
                     result.add(
                             new IsoDirEntry(
                                     c.name,
                                     false,
-                                    new IsoFileEntry(
-                                            c.name,
-                                            c.size,
-                                            Collections.singletonList(extent),
-                                            null)));
+                                    new IsoFileEntry(c.name, totalSize, extents, null)));
                 }
             }
             return result;
@@ -1438,31 +1962,53 @@ final class BlurayIsoProxy implements Closeable {
         }
 
         if (!m2tsByClip.isEmpty()) {
-            List<IsoDirEntry> playlistDir = fs.listDirectory("BDMV", "PLAYLIST");
             List<MplsCandidate> candidates = new ArrayList<>();
-            for (IsoDirEntry entry : playlistDir) {
-                if (entry.isDir || entry.file == null) continue;
-                if (!entry.name.toUpperCase(Locale.ROOT).endsWith(".MPLS")) continue;
-                byte[] mplsBytes = fs.readFileBytes(entry.file, 2 * 1024 * 1024);
-                ParsedMplsPlaylist parsed = ParsedMplsPlaylist.parse(entry.name, mplsBytes);
-                if (parsed == null) continue;
-                List<IsoFileEntry> files = new ArrayList<>();
-                boolean valid = true;
-                long totalBytes = 0L;
-                for (ParsedMplsPlayItem item : parsed.playItems) {
-                    IsoFileEntry f = m2tsByClip.get(item.clipName.toUpperCase(Locale.ROOT));
-                    if (f == null || f.size <= 0L) {
-                        valid = false;
-                        break;
+            try {
+                List<IsoDirEntry> playlistDir = fs.listDirectory("BDMV", "PLAYLIST");
+                List<IsoDirEntry> mplsEntries = new ArrayList<>();
+                for (IsoDirEntry entry : playlistDir) {
+                    if (entry.isDir || entry.file == null) continue;
+                    if (!entry.name.toUpperCase(Locale.ROOT).endsWith(".MPLS")) continue;
+                    mplsEntries.add(entry);
+                }
+                if (mplsEntries.size() > 64) {
+                    Collections.sort(
+                            mplsEntries,
+                            new Comparator<IsoDirEntry>() {
+                                @Override
+                                public int compare(IsoDirEntry a, IsoDirEntry b) {
+                                    return Long.compare(b.file.size, a.file.size);
+                                }
+                            });
+                    mplsEntries = mplsEntries.subList(0, 64);
+                }
+                for (IsoDirEntry entry : mplsEntries) {
+                    byte[] mplsBytes = fs.readFileBytes(entry.file, 2 * 1024 * 1024);
+                    ParsedMplsPlaylist parsed = ParsedMplsPlaylist.parse(entry.name, mplsBytes);
+                    if (parsed == null) continue;
+                    List<IsoFileEntry> files = new ArrayList<>();
+                    boolean valid = true;
+                    long totalBytes = 0L;
+                    for (ParsedMplsPlayItem item : parsed.playItems) {
+                        IsoFileEntry f = m2tsByClip.get(item.clipName.toUpperCase(Locale.ROOT));
+                        if (f == null || f.size <= 0L) {
+                            valid = false;
+                            break;
+                        }
+                        files.add(f);
+                        totalBytes += f.size;
                     }
-                    files.add(f);
-                    totalBytes += f.size;
+                    if (valid && !files.isEmpty() && totalBytes > 0L) {
+                        candidates.add(
+                                new MplsCandidate(
+                                        parsed, files, totalBytes, parsed.isSuspectedFakeLoop()));
+                    }
                 }
-                if (valid && !files.isEmpty() && totalBytes > 0L) {
-                    candidates.add(
-                            new MplsCandidate(
-                                    parsed, files, totalBytes, parsed.isSuspectedFakeLoop()));
-                }
+            } catch (IOException playlistErr) {
+                AppLog.w(
+                        "BlurayIsoProxy",
+                        "BDMV/PLAYLIST scan partial/failed; using best available stream",
+                        playlistErr);
             }
 
             if (!candidates.isEmpty()) {
@@ -1556,6 +2102,26 @@ final class BlurayIsoProxy implements Closeable {
                 for (VobPart p : bestParts) files.add(p.file);
                 return new PlaylistResolution(
                         "VTS_" + bestSetId, files, bestTotal, ".vob", "video/mpeg", 0.0);
+            }
+        }
+        if (!vobDir.isEmpty()) {
+            IsoFileEntry largestVob = null;
+            for (IsoDirEntry entry : vobDir) {
+                if (entry.isDir || entry.file == null) continue;
+                if (entry.name.toUpperCase(Locale.ROOT).endsWith(".VOB")
+                        && entry.file.size > 0L
+                        && (largestVob == null || entry.file.size > largestVob.size)) {
+                    largestVob = entry.file;
+                }
+            }
+            if (largestVob != null) {
+                return new PlaylistResolution(
+                        largestVob.name,
+                        Collections.singletonList(largestVob),
+                        largestVob.size,
+                        ".vob",
+                        "video/mpeg",
+                        0.0);
             }
         }
 
@@ -1672,6 +2238,223 @@ final class BlurayIsoProxy implements Closeable {
         return isIsoTarget(rawUrlOrPath, null);
     }
 
+    private static final Pattern EXPLICIT_NON_ISO_EXT_PATTERN =
+            Pattern.compile(
+                    "(?i)\\.(?:m3u8|m3u|mpd|mp4|mkv|m4v|webm|flv|ts|m2ts|mts|avi|mov|wmv|rmvb|mp3|aac|flac)(?:$|[?&#;\"'\\s\\)\\]）】])");
+    private static final Pattern EXPLICIT_NON_ISO_VIDEO_EXT_PATTERN =
+            Pattern.compile(
+                    "(?i)\\.(?:m3u8|m3u|mpd|mp4|mkv|m4v|webm|flv|ts|m2ts|mts|avi|mov|wmv|rmvb)(?:$|[?&#;\"'\\s\\)\\]）】])");
+    private static final Pattern ISO_QUERY_TOKEN_PATTERN =
+            Pattern.compile("(?i)\\.iso(?:$|[&\"';\\s\\)\\]】）?#])");
+    private static final Pattern ISO_EPISODE_TOKEN_PATTERN =
+            Pattern.compile(
+                    "(?i)(?:\\.iso(?:$|[^a-z0-9])|(?:^|[^a-z0-9])(?:bdiso|bd[-_.]?iso|dvd[-_.]?iso)(?![a-z0-9])|[\\[\\(【（._\\-\\s]iso[\\]\\)】）])");
+
+    private static String decodePercentUtf8Multi(String input, int maxPasses) {
+        String cur = input == null ? "" : input;
+        for (int pass = 0; pass < maxPasses && cur.indexOf('%') >= 0; pass++) {
+            String next = decodePercentUtf8(cur);
+            if (next.equals(cur)) break;
+            cur = next;
+        }
+        return cur;
+    }
+
+    static boolean isIsoContentDisposition(String contentDisposition) {
+        if (contentDisposition == null || contentDisposition.trim().isEmpty()) return false;
+        String decoded = decodePercentUtf8Multi(contentDisposition, 2);
+        return ISO_QUERY_TOKEN_PATTERN.matcher(decoded).find();
+    }
+
+    static boolean hasIsoMagicAtSector16(byte[] sector16Head) {
+        if (sector16Head == null || sector16Head.length < 6) return false;
+        // ISO-9660 ("CD001") or UDF VRS ("BEA01" / "NSR02" / "NSR03") at bytes 1..5
+        byte b1 = sector16Head[1];
+        byte b2 = sector16Head[2];
+        byte b3 = sector16Head[3];
+        byte b4 = sector16Head[4];
+        byte b5 = sector16Head[5];
+        if (b1 == 'C' && b2 == 'D' && b3 == '0' && b4 == '0' && b5 == '1') return true;
+        if (b1 == 'B' && b2 == 'E' && b3 == 'A' && b4 == '0' && b5 == '1') return true;
+        return b1 == 'N' && b2 == 'S' && b3 == 'R' && b4 == '0' && (b5 == '2' || b5 == '3');
+    }
+
+    static boolean hasValidUdfAvdp(byte[] avdpHead, long expectedSector) {
+        if (avdpHead == null || avdpHead.length < 16) return false;
+        if (IsoFilesystem.u16LE(avdpHead, 0) != 2) return false;
+        int sum = 0;
+        for (int i = 0; i < 16; i++) {
+            if (i == 4) continue;
+            sum += (avdpHead[i] & 0xFF);
+        }
+        if ((sum & 0xFF) != (avdpHead[4] & 0xFF)) return false;
+        long tagLoc = IsoFilesystem.u32LE(avdpHead, 12);
+        return expectedSector < 0L || tagLoc == expectedSector;
+    }
+
+    private static boolean allZeroBytes(byte[] buf, int count) {
+        if (buf == null || buf.length < count) return false;
+        for (int i = 0; i < count; i++) {
+            if (buf[i] != 0) return false;
+        }
+        return true;
+    }
+
+    /**
+     * Lightweight byte-signature probe (1 small Range request to sector 16 {@code bytes=32768-32775},
+     * plus optional 32-byte sector-256 AVDP fallback only if sector 16 is all-zero) to recognize
+     * opaque-URL / spider-renamed Blu-ray &amp; DVD {@code .iso} streams without downloading the file.
+     */
+    static boolean probeIsIsoStream(String rawUrlOrPath, Map<String, String> headers) {
+        if (rawUrlOrPath == null || rawUrlOrPath.trim().isEmpty()) return false;
+        String trimmed = rawUrlOrPath.trim();
+        String lower = trimmed.toLowerCase(Locale.ROOT);
+        if (lower.startsWith("http://") || lower.startsWith("https://")) {
+            HttpRangeIsoReader reader = null;
+            try {
+                reader = new HttpRangeIsoReader(trimmed, headers);
+                HttpURLConnection conn =
+                        reader.openRangeConnection("bytes=32768-32775", 3500, 4500);
+                byte[] sec16 = new byte[0];
+                try {
+                    int status = conn.getResponseCode();
+                    if (status == 206 || status == 200) {
+                        if (isIsoContentDisposition(conn.getHeaderField("Content-Disposition"))) {
+                            return true;
+                        }
+                        String ct = conn.getHeaderField("Content-Type");
+                        if (ct != null) {
+                            String ctLower = ct.toLowerCase(Locale.ROOT);
+                            if (ctLower.contains("iso9660") || ctLower.contains("x-iso")) {
+                                return true;
+                            }
+                        }
+                        if (status == 206) {
+                            long[] cr =
+                                    HttpRangeIsoReader.parseContentRangeDetail(
+                                            conn.getHeaderField("Content-Range"));
+                            if (cr != null && cr[0] != 32768L) {
+                                return false;
+                            }
+                        }
+                        try (InputStream in = conn.getInputStream()) {
+                            if (status == 200) {
+                                HttpRangeIsoReader.skipFully(in, 32768L);
+                            }
+                            byte[] buf = new byte[8];
+                            int got = 0;
+                            while (got < buf.length) {
+                                int n = in.read(buf, got, buf.length - got);
+                                if (n < 0) break;
+                                got += n;
+                            }
+                            sec16 = got == buf.length ? buf : Arrays.copyOf(buf, got);
+                        }
+                    } else {
+                        return false;
+                    }
+                } finally {
+                    conn.disconnect();
+                }
+                if (hasIsoMagicAtSector16(sec16)) return true;
+                if (sec16.length >= 6 && allZeroBytes(sec16, 6)) {
+                    byte[] avdp = reader.readAt(256L * SECTOR_SIZE, 32, 3500, 4500, 1);
+                    return hasValidUdfAvdp(avdp, 256L);
+                }
+                return false;
+            } catch (Throwable ignored) {
+                return false;
+            } finally {
+                if (reader != null) reader.close();
+            }
+        }
+        LocalFileIsoReader local = null;
+        try {
+            File f = resolveLocalFile(trimmed);
+            if (f == null || !f.isFile() || f.length() < 32776L) return false;
+            local = new LocalFileIsoReader(f);
+            byte[] sec16 = local.readAt(16L * SECTOR_SIZE, 8);
+            if (hasIsoMagicAtSector16(sec16)) return true;
+            if (sec16.length >= 6 && allZeroBytes(sec16, 6) && f.length() >= 257L * SECTOR_SIZE) {
+                byte[] avdp = local.readAt(256L * SECTOR_SIZE, 32);
+                return hasValidUdfAvdp(avdp, 256L);
+            }
+            return false;
+        } catch (Throwable ignored) {
+            return false;
+        } finally {
+            if (local != null) local.close();
+        }
+    }
+
+    static File resolveLocalFile(String target) {
+        if (target == null || target.trim().isEmpty()) return null;
+        String trimmed = target.trim();
+        String lower = trimmed.toLowerCase(Locale.ROOT);
+        if (lower.startsWith("file:")) {
+            int q = trimmed.indexOf('?');
+            int hash = trimmed.indexOf('#');
+            int cut = (q >= 0 && hash >= 0) ? Math.min(q, hash) : Math.max(q, hash);
+            String noQuery = cut >= 0 ? trimmed.substring(0, cut) : trimmed;
+            if (noQuery.toLowerCase(Locale.ROOT).startsWith("file://")) {
+                try {
+                    URI uri = URI.create(noQuery);
+                    if (uri.getPath() != null && !uri.getPath().isEmpty()) {
+                        return new File(uri);
+                    }
+                } catch (IllegalArgumentException ignored) {
+                }
+            }
+            String rest = noQuery.substring(5);
+            if (rest.toLowerCase(Locale.ROOT).startsWith("//localhost/")) {
+                rest = rest.substring("//localhost".length());
+            } else if (rest.startsWith("///")) {
+                rest = rest.substring(2);
+            } else if (rest.startsWith("//")) {
+                rest = rest.substring(2);
+            }
+            String decoded = decodePercentUtf8(rest);
+            if (decoded.length() >= 3
+                    && decoded.charAt(0) == '/'
+                    && Character.isLetter(decoded.charAt(1))
+                    && decoded.charAt(2) == ':'
+                    && File.separatorChar == '\\') {
+                decoded = decoded.substring(1);
+            }
+            return new File(decoded);
+        }
+        int q = trimmed.indexOf('?');
+        int hash = trimmed.indexOf('#');
+        int cut = (q >= 0 && hash >= 0) ? Math.min(q, hash) : Math.max(q, hash);
+        String clean = cut >= 0 ? trimmed.substring(0, cut) : trimmed;
+        File direct = new File(clean);
+        if (direct.isFile() || clean.indexOf('%') < 0) {
+            return direct;
+        }
+        File decodedFile = new File(decodePercentUtf8(clean));
+        return decodedFile.isFile() ? decodedFile : direct;
+    }
+
+    private static String decodePercentUtf8(String input) {
+        if (input == null || input.indexOf('%') < 0) return input == null ? "" : input;
+        ByteArrayOutputStream out = new ByteArrayOutputStream(input.length());
+        for (int i = 0; i < input.length(); i++) {
+            char c = input.charAt(i);
+            if (c == '%' && i + 2 < input.length()) {
+                int hi = Character.digit(input.charAt(i + 1), 16);
+                int lo = Character.digit(input.charAt(i + 2), 16);
+                if (hi >= 0 && lo >= 0) {
+                    out.write((hi << 4) | lo);
+                    i += 2;
+                    continue;
+                }
+            }
+            byte[] utf8 = String.valueOf(c).getBytes(StandardCharsets.UTF_8);
+            out.write(utf8, 0, utf8.length);
+        }
+        return new String(out.toByteArray(), StandardCharsets.UTF_8);
+    }
+
     static boolean isIsoTarget(String rawUrlOrPath, Cms.Episode ep) {
         if (ep != null && ep.media != null && ep.media.optBoolean("_isoHint", false)) {
             return true;
@@ -1684,38 +2467,86 @@ final class BlurayIsoProxy implements Closeable {
                 || lower.startsWith("file://")) {
             try {
                 URI uri = URI.create(ProxyAddress.normalizeMediaHttpUrl(trimmed));
-                String path = uri.getPath();
-                if (path != null && path.toLowerCase(Locale.ROOT).endsWith(".iso")) {
+                String rawPath = uri.getRawPath();
+                String path =
+                        rawPath != null && !rawPath.isEmpty()
+                                ? decodePercentUtf8(rawPath)
+                                : uri.getPath();
+                String lowerPath = path == null ? "" : path.toLowerCase(Locale.ROOT);
+                if (lowerPath.endsWith(".iso")) {
                     return true;
                 }
-                // CloudMediaProxy recovered Quark/UC lease URLs have opaque /cloud/<id> paths;
-                // inspect episode name when the lease originates from our own loopback proxy.
+                int lastSlash = lowerPath.lastIndexOf('/');
+                String lastSegment =
+                        lastSlash >= 0 ? lowerPath.substring(lastSlash + 1) : lowerPath;
+                if (EXPLICIT_NON_ISO_EXT_PATTERN.matcher(lastSegment).find()) {
+                    return false;
+                }
+                String rawQuery = uri.getRawQuery();
+                if (rawQuery != null && !rawQuery.isEmpty()) {
+                    String decodedQuery = decodePercentUtf8Multi(rawQuery, 2);
+                    if (ISO_QUERY_TOKEN_PATTERN.matcher(decodedQuery).find()) {
+                        return true;
+                    }
+                }
+                // Cloud-drive CDN URLs (Quark/UC/115/Ali/Baidu) and spider local proxies
+                // (/proxy?do=quark&..., /cloud/<id>) frequently use opaque token paths without a
+                // .iso suffix; fall back to episode name detection safely because open() fast-paths
+                // non-ISO containers on the first 2 KiB probe.
                 if (ep != null
-                        && ProxyAddress.isLoopbackHost(uri.getHost())
-                        && path != null
-                        && path.startsWith("/cloud/")
-                        && hasIsoEpisodeName(ep.name)) {
+                        && (hasIsoEpisodeName(ep.name)
+                                || (ep.media != null
+                                        && hasIsoEpisodeName(
+                                                ep.media.optString("_episodeName", ""))))) {
                     return true;
                 }
                 return false;
             } catch (IllegalArgumentException ignored) {
                 int q = lower.indexOf('?');
                 String clean = q >= 0 ? lower.substring(0, q) : lower;
-                return clean.endsWith(".iso");
+                if (decodePercentUtf8(clean).toLowerCase(Locale.ROOT).endsWith(".iso")) {
+                    return true;
+                }
+                if (q >= 0) {
+                    String decodedQuery = decodePercentUtf8Multi(trimmed.substring(q + 1), 2);
+                    if (ISO_QUERY_TOKEN_PATTERN.matcher(decodedQuery).find()) {
+                        return true;
+                    }
+                }
+                int lastSlash = clean.lastIndexOf('/');
+                String lastSegment = lastSlash >= 0 ? clean.substring(lastSlash + 1) : clean;
+                return ep != null
+                        && !EXPLICIT_NON_ISO_EXT_PATTERN.matcher(lastSegment).find()
+                        && (hasIsoEpisodeName(ep.name)
+                                || (ep.media != null
+                                        && hasIsoEpisodeName(
+                                                ep.media.optString("_episodeName", ""))));
             }
         }
-        String cleanPath = trimmed.split("[?#]", 2)[0].toLowerCase(Locale.ROOT);
+        String cleanPath = decodePercentUtf8(trimmed.split("[?#]", 2)[0]).toLowerCase(Locale.ROOT);
         return cleanPath.endsWith(".iso");
     }
 
+    private static final Pattern NON_ISO_RELEASE_TAG_PATTERN =
+            Pattern.compile(
+                    "(?i)(?:^|[^a-z0-9])(?:remux|bdrip|brrip|web[-_.]?dl|webrip|hdtv)(?![a-z0-9])");
+    private static final Pattern BLURAY_DISC_HINT_PATTERN =
+            Pattern.compile("(?i)(?:蓝光原盘|uhd原盘|4k原盘|原盘|(?:^|[^a-z0-9])bdmv(?![a-z0-9]))");
+
     static boolean hasIsoEpisodeName(String episodeName) {
         if (episodeName == null || episodeName.trim().isEmpty()) return false;
-        String clean = episodeName.trim().toLowerCase(Locale.ROOT);
-        if (clean.endsWith(".iso")) return true;
-        int space = clean.lastIndexOf(".iso");
-        return space > 0
-                && space + 4 < clean.length()
-                && !Character.isLetterOrDigit(clean.charAt(space + 4));
+        String clean = episodeName.trim();
+        if (clean.toLowerCase(Locale.ROOT).endsWith(".iso")) {
+            return true;
+        }
+        if (EXPLICIT_NON_ISO_VIDEO_EXT_PATTERN.matcher(clean).find()) {
+            return false;
+        }
+        if (ISO_EPISODE_TOKEN_PATTERN.matcher(clean).find()) {
+            return true;
+        }
+        return !NON_ISO_RELEASE_TAG_PATTERN.matcher(clean).find()
+                && BLURAY_DISC_HINT_PATTERN.matcher(clean).find();
     }
 
     private static volatile BlurayIsoProxy sharedInstance;
@@ -1727,8 +2558,26 @@ final class BlurayIsoProxy implements Closeable {
         return sharedInstance;
     }
 
+    static void releaseLeaseIfActive(String leaseId) {
+        if (leaseId == null || leaseId.trim().isEmpty()) return;
+        String cleanId = leaseId.trim();
+        if (cleanId.equals(LanCastMediaRelay.activeBlurayLeaseId())) return;
+        BlurayIsoProxy inst = sharedInstance;
+        if (inst == null || inst.closed) return;
+        inst.releaseLease(cleanId);
+    }
+
     static void releaseInactiveLeases(MainActivity a) {
         releaseInactiveLeases(a, "");
+    }
+
+    static String activeLeaseUrlById(String leaseId) {
+        if (leaseId == null || leaseId.trim().isEmpty()) return "";
+        BlurayIsoProxy inst = sharedInstance;
+        if (inst == null || inst.closed) return "";
+        Lease lease = inst.leases.get(leaseId.trim());
+        if (lease == null || lease.revoked.get()) return "";
+        return inst.leaseUrl(lease);
     }
 
     static void releaseInactiveLeases(MainActivity a, String extraKeepLeaseId) {
@@ -1738,8 +2587,19 @@ final class BlurayIsoProxy implements Closeable {
         if (extraKeepLeaseId != null && !extraKeepLeaseId.trim().isEmpty()) {
             keep.add(extraKeepLeaseId.trim());
         }
+        String castBlurayLease = LanCastMediaRelay.activeBlurayLeaseId();
+        if (!castBlurayLease.isEmpty()) {
+            keep.add(castBlurayLease);
+        }
         if (a != null) {
             collectLeaseId(keep, a.activeEpisode);
+            try {
+                if (a.inlineReturnBlurayLeaseId != null
+                        && !a.inlineReturnBlurayLeaseId.trim().isEmpty()) {
+                    keep.add(a.inlineReturnBlurayLeaseId.trim());
+                }
+            } catch (LinkageError ignored) {
+            }
             if (a.inlinePlayer != null) {
                 String inlineLease = a.inlinePlayer.activeBlurayLeaseId();
                 if (!inlineLease.isEmpty()) keep.add(inlineLease);
@@ -1749,6 +2609,10 @@ final class BlurayIsoProxy implements Closeable {
             }
             if (a.fullscreenInlineReturn != null) {
                 collectLeaseId(keep, a.fullscreenInlineReturn.resolved);
+            }
+            String miniLease = MobileFloatingMiniPlayer.activeBlurayLeaseId(a);
+            if (miniLease != null && !miniLease.trim().isEmpty()) {
+                keep.add(miniLease.trim());
             }
         }
         inst.releaseExcept(keep);
@@ -1777,17 +2641,37 @@ final class BlurayIsoProxy implements Closeable {
     private volatile boolean closed;
 
     BlurayIsoProxy() throws IOException {
-        this.server = new ServerSocket();
-        this.server.setReuseAddress(true);
-        this.server.bind(new InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0));
+        ServerSocket bound = new ServerSocket();
+        try {
+            bound.setReuseAddress(true);
+            bound.bind(new InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0));
+        } catch (Throwable bindErr) {
+            try {
+                bound.close();
+            } catch (Throwable ignored) {
+            }
+            if (bindErr instanceof IOException) throw (IOException) bindErr;
+            if (bindErr instanceof RuntimeException) throw (RuntimeException) bindErr;
+            throw new IOException("BlurayIsoProxy bind failed", bindErr);
+        }
+        this.server = bound;
         Thread accept =
                 new Thread(
                         () -> {
                             while (!closed) {
+                                Socket sock = null;
                                 try {
-                                    Socket sock = server.accept();
-                                    connectionPool.execute(() -> serve(sock));
+                                    sock = server.accept();
+                                    final Socket accepted = sock;
+                                    connectionPool.execute(() -> serve(accepted));
+                                    sock = null;
                                 } catch (Throwable e) {
+                                    if (sock != null) {
+                                        try {
+                                            sock.close();
+                                        } catch (Throwable ignored) {
+                                        }
+                                    }
                                     if (!closed) {
                                         try {
                                             Thread.sleep(20L);
@@ -1833,17 +2717,29 @@ final class BlurayIsoProxy implements Closeable {
             byte[] head = cached.readBytes(0L, SECTOR_SIZE);
             if (head.length == 0) return null;
             // Fast-path disguised MKV/MP4/TS/M2TS/AVI/FLV files renamed to .iso
-            if (PersonalNetdiskLibrary.isPlayableContainerMagic(head, Math.min(head.length, 192))) {
+            if (PersonalNetdiskLibrary.isPlayableContainerMagic(head, Math.min(head.length, 256))) {
                 AppLog.i(
                         "BlurayIsoProxy",
                         "Disguised container detected at byte 0; bypassing ISO mount");
                 return null;
             }
-            IsoFilesystem fs = IsoFilesystem.tryMount(cached);
+            IsoFilesystem fs = IsoFilesystem.tryMountUdf(cached);
+            PlaylistResolution resolution = fs != null ? resolvePlayableEntries(fs) : null;
+            if (resolution == null || resolution.files.isEmpty() || resolution.totalBytes <= 0L) {
+                IsoFilesystem iso9660 = IsoFilesystem.tryMountIso9660(cached);
+                if (iso9660 != null) {
+                    PlaylistResolution isoRes = resolvePlayableEntries(iso9660);
+                    if (isoRes != null && !isoRes.files.isEmpty() && isoRes.totalBytes > 0L) {
+                        fs = iso9660;
+                        resolution = isoRes;
+                    } else if (fs == null) {
+                        fs = iso9660;
+                    }
+                }
+            }
             if (fs == null) {
                 return null;
             }
-            PlaylistResolution resolution = resolvePlayableEntries(fs);
             if (resolution == null || resolution.files.isEmpty() || resolution.totalBytes <= 0L) {
                 throw new BlurayIsoException(
                         "iso_no_playable_video", "当前光盘镜像(.iso)中未找到可播放视频，请切换其他线路");
@@ -1889,10 +2785,7 @@ final class BlurayIsoProxy implements Closeable {
         if (lower.startsWith("http://") || lower.startsWith("https://")) {
             return new HttpRangeIsoReader(trimmed, headers);
         }
-        if (lower.startsWith("file://")) {
-            return new LocalFileIsoReader(new File(URI.create(trimmed)));
-        }
-        return new LocalFileIsoReader(new File(trimmed));
+        return new LocalFileIsoReader(resolveLocalFile(trimmed));
     }
 
     void releaseLease(String leaseId) {

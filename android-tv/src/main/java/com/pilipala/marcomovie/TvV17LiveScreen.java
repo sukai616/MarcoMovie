@@ -60,8 +60,10 @@ final class TvV17LiveScreen {
         }
     }
 
-
     private final MainActivity a;
+    private final LiveAutoPlayPolicy.AutoPlayIntent entryAutoPlayIntent;
+    private LiveAutoPlayPolicy.AutoPlayIntent autoPlayIntent;
+    private LiveLineMemory.LastSuccessRecord pendingAutoPlayRecord;
     private final TvMenuAction.Release menuRelease = new TvMenuAction.Release();
     private final Runnable bindInspector = this::bindPendingInspector;
     private final SimpleDateFormat clockFormat = new SimpleDateFormat("HH:mm", Locale.ROOT);
@@ -104,6 +106,7 @@ final class TvV17LiveScreen {
     private boolean channelBindPending;
     private boolean deferredGuideRefresh;
     private String pendingFocusChannelKey = "";
+    private List<String> pendingFocusRawKeys = Collections.emptyList();
     private String reorderChannelKey = "";
     private boolean reordering;
     private boolean changedOrder;
@@ -144,18 +147,78 @@ final class TvV17LiveScreen {
     }
 
     TvV17LiveScreen(MainActivity activity) {
+        this(activity, null);
+    }
+
+    TvV17LiveScreen(MainActivity activity, LiveAutoPlayPolicy.AutoPlayIntent entryIntent) {
         a = activity;
+        entryAutoPlayIntent = entryIntent;
+    }
+
+    private void cancelAutoPlayIntent() {
+        if (autoPlayIntent != null) {
+            autoPlayIntent.invalidate();
+            autoPlayIntent = null;
+        }
+        pendingAutoPlayRecord = null;
+        if (a != null) a.invalidateLiveAutoPlayIntents();
+    }
+
+    private static boolean sourceMatchesKey(LiveCatalog.Source source, String wanted) {
+        if (source == null || wanted == null || wanted.trim().isEmpty()) return false;
+        String w = wanted.trim();
+        return w.equals(source.selectionKey()) || w.equals(source.url);
     }
 
     void show() {
         openedAt = android.os.SystemClock.elapsedRealtime();
         a.renderPage("", "");
+        if (entryAutoPlayIntent != null) {
+            autoPlayIntent =
+                    new LiveAutoPlayPolicy.AutoPlayIntent(entryAutoPlayIntent.nonce, a.generation);
+            a.registerActiveLiveAutoPlayIntent(autoPlayIntent);
+        }
         context = new TvSearchContext(a.config, a.privateMode, a.engineEpoch);
         sources = LiveController.sourcesFor(a);
         pendingReturnFocus = peekReturnFocus();
         firstCatalog = true;
-        activeSourceIdx = LivePreferences.resolveInitialSourceIndex(
-                sources, a.prefs.getString(Prefs.LIVE_LAST_SOURCE_URL, ""));
+        LiveLineMemory memory = LiveController.lineMemory(a);
+        boolean autoPlayWanted =
+                autoPlayIntent != null
+                        && autoPlayIntent.isActive(a.generation)
+                        && !a.privateMode
+                        && memory.autoPlayLastChannel();
+        LiveLineMemory.LastSuccessRecord lastSuccess =
+                autoPlayWanted ? memory.lastSuccessRecord() : null;
+        int autoSrcIdx =
+                LiveAutoPlayPolicy.resolveTargetSourceIndex(
+                        sources, lastSuccess, autoPlayWanted, a.privateMode);
+        if (autoSrcIdx >= 0) {
+            activeSourceIdx = autoSrcIdx;
+            pendingAutoPlayRecord = lastSuccess;
+            pendingReturnFocus = null;
+        } else {
+            cancelAutoPlayIntent();
+            int returnSrcIdx = -1;
+            if (pendingReturnFocus != null && !pendingReturnFocus.sourceUrl.isEmpty()) {
+                for (int i = 0; i < sources.size(); i++) {
+                    if (sourceMatchesKey(sources.get(i), pendingReturnFocus.sourceUrl)) {
+                        returnSrcIdx = i;
+                        break;
+                    }
+                }
+            }
+            if (returnSrcIdx >= 0) {
+                activeSourceIdx = returnSrcIdx;
+            } else {
+                activeSourceIdx =
+                        LivePreferences.resolveInitialSourceIndex(
+                                sources,
+                                a.privateMode
+                                        ? ""
+                                        : a.prefs.getString(Prefs.LIVE_LAST_SOURCE_URL, ""));
+            }
+        }
         pageRoot = a.root;
         if (a.scroll != null) pageRoot.removeView(a.scroll);
         TvLiveStyle.applyBackdrop(a, pageRoot);
@@ -165,8 +228,11 @@ final class TvV17LiveScreen {
         shell.setOrientation(LinearLayout.VERTICAL);
         shell.setClipChildren(false);
         shell.setClipToPadding(false);
-        shell.setPadding(a.dp(TvLiveStyle.PAGE_X), a.dp(TvLiveStyle.PAGE_TOP),
-                a.dp(TvLiveStyle.PAGE_X), a.dp(24));
+        shell.setPadding(
+                a.dp(TvLiveStyle.PAGE_X),
+                a.dp(TvLiveStyle.PAGE_TOP),
+                a.dp(TvLiveStyle.PAGE_X),
+                a.dp(24));
         pageRoot.addView(shell, new FrameLayout.LayoutParams(-1, -1));
         buildHeader(shell);
         body = new FrameLayout(a);
@@ -183,18 +249,32 @@ final class TvV17LiveScreen {
         hints.setEllipsize(TextUtils.TruncateAt.END);
         shell.addView(hints, new LinearLayout.LayoutParams(-1, a.dp(28)));
         numberInput = new TvLiveNumberInput(a, this::tuneNumber);
-        numberInput.setOnInputVisibility(visible -> {
-            headerEnd.animate().cancel();
-            float alpha = visible ? 0f : 1f;
-            if (FocusMotion.isReducedMotion(a)) headerEnd.setAlpha(alpha);
-            else headerEnd.animate().alpha(alpha).setDuration(MotionTokens.DURATION_FAST_MS).start();
-        });
+        numberInput.setOnInputVisibility(
+                visible -> {
+                    headerEnd.animate().cancel();
+                    float alpha = visible ? 0f : 1f;
+                    if (FocusMotion.isReducedMotion(a)) headerEnd.setAlpha(alpha);
+                    else
+                        headerEnd
+                                .animate()
+                                .alpha(alpha)
+                                .setDuration(MotionTokens.DURATION_FAST_MS)
+                                .start();
+                });
         pageRoot.addView(numberInput, numberInput.overlayParams());
         shellReadyAt = android.os.SystemClock.elapsedRealtime();
 
         updateHeaderStatus();
-        if (sources.isEmpty()) showMessage("尚未添加直播源", "导入 M3U、TXT 或 JSON 频道列表。", false, false);
-        else loadActiveSource(false);
+        if (sources.isEmpty()) {
+            cancelAutoPlayIntent();
+            showMessage("尚未添加直播源", "导入 M3U、TXT 或 JSON 频道列表。", false, false);
+        } else if (pendingAutoPlayRecord != null
+                && autoPlayIntent != null
+                && autoPlayIntent.isActive(a.generation)) {
+            loadAutoPlayTargetSource();
+        } else {
+            loadActiveSource(false);
+        }
     }
 
     private void buildHeader(LinearLayout shell) {
@@ -212,15 +292,29 @@ final class TvV17LiveScreen {
         heading.addView(headerStatus, new LinearLayout.LayoutParams(-2, -2));
         bar.addView(heading, new LinearLayout.LayoutParams(-2, -2));
 
-        sourcePill = new TvLivePill(a, "直播源", TvLiveGlyphs.Icon.CHEVRON_DOWN, "v17-live-source", this::chooseSource);
+        sourcePill =
+                new TvLivePill(
+                        a,
+                        "直播源",
+                        TvLiveGlyphs.Icon.CHEVRON_DOWN,
+                        "v17-live-source",
+                        this::chooseSource);
         sourcePill.label.setMaxWidth(Math.min(a.dp(204), a.windowWidth() / 5));
         addHeaderPill(bar, sourcePill);
         bar.addView(new View(a), new LinearLayout.LayoutParams(0, 1, 1f));
-        searchPill = new TvLivePill(a, "搜索", TvLiveGlyphs.Icon.SEARCH, "v17-live-search", this::onSearchActionClicked);
+        searchPill =
+                new TvLivePill(
+                        a,
+                        "搜索",
+                        TvLiveGlyphs.Icon.SEARCH,
+                        "v17-live-search",
+                        this::onSearchActionClicked);
         addHeaderPill(bar, searchPill);
         headerEnd = a.row();
         headerEnd.setGravity(Gravity.CENTER_VERTICAL);
-        addHeaderPill(headerEnd, new TvLivePill(a, "更多", TvLiveGlyphs.Icon.MORE, "v17-live-more", this::showMore));
+        addHeaderPill(
+                headerEnd,
+                new TvLivePill(a, "更多", TvLiveGlyphs.Icon.MORE, "v17-live-more", this::showMore));
         TextView clock = TvPageSurface.clock(a);
         clock.setTextColor(TvLiveStyle.MUTED);
         clock.setTextSize(TvLiveStyle.T_SUB);
@@ -233,7 +327,8 @@ final class TvV17LiveScreen {
     }
 
     private void addHeaderPill(LinearLayout bar, TvLivePill pill) {
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2, a.dp(TvLiveStyle.PILL_HEIGHT));
+        LinearLayout.LayoutParams lp =
+                new LinearLayout.LayoutParams(-2, a.dp(TvLiveStyle.PILL_HEIGHT));
         lp.leftMargin = a.dp(TvLiveStyle.GRID);
         bar.addView(pill, lp);
     }
@@ -245,79 +340,103 @@ final class TvV17LiveScreen {
         body.addView(columns, new FrameLayout.LayoutParams(-1, -1));
         int widthDp = Math.round(a.windowWidth() / a.getResources().getDisplayMetrics().density);
         int usableWidth = Math.max(360, widthDp - 2 * TvLiveStyle.PAGE_X);
-        rail = new TvLiveGroupRail(a, true, TvLiveStyle.GROUP_SETTLE_MS, new TvLiveGroupRail.Listener() {
-            @Override
-            public void onGroup(int index, boolean enter) {
-                selectGroup(index, enter);
-            }
+        rail =
+                new TvLiveGroupRail(
+                        a,
+                        true,
+                        TvLiveStyle.GROUP_SETTLE_MS,
+                        new TvLiveGroupRail.Listener() {
+                            @Override
+                            public void onGroup(int index, boolean enter) {
+                                selectGroup(index, enter);
+                            }
 
-            @Override
-            public void onManage() {
-                showGroupManager();
-            }
+                            @Override
+                            public void onManage() {
+                                showGroupManager();
+                            }
 
-            @Override
-            public boolean onKey(View row, int index, int key, KeyEvent event) {
-                if (event.getAction() != KeyEvent.ACTION_DOWN) return false;
-                if (key == KeyEvent.KEYCODE_DPAD_LEFT) {
-                    FocusMotion.nudgeBoundary(a, row, key);
-                    return true;
-                }
-                if (key == KeyEvent.KEYCODE_DPAD_UP && index == 0) {
-                    sourcePill.requestFocus();
-                    return true;
-                }
-                return false;
-            }
-        });
-        columns.addView(rail, new LinearLayout.LayoutParams(a.dp(Math.min(164, usableWidth / 5)), -1));
+                            @Override
+                            public boolean onKey(View row, int index, int key, KeyEvent event) {
+                                if (event.getAction() != KeyEvent.ACTION_DOWN) return false;
+                                if (key == KeyEvent.KEYCODE_DPAD_LEFT) {
+                                    FocusMotion.nudgeBoundary(a, row, key);
+                                    return true;
+                                }
+                                if (key == KeyEvent.KEYCODE_DPAD_UP && index == 0) {
+                                    sourcePill.requestFocus();
+                                    return true;
+                                }
+                                return false;
+                            }
+                        });
+        columns.addView(
+                rail, new LinearLayout.LayoutParams(a.dp(Math.min(164, usableWidth / 5)), -1));
 
-        adapter = new TvLiveChannelAdapter(a, false, new TvLiveChannelAdapter.Listener() {
-            @Override
-            public void onFocus(ChannelVm row, int position) {
-                if (boundGroup != activeGroup()) return;
-                if (openedAt > 0) {
-                    long now = android.os.SystemClock.elapsedRealtime();
-                    android.util.Log.d("TvV17LiveScreen", "first focusMs=" + (now - openedAt)
-                            + " shellMs=" + (shellReadyAt - openedAt)
-                            + " catalogueMs=" + (catalogReadyAt - shellReadyAt));
-                    openedAt = 0;
-                }
-                menuRelease.reset();
-                if (searchQuery.isEmpty()) positions.remember(activeGroupName, row.channelOrderKey);
-                pendingInspector = row;
-                a.ui.removeCallbacks(bindInspector);
-                a.ui.postDelayed(bindInspector, TvLiveStyle.INSPECTOR_SETTLE_MS);
-            }
+        adapter =
+                new TvLiveChannelAdapter(
+                        a,
+                        false,
+                        new TvLiveChannelAdapter.Listener() {
+                            @Override
+                            public void onFocus(ChannelVm row, int position) {
+                                if (boundGroup != activeGroup()) return;
+                                if (openedAt > 0) {
+                                    long now = android.os.SystemClock.elapsedRealtime();
+                                    android.util.Log.d(
+                                            "TvV17LiveScreen",
+                                            "first focusMs="
+                                                    + (now - openedAt)
+                                                    + " shellMs="
+                                                    + (shellReadyAt - openedAt)
+                                                    + " catalogueMs="
+                                                    + (catalogReadyAt - shellReadyAt));
+                                    openedAt = 0;
+                                }
+                                menuRelease.reset();
+                                if (searchQuery.isEmpty())
+                                    positions.remember(activeGroupName, row.channelOrderKey);
+                                pendingInspector = row;
+                                a.ui.removeCallbacks(bindInspector);
+                                a.ui.postDelayed(bindInspector, TvLiveStyle.INSPECTOR_SETTLE_MS);
+                            }
 
-            @Override
-            public void onBlur() {
-                menuRelease.reset();
-            }
+                            @Override
+                            public void onBlur() {
+                                menuRelease.reset();
+                            }
 
-            @Override
-            public void onProgrammeChanged(ChannelVm row) {
-                if (pendingInspector != null && pendingInspector.channel == row.channel) pendingInspector = row;
-                if (inspected != null && inspected.channel == row.channel) bindInspector(row);
-            }
+                            @Override
+                            public void onProgrammeChanged(ChannelVm row) {
+                                if (pendingInspector != null
+                                        && pendingInspector.channel == row.channel)
+                                    pendingInspector = row;
+                                if (inspected != null && inspected.channel == row.channel)
+                                    bindInspector(row);
+                            }
 
-            @Override
-            public void onPlay(ChannelVm row, int position) {
-                if (boundGroup != activeGroup()) return;
-                if (reordering) finishReorder(row.channelOrderKey);
-                else play(row.channel, row.channelOrderKey, 0);
-            }
+                            @Override
+                            public void onPlay(ChannelVm row, int position) {
+                                if (boundGroup != activeGroup()) return;
+                                if (reordering) finishReorder(row.channelOrderKey);
+                                else play(row.channel, row.channelOrderKey, 0);
+                            }
 
-            @Override
-            public boolean onKey(View view, ChannelVm row, int position, int key, KeyEvent event) {
-                return onChannelKey(view, row, position, key, event);
-            }
+                            @Override
+                            public boolean onKey(
+                                    View view,
+                                    ChannelVm row,
+                                    int position,
+                                    int key,
+                                    KeyEvent event) {
+                                return onChannelKey(view, row, position, key, event);
+                            }
 
-            @Override
-            public void onMenu(ChannelVm row, int position) {
-                if (boundGroup == activeGroup()) showChannelMenu(row);
-            }
-        });
+                            @Override
+                            public void onMenu(ChannelVm row, int position) {
+                                if (boundGroup == activeGroup()) showChannelMenu(row);
+                            }
+                        });
         channels = adapter.createList();
         channels.setTag("v17-live-channel-list");
         LinearLayout.LayoutParams listParams = new LinearLayout.LayoutParams(0, -1, 1f);
@@ -329,13 +448,21 @@ final class TvV17LiveScreen {
         int inset = a.dp(usableWidth < 752 ? 12 : 20);
         panel.setPadding(inset, inset, inset, inset);
         panel.setBackground(TvLiveStyle.panel(a, TvLiveStyle.PANEL_RADIUS));
-        columns.addView(panel, new LinearLayout.LayoutParams(
-                a.dp(Math.min(416, (usableWidth * 45) / 100)), -1));
+        columns.addView(
+                panel,
+                new LinearLayout.LayoutParams(a.dp(Math.min(416, (usableWidth * 45) / 100)), -1));
         inspector = new TvLiveEpgCard(a, TvLiveEpgCard.Mode.GUIDE);
         panel.addView(inspector, new LinearLayout.LayoutParams(-1, 0, 1f));
-        watch = new TvLivePill(a, "立即观看", TvLiveGlyphs.Icon.PLAY, "v17-live-inspector-play", () -> {
-            if (inspected != null) play(inspected.channel, inspected.channelOrderKey, 0);
-        });
+        watch =
+                new TvLivePill(
+                        a,
+                        "立即观看",
+                        TvLiveGlyphs.Icon.PLAY,
+                        "v17-live-inspector-play",
+                        () -> {
+                            if (inspected != null)
+                                play(inspected.channel, inspected.channelOrderKey, 0);
+                        });
         watch.setIdle(0xff27443f);
         int pillHeight = a.dp(TvLiveStyle.PILL_HEIGHT);
         panel.addView(watch, new LinearLayout.LayoutParams(-1, pillHeight));
@@ -344,31 +471,40 @@ final class TvV17LiveScreen {
         LinearLayout.LayoutParams actionParams = new LinearLayout.LayoutParams(-1, pillHeight);
         actionParams.topMargin = a.dp(TvLiveStyle.PILL_PADDING);
         panel.addView(actions, actionParams);
-        favorite = new TvLivePill(a, "收藏", TvLiveGlyphs.Icon.STAR_OUTLINE, "v17-live-inspector-fav", () -> {
-            if (inspected != null) toggleFavorite(inspected);
-        });
+        favorite =
+                new TvLivePill(
+                        a,
+                        "收藏",
+                        TvLiveGlyphs.Icon.STAR_OUTLINE,
+                        "v17-live-inspector-fav",
+                        () -> {
+                            if (inspected != null) toggleFavorite(inspected);
+                        });
         favorite.setContentDescription("收藏频道");
-        programme = new TvLivePill(a, "节目单", null, "v17-live-inspector-epg", () -> showProgramme(inspected));
+        programme =
+                new TvLivePill(
+                        a, "节目单", null, "v17-live-inspector-epg", () -> showProgramme(inspected));
         addInspectorPill(actions, favorite, 1f);
         addInspectorPill(actions, programme, 1f);
         for (TvLivePill pill : new TvLivePill[] {watch, favorite, programme}) {
-            pill.setOnKeyListener((view, key, event) -> {
-                if (event.getAction() != KeyEvent.ACTION_DOWN) return false;
-                if (key == KeyEvent.KEYCODE_DPAD_LEFT) {
-                    if (pill == programme) favorite.requestFocus();
-                    else focusInspectedChannel();
-                } else if (key == KeyEvent.KEYCODE_DPAD_RIGHT) {
-                    if (pill == favorite) programme.requestFocus();
-                    else FocusMotion.nudgeBoundary(a, view, key);
-                } else if (key == KeyEvent.KEYCODE_DPAD_DOWN) {
-                    if (pill == watch) programme.requestFocus();
-                    else FocusMotion.nudgeBoundary(a, view, key);
-                } else if (key == KeyEvent.KEYCODE_DPAD_UP) {
-                    if (pill != watch && watch.isFocusable()) watch.requestFocus();
-                    else searchPill.requestFocus();
-                } else return false;
-                return true;
-            });
+            pill.setOnKeyListener(
+                    (view, key, event) -> {
+                        if (event.getAction() != KeyEvent.ACTION_DOWN) return false;
+                        if (key == KeyEvent.KEYCODE_DPAD_LEFT) {
+                            if (pill == programme) favorite.requestFocus();
+                            else focusInspectedChannel();
+                        } else if (key == KeyEvent.KEYCODE_DPAD_RIGHT) {
+                            if (pill == favorite) programme.requestFocus();
+                            else FocusMotion.nudgeBoundary(a, view, key);
+                        } else if (key == KeyEvent.KEYCODE_DPAD_DOWN) {
+                            if (pill == watch) programme.requestFocus();
+                            else FocusMotion.nudgeBoundary(a, view, key);
+                        } else if (key == KeyEvent.KEYCODE_DPAD_UP) {
+                            if (pill != watch && watch.isFocusable()) watch.requestFocus();
+                            else searchPill.requestFocus();
+                        } else return false;
+                        return true;
+                    });
         }
         bindInspector(null);
     }
@@ -400,7 +536,8 @@ final class TvV17LiveScreen {
         card.setPadding(a.dp(24), a.dp(24), a.dp(24), a.dp(24));
         card.setBackground(TvLiveStyle.panel(a, TvLiveStyle.PANEL_RADIUS));
         if (!failed && !busy && searchQuery.isEmpty()) {
-            card.addView(new BroadcastGlyph(a, TvLiveStyle.TEXT),
+            card.addView(
+                    new BroadcastGlyph(a, TvLiveStyle.TEXT),
                     new LinearLayout.LayoutParams(a.dp(48), a.dp(48)));
             a.gap(card, TvLiveStyle.GRID);
         }
@@ -419,48 +556,85 @@ final class TvV17LiveScreen {
             buttons.setGravity(Gravity.CENTER);
             card.addView(buttons, new LinearLayout.LayoutParams(-1, a.dp(TvLiveStyle.PILL_HEIGHT)));
             if (failed) {
-                addMessagePill(buttons, "重试", TvLiveGlyphs.Icon.REFRESH, "v17-live-retry",
+                addMessagePill(
+                        buttons,
+                        "重试",
+                        TvLiveGlyphs.Icon.REFRESH,
+                        "v17-live-retry",
                         () -> loadActiveSource(true));
-                addMessagePill(buttons, "切换源", TvLiveGlyphs.Icon.CHEVRON_DOWN, "v17-live-switch-source",
+                addMessagePill(
+                        buttons,
+                        "切换源",
+                        TvLiveGlyphs.Icon.CHEVRON_DOWN,
+                        "v17-live-switch-source",
                         this::chooseSource);
             } else if (!searchQuery.isEmpty()) {
-                addMessagePill(buttons, "重新搜索", TvLiveGlyphs.Icon.SEARCH, "v17-live-edit-search",
+                addMessagePill(
+                        buttons,
+                        "重新搜索",
+                        TvLiveGlyphs.Icon.SEARCH,
+                        "v17-live-edit-search",
                         this::editSearch);
-                addMessagePill(buttons, "清除搜索", null, "v17-live-clear-search", () -> applyQuery(""));
+                addMessagePill(
+                        buttons, "清除搜索", null, "v17-live-clear-search", () -> applyQuery(""));
             } else if (rawCatalog != null && rawCatalog.channelCount() > 0) {
-                addMessagePill(buttons, "分组管理", null, "v17-live-show-groups", this::showGroupManager);
-                addMessagePill(buttons, "切换源", TvLiveGlyphs.Icon.CHEVRON_DOWN,
-                        "v17-live-switch-source", this::chooseSource);
+                addMessagePill(
+                        buttons, "分组管理", null, "v17-live-show-groups", this::showGroupManager);
+                addMessagePill(
+                        buttons,
+                        "切换源",
+                        TvLiveGlyphs.Icon.CHEVRON_DOWN,
+                        "v17-live-switch-source",
+                        this::chooseSource);
             } else {
-                addMessagePill(buttons, "导入直播源", null, "v17-live-empty-import",
+                addMessagePill(
+                        buttons,
+                        "导入直播源",
+                        null,
+                        "v17-live-empty-import",
                         () -> SourceController.showLiveImportDialog(a));
-                addMessagePill(buttons, "扫码导入", TvLiveGlyphs.Icon.QR, "v17-live-qr-import",
+                addMessagePill(
+                        buttons,
+                        "扫码导入",
+                        TvLiveGlyphs.Icon.QR,
+                        "v17-live-qr-import",
                         this::openQrImport);
                 if (a.config != null) {
-                    addMessagePill(buttons, "订阅开关", null, "v17-live-feeds", this::showSubscriptions);
+                    addMessagePill(
+                            buttons, "订阅开关", null, "v17-live-feeds", this::showSubscriptions);
                 }
             }
             View target = buttons.getChildAt(0);
             a.tvInitialFocus = target;
-            card.post(() -> {
-                if (active() && target.isShown() && (a.getCurrentFocus() == null
-                        || !a.getCurrentFocus().isShown())) target.requestFocus();
-            });
+            card.post(
+                    () -> {
+                        if (active()
+                                && target.isShown()
+                                && (a.getCurrentFocus() == null || !a.getCurrentFocus().isShown()))
+                            target.requestFocus();
+                    });
         }
-        int width = Math.max(1, Math.min(a.dp(480), a.windowWidth() - a.dp(2 * TvLiveStyle.PAGE_X)));
-        FrameLayout.LayoutParams cardParams = new FrameLayout.LayoutParams(width, -2, Gravity.CENTER);
+        int width =
+                Math.max(1, Math.min(a.dp(480), a.windowWidth() - a.dp(2 * TvLiveStyle.PAGE_X)));
+        FrameLayout.LayoutParams cardParams =
+                new FrameLayout.LayoutParams(width, -2, Gravity.CENTER);
         message.addView(card, cardParams);
     }
 
     private void addMessagePill(
-            LinearLayout buttons, String text, TvLiveGlyphs.Icon icon, String tag, Runnable action) {
+            LinearLayout buttons,
+            String text,
+            TvLiveGlyphs.Icon icon,
+            String tag,
+            Runnable action) {
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, -1, 1f);
         if (buttons.getChildCount() != 0) lp.leftMargin = a.dp(12);
         buttons.addView(new TvLivePill(a, text, icon, tag, action), lp);
     }
 
     private boolean active() {
-        return a.root == pageRoot && !a.isFinishing()
+        return a.root == pageRoot
+                && !a.isFinishing()
                 && context.matches(a.config, a.privateMode, a.engineEpoch);
     }
 
@@ -470,17 +644,323 @@ final class TvV17LiveScreen {
 
     private LiveCatalog.Group activeGroup() {
         return activeGroupIdx >= 0 && activeGroupIdx < displayGroups.size()
-                ? displayGroups.get(activeGroupIdx) : null;
+                ? displayGroups.get(activeGroupIdx)
+                : null;
+    }
+
+    private static final class PrepareInput {
+        final LiveCatalog.Source source;
+        final int sourceIdx;
+        final Set<String> favorites;
+        final Set<String> blockedGroups;
+        final Map<String, List<String>> rawOrders;
+        final Map<String, List<String>> mergedOrders;
+        final Set<String> mergedResetGroups;
+        final String udpxy;
+        final LiveEpgService.Guide cachedGuide;
+        final LiveLineMemory.LastSuccessRecord record;
+        final String legacyLastChannelKey;
+        final boolean shouldResolveRemembered;
+
+        PrepareInput(
+                LiveCatalog.Source source,
+                int sourceIdx,
+                Set<String> favorites,
+                Set<String> blockedGroups,
+                Map<String, List<String>> rawOrders,
+                Map<String, List<String>> mergedOrders,
+                Set<String> mergedResetGroups,
+                String udpxy,
+                LiveEpgService.Guide cachedGuide,
+                LiveLineMemory.LastSuccessRecord record,
+                String legacyLastChannelKey,
+                boolean shouldResolveRemembered) {
+            this.source = source;
+            this.sourceIdx = sourceIdx;
+            this.favorites = favorites;
+            this.blockedGroups = blockedGroups;
+            this.rawOrders = rawOrders;
+            this.mergedOrders = mergedOrders;
+            this.mergedResetGroups = mergedResetGroups;
+            this.udpxy = udpxy == null ? "" : udpxy;
+            this.cachedGuide = cachedGuide;
+            this.record = record;
+            this.legacyLastChannelKey = legacyLastChannelKey == null ? "" : legacyLastChannelKey;
+            this.shouldResolveRemembered = shouldResolveRemembered;
+        }
+    }
+
+    private static final class PreparedCatalog {
+        final LiveCatalog.Catalog catalog;
+        final LiveSession opened;
+        final Set<String> favorites;
+        final LiveAutoPlayPolicy.ResolvedTarget resolvedTarget;
+        final boolean lookupDone;
+        final String legacyGroupName;
+        final String legacyChannelOrderKey;
+
+        PreparedCatalog(
+                LiveCatalog.Catalog catalog,
+                LiveSession opened,
+                Set<String> favorites,
+                LiveAutoPlayPolicy.ResolvedTarget resolvedTarget,
+                boolean lookupDone,
+                String legacyGroupName,
+                String legacyChannelOrderKey) {
+            this.catalog = catalog;
+            this.opened = opened;
+            this.favorites = favorites;
+            this.resolvedTarget = resolvedTarget;
+            this.lookupDone = lookupDone;
+            this.legacyGroupName = legacyGroupName == null ? "" : legacyGroupName;
+            this.legacyChannelOrderKey = legacyChannelOrderKey == null ? "" : legacyChannelOrderKey;
+        }
+    }
+
+    private PrepareInput capturePrepareInput(
+            LiveCatalog.Source source,
+            int sourceIdx,
+            LiveLineMemory.LastSuccessRecord record,
+            boolean shouldResolveRemembered) {
+        Set<String> favs = LivePreferences.loadFavorites(a);
+        Set<String> blocked = LivePreferences.loadBlockedGroups(a);
+        Map<String, List<String>> rawOrders = LivePreferences.loadGroupOrders(a, false);
+        Map<String, List<String>> mergedOrders = LivePreferences.loadGroupOrders(a, true);
+        Set<String> mergedResets = LivePreferences.loadMergedResetGroups(a);
+        String udpxy = a.prefs != null ? a.prefs.getString(Prefs.LIVE_UDPXY_URL, "") : "";
+        LiveEpgService.Guide cachedGuide = LiveController.peekCachedGuide(a, source);
+        String legacyKey = "";
+        if (shouldResolveRemembered && source != null && !a.privateMode) {
+            legacyKey = LiveController.lineMemory(a).lastChannel(source.selectionKey());
+        }
+        return new PrepareInput(
+                source,
+                sourceIdx,
+                favs,
+                blocked,
+                rawOrders,
+                mergedOrders,
+                mergedResets,
+                udpxy,
+                cachedGuide,
+                record,
+                legacyKey,
+                shouldResolveRemembered);
+    }
+
+    private static PreparedCatalog prepareCatalogOffUi(
+            LiveCatalog.Catalog catalog, PrepareInput input) {
+        Map<String, List<String>> effectiveOrders =
+                LivePreferences.resolveEffectiveGroupOrders(
+                        catalog, input.rawOrders, input.mergedOrders, input.mergedResetGroups);
+        LiveSession opened =
+                new LiveSession(
+                        input.source,
+                        catalog,
+                        input.favorites,
+                        input.blockedGroups,
+                        effectiveOrders);
+        opened.epgGuide = input.cachedGuide;
+        LiveAutoPlayPolicy.ResolvedTarget resolved = null;
+        boolean lookupDone = false;
+        String legacyGroup = "";
+        String legacyOrderKey = "";
+        if (input.shouldResolveRemembered) {
+            if (input.record != null
+                    && input.source != null
+                    && LiveLineMemory.sourceScopeDigest(input.source.selectionKey())
+                            .equals(input.record.sourceScopeDigest)) {
+                resolved =
+                        LiveAutoPlayPolicy.resolveTargetChannel(
+                                input.source,
+                                input.sourceIdx,
+                                opened,
+                                input.blockedGroups,
+                                input.record,
+                                input.udpxy,
+                                LocalProxy::rewrite);
+                lookupDone = true;
+            }
+            if (resolved == null && !input.legacyLastChannelKey.isEmpty()) {
+                String[] legacyHit =
+                        LiveAutoPlayPolicy.resolveLegacyListChannel(
+                                opened, input.legacyLastChannelKey);
+                if (legacyHit != null) {
+                    legacyGroup = legacyHit[0];
+                    legacyOrderKey = legacyHit[1];
+                }
+            }
+        }
+        return new PreparedCatalog(
+                catalog,
+                opened,
+                input.favorites,
+                resolved,
+                lookupDone,
+                legacyGroup,
+                legacyOrderKey);
+    }
+
+    private void loadAutoPlayTargetSource() {
+        final LiveCatalog.Source source = activeSource();
+        final int targetSrcIdx = activeSourceIdx;
+        if (source == null || pendingAutoPlayRecord == null || autoPlayIntent == null) {
+            cancelAutoPlayIntent();
+            loadActiveSource(false);
+            return;
+        }
+        final int serial = ++loadSerial;
+        final int expectedGen = a.generation;
+        final LiveController.CatalogConfigSnapshot frozenSnap =
+                LiveController.snapshotConfig(a, source);
+        final PrepareInput prepInput =
+                capturePrepareInput(source, targetSrcIdx, pendingAutoPlayRecord, true);
+        rawCatalog = null;
+        session = null;
+        failure = "";
+        loading = true;
+        updateHeaderStatus();
+        final LiveCatalog.Catalog cached = LiveController.peekCachedCatalog(frozenSnap);
+        if (cached == null) {
+            showMessage("正在直达上次频道", "按返回键可取消", false, true);
+        }
+        a.submitPage(
+                () -> {
+                    try {
+                        LiveCatalog.Catalog catalog =
+                                cached != null
+                                        ? cached
+                                        : LiveController.loadCatalog(a, source, frozenSnap, false);
+                        PreparedCatalog prepared = prepareCatalogOffUi(catalog, prepInput);
+                        a.ui.post(
+                                () -> {
+                                    if (serial != loadSerial
+                                            || !active()
+                                            || a.generation != expectedGen
+                                            || !frozenSnap.equals(
+                                                    LiveController.snapshotConfig(a, source))) {
+                                        return;
+                                    }
+                                    finishAutoPlayTargetLoad(source, targetSrcIdx, prepared);
+                                });
+                    } catch (Exception error) {
+                        a.ui.post(
+                                () -> {
+                                    if (serial != loadSerial
+                                            || !active()
+                                            || a.generation != expectedGen) {
+                                        return;
+                                    }
+                                    cancelAutoPlayIntent();
+                                    loading = false;
+                                    failure = "请检查网络或直播源配置，也可以切换到其他源。";
+                                    updateHeaderStatus();
+                                    showMessage("直播源加载失败", failure, true, false);
+                                });
+                    }
+                });
+    }
+
+    private void finishAutoPlayTargetLoad(
+            LiveCatalog.Source source, int sourceIdx, PreparedCatalog prepared) {
+        LiveLineMemory.LastSuccessRecord record = pendingAutoPlayRecord;
+        LiveAutoPlayPolicy.AutoPlayIntent intent = autoPlayIntent;
+        if (record == null || intent == null || !intent.isActive(a.generation)) {
+            cancelAutoPlayIntent();
+            acceptCatalog(source, prepared);
+            return;
+        }
+        LiveSession opened = prepared.opened;
+        LiveAutoPlayPolicy.ResolvedTarget target = prepared.resolvedTarget;
+        if (target != null && intent.consume(a.generation)) {
+            cancelAutoPlayIntent();
+            rawCatalog = prepared.catalog;
+            session = opened;
+            a.liveSession = opened;
+            loading = false;
+            firstCatalog = false;
+            loadedAt = System.currentTimeMillis();
+            activeGroupIdx = target.groupIndex;
+            activeGroupName = target.groupName;
+            pendingFocusChannelKey = target.channelOrderKey;
+            rememberReturnFocus(
+                    source.selectionKey(),
+                    target.groupName,
+                    target.channelOrderKey,
+                    target.channel);
+            final int launchGen = a.generation;
+            final int expectedAttemptId = a.livePlaybackAttemptSeq + 1;
+            a.setLiveAutoPlayRecovery(
+                    new LiveAutoPlayPolicy.PrePlayerRecovery(
+                            launchGen,
+                            expectedAttemptId,
+                            () -> recoverListAfterAutoPlayFailure(source, prepared, target)));
+            boolean launched =
+                    LiveController.playFromCatalog(
+                            a,
+                            source,
+                            prepared.catalog,
+                            target.channel,
+                            target.stream,
+                            context,
+                            false,
+                            true,
+                            target.groupName);
+            if (launched) {
+                return;
+            }
+            a.clearLiveAutoPlayRecovery();
+        }
+        cancelAutoPlayIntent();
+        acceptCatalog(source, prepared);
+    }
+
+    private void recoverListAfterAutoPlayFailure(
+            LiveCatalog.Source source,
+            PreparedCatalog prepared,
+            LiveAutoPlayPolicy.ResolvedTarget target) {
+        if (!active() || (a.current != null && a.current.player)) return;
+        cancelAutoPlayIntent();
+        if (target != null) {
+            activeGroupName = target.groupName;
+            pendingFocusChannelKey = target.channelOrderKey;
+            if (target.channel != null && !target.channel.mergedRawOrderKeys.isEmpty()) {
+                pendingFocusRawKeys = new ArrayList<>(target.channel.mergedRawOrderKeys);
+            }
+        }
+        acceptCatalog(source, prepared);
     }
 
     private void loadActiveSource(boolean force) {
+        cancelAutoPlayIntent();
         LiveCatalog.Source source = activeSource();
         if (source == null) return;
         adapter.flushOrder();
         resetReorder();
-        a.prefs.edit().putString(Prefs.LIVE_LAST_SOURCE_URL, source.selectionKey()).apply();
+        if (!a.privateMode) {
+            a.prefs.edit().putString(Prefs.LIVE_LAST_SOURCE_URL, source.selectionKey()).apply();
+        }
         final int serial = ++loadSerial;
-        if (inspected != null && rawCatalog != null) pendingFocusChannelKey = inspected.channelOrderKey;
+        final int expectedGen = a.generation;
+        final int srcIdx = activeSourceIdx;
+        final LiveController.CatalogConfigSnapshot frozenSnap =
+                LiveController.snapshotConfig(a, source);
+        if (inspected != null && rawCatalog != null && pendingFocusChannelKey.isEmpty()) {
+            pendingFocusChannelKey = inspected.channelOrderKey;
+            if (inspected.channel != null && !inspected.channel.mergedRawOrderKeys.isEmpty()) {
+                pendingFocusRawKeys = new ArrayList<>(inspected.channel.mergedRawOrderKeys);
+            }
+        }
+        boolean returning =
+                pendingReturnFocus != null
+                        && (pendingReturnFocus.sourceUrl.isEmpty()
+                                || sourceMatchesKey(source, pendingReturnFocus.sourceUrl));
+        boolean resolveRemembered =
+                !returning && !a.privateMode && pendingFocusChannelKey.isEmpty();
+        LiveLineMemory.LastSuccessRecord record =
+                resolveRemembered ? LiveController.lineMemory(a).lastSuccessRecord() : null;
+        final PrepareInput prepInput =
+                capturePrepareInput(source, srcIdx, record, resolveRemembered);
         rawCatalog = null;
         channelBindPending = false;
         deferredGuideRefresh = false;
@@ -493,59 +973,86 @@ final class TvV17LiveScreen {
         numberInput.clear();
         bindInspector(null);
         updateHeaderStatus();
-        if (!force) {
-            LiveCatalog.Catalog cached = LiveController.peekCachedCatalog(a, source);
-            if (cached != null) {
-                acceptCatalog(source, cached);
-                return;
-            }
+        final LiveCatalog.Catalog cached =
+                force ? null : LiveController.peekCachedCatalog(frozenSnap);
+        if (cached == null) {
+            showMessage(force ? "正在刷新频道" : "正在读取频道列表", "", false, true);
         }
-        showMessage(force ? "正在刷新频道" : "正在读取频道列表", "", false, true);
-        a.submitPage(() -> {
-            try {
-                LiveCatalog.Catalog catalog = LiveController.loadCatalog(a, source, force);
-                a.ui.post(() -> {
-                    if (serial == loadSerial && active()) acceptCatalog(source, catalog);
+        a.submitPage(
+                () -> {
+                    try {
+                        LiveCatalog.Catalog catalog =
+                                cached != null
+                                        ? cached
+                                        : LiveController.loadCatalog(a, source, frozenSnap, force);
+                        PreparedCatalog prepared = prepareCatalogOffUi(catalog, prepInput);
+                        a.ui.post(
+                                () -> {
+                                    if (serial == loadSerial
+                                            && active()
+                                            && a.generation == expectedGen
+                                            && frozenSnap.equals(
+                                                    LiveController.snapshotConfig(a, source))) {
+                                        acceptCatalog(source, prepared);
+                                    }
+                                });
+                    } catch (Exception error) {
+                        a.ui.post(
+                                () -> {
+                                    if (serial != loadSerial
+                                            || !active()
+                                            || a.generation != expectedGen) return;
+                                    loading = false;
+                                    failure = "请检查网络或直播源配置，也可以切换到其他源。";
+                                    updateHeaderStatus();
+                                    showMessage("直播源加载失败", failure, true, false);
+                                });
+                    }
                 });
-            } catch (Exception error) {
-                a.ui.post(() -> {
-                    if (serial != loadSerial || !active()) return;
-                    loading = false;
-                    failure = "请检查网络或直播源配置，也可以切换到其他源。";
-                    updateHeaderStatus();
-                    showMessage("直播源加载失败", failure, true, false);
-                });
-            }
-        });
     }
 
-    private void acceptCatalog(LiveCatalog.Source source, LiveCatalog.Catalog catalog) {
+    private void acceptCatalog(LiveCatalog.Source source, PreparedCatalog prepared) {
         catalogReadyAt = android.os.SystemClock.elapsedRealtime();
         boolean initial = firstCatalog;
         firstCatalog = false;
-        boolean returning = pendingReturnFocus != null
-                && (pendingReturnFocus.sourceUrl.isEmpty() || pendingReturnFocus.sourceUrl.equals(source.url));
+        boolean returning =
+                pendingReturnFocus != null
+                        && (pendingReturnFocus.sourceUrl.isEmpty()
+                                || sourceMatchesKey(source, pendingReturnFocus.sourceUrl));
         if (initial && returning) clearReturnFocus();
-        rawCatalog = catalog;
-        LiveSession opened = LivePreferences.openSession(a, source, catalog);
-        opened.epgGuide = LiveController.peekCachedGuide(a, source);
+        rawCatalog = prepared.catalog;
+        LiveSession opened = prepared.opened;
+        favorites = prepared.favorites;
         session = opened;
         a.liveSession = opened;
         loading = false;
         loadedAt = System.currentTimeMillis();
-        rebuildDisplay(true, false);
-        LiveCatalog.Channel last = focusRememberedChannel(source, opened, returning);
-        if (initial && !returning && last != null && LiveController.lineMemory(a).autoPlayLastChannel()) {
-            play(last, pendingFocusChannelKey, 0);
+        // Reuse the off-UI resolved remembered channel BEFORE binding the list so we never
+        // re-run LiveAutoPlayPolicy.resolveTargetChannel or double-render channels on UI thread.
+        if (!returning
+                && !a.privateMode
+                && searchQuery.isEmpty()
+                && pendingFocusChannelKey.isEmpty()) {
+            if (prepared.resolvedTarget != null) {
+                activeGroupName = prepared.resolvedTarget.groupName;
+                pendingFocusChannelKey = prepared.resolvedTarget.channelOrderKey;
+            } else if (!prepared.legacyChannelOrderKey.isEmpty()) {
+                activeGroupName = prepared.legacyGroupName;
+                pendingFocusChannelKey = prepared.legacyChannelOrderKey;
+            }
         }
-        LiveController.ensureEpgGuideAsync(a, opened, () -> {
-            if (!active() || session != opened || a.liveSession != opened) return;
-            updateHeaderStatus();
-            // An EPG snapshot can arrive before the first channel batch. Never
-            // cancel that batch (and its focus request) just to paint subtitles.
-            if (channelBindPending) deferredGuideRefresh = true;
-            else refreshProgrammeRows();
-        });
+        rebuildDisplay(true, false);
+        LiveController.ensureEpgGuideAsync(
+                a,
+                opened,
+                () -> {
+                    if (!active() || session != opened || a.liveSession != opened) return;
+                    updateHeaderStatus();
+                    // An EPG snapshot can arrive before the first channel batch. Never
+                    // cancel that batch (and its focus request) just to paint subtitles.
+                    if (channelBindPending) deferredGuideRefresh = true;
+                    else refreshProgrammeRows();
+                });
     }
 
     private void refreshProgrammeRows() {
@@ -553,30 +1060,9 @@ final class TvV17LiveScreen {
         else rebuildDisplay(false);
     }
 
-    private LiveCatalog.Channel focusRememberedChannel(LiveCatalog.Source source, LiveSession opened,
-            boolean returning) {
-        if (returning || a.privateMode) return null;
-        String key = LiveController.lineMemory(a).lastChannel(source.selectionKey());
-        if (key.isEmpty()) return null;
-        for (LiveCatalog.Channel remembered : opened.channels) {
-            if (!key.equals(LiveLineMemory.channelKey(remembered))) continue;
-            for (int i = 0; i < displayGroups.size(); i++) {
-                LiveCatalog.Group group = displayGroups.get(i);
-                int position = group.channels.indexOf(remembered);
-                if (position < 0) continue;
-                activeGroupIdx = i;
-                activeGroupName = group.name;
-                pendingFocusChannelKey = LivePreferences.channelOrderKeyAt(group.channels, position);
-                rail.setActive(i);
-                renderChannels(true);
-                return remembered;
-            }
-        }
-        return null;
-    }
-
     private String sourceLabel(LiveCatalog.Source source) {
-        return LiveQualityPolicy.MERGED_SOURCE_URL.equals(source.url) ? "智能聚合"
+        return LiveQualityPolicy.MERGED_SOURCE_URL.equals(source.url)
+                ? "智能聚合"
                 : TvLiveGuideLayout.safeName(source.name, "直播源 " + (sources.indexOf(source) + 1));
     }
 
@@ -597,19 +1083,34 @@ final class TvV17LiveScreen {
         else if (!failure.isEmpty()) headerStatus.setText("加载失败");
         else if (rawCatalog == null) headerStatus.setText("暂无直播源");
         else if (searchQuery.isEmpty()) {
-            headerStatus.setText("共 " + rawCatalog.channelCount() + " 台 · 更新于 "
-                    + clockFormat.format(new Date(loadedAt)));
+            headerStatus.setText(
+                    "共 "
+                            + rawCatalog.channelCount()
+                            + " 台 · 更新于 "
+                            + clockFormat.format(new Date(loadedAt)));
         } else {
             LiveCatalog.Group group = activeGroup();
-            headerStatus.setText("搜索「" + searchQuery + "」 · "
-                    + (group == null ? 0 : group.channels.size()) + " 台");
+            headerStatus.setText(
+                    "搜索「"
+                            + searchQuery
+                            + "」 · "
+                            + (group == null ? 0 : group.channels.size())
+                            + " 台");
         }
-        if (!loading && session != null && session.epgGuide != null && session.epgGuide.truncated()) {
+        if (!loading
+                && session != null
+                && session.epgGuide != null
+                && session.epgGuide.truncated()) {
             headerStatus.append(" · 节目单过大，已截断");
         }
-        hints.setText(reordering ? "上下键 移动频道    OK 或返回 完成排台"
-                : rawCatalog == null ? "" : !searchQuery.isEmpty() ? "确定 观看     返回 清除搜索"
-                : "左键 分组     右键 节目与收藏     确定 观看     长按确定 更多操作     数字 跳台");
+        hints.setText(
+                reordering
+                        ? "上下键 移动频道    OK 或返回 完成排台"
+                        : rawCatalog == null
+                                ? ""
+                                : !searchQuery.isEmpty()
+                                        ? "确定 观看     返回 清除搜索"
+                                        : "左键 分组     右键 节目与收藏     确定 观看     长按确定 更多操作     数字 跳台");
     }
 
     private void rebuildDisplay(boolean moveFocus) {
@@ -619,16 +1120,30 @@ final class TvV17LiveScreen {
     private void rebuildDisplay(boolean moveFocus, boolean refreshSession) {
         if (rawCatalog == null || session == null) return;
         if (refreshSession) adapter.flushOrder();
-        favorites = LivePreferences.loadFavorites(a);
-        Set<String> blocked = LivePreferences.loadBlockedGroups(a);
-        Map<String, List<String>> orders = LivePreferences.loadGroupOrders(a);
-        if (refreshSession) session.refresh(favorites, blocked, orders);
-        displayGroups = searchQuery.isEmpty() ? session.displayGroups : LivePreferences.buildDisplayGroups(
-                rawCatalog, favorites, blocked, searchQuery, orders, session.epgGuide);
+        if (refreshSession || !searchQuery.isEmpty()) {
+            favorites = LivePreferences.loadFavorites(a);
+            Set<String> blocked = LivePreferences.loadBlockedGroups(a);
+            Map<String, List<String>> orders =
+                    LivePreferences.loadGroupOrdersForCatalog(a, rawCatalog);
+            if (refreshSession) session.refresh(favorites, blocked, orders);
+            displayGroups =
+                    searchQuery.isEmpty()
+                            ? session.displayGroups
+                            : LivePreferences.buildDisplayGroups(
+                                    rawCatalog,
+                                    favorites,
+                                    blocked,
+                                    searchQuery,
+                                    orders,
+                                    session.epgGuide);
+        } else {
+            displayGroups = session.displayGroups;
+        }
         if (pendingReturnFocus != null && searchQuery.isEmpty() && !displayGroups.isEmpty()) {
-            String url = activeSource().url;
-            if (pendingReturnFocus.sourceUrl.isEmpty() || url == null || url.isEmpty()
-                    || url.equals(pendingReturnFocus.sourceUrl)) {
+            LiveCatalog.Source active = activeSource();
+            if (pendingReturnFocus.sourceUrl.isEmpty()
+                    || active == null
+                    || sourceMatchesKey(active, pendingReturnFocus.sourceUrl)) {
                 ReturnFocusMatch match = resolveReturnFocus(displayGroups, pendingReturnFocus);
                 if (match != null) {
                     activeGroupIdx = match.groupIndex;
@@ -642,9 +1157,11 @@ final class TvV17LiveScreen {
         LiveCatalog.Group group = activeGroup();
         String previousName = activeGroupName;
         activeGroupName = group == null ? "" : group.name;
-        if (reordering && (!TvLiveChannelActions.canReorder(group)
-                || (!previousName.isEmpty() && !previousName.equals(activeGroupName))
-                || !LivePreferences.assignGroupChannelKeys(group.channels).contains(reorderChannelKey))) {
+        if (reordering
+                && (!TvLiveChannelActions.canReorder(group)
+                        || (!previousName.isEmpty() && !previousName.equals(activeGroupName))
+                        || !LivePreferences.assignGroupChannelKeys(group.channels)
+                                .contains(reorderChannelKey))) {
             resetReorder();
         }
         updateHeaderStatus();
@@ -691,38 +1208,69 @@ final class TvV17LiveScreen {
         if (current == null) return;
         boolean sameGroup = boundGroup == group;
         ChannelVm target = currentInspectorTarget();
-        String key = !pendingFocusChannelKey.isEmpty() ? pendingFocusChannelKey
-                : sameGroup && target != null ? target.channelOrderKey
-                : searchQuery.isEmpty() ? positions.in(activeGroupName) : "";
+        String key =
+                !pendingFocusChannelKey.isEmpty()
+                        ? pendingFocusChannelKey
+                        : sameGroup && target != null
+                                ? target.channelOrderKey
+                                : searchQuery.isEmpty() ? positions.in(activeGroupName) : "";
+        List<String> rawFocusCandidates = pendingFocusRawKeys;
         pendingFocusChannelKey = "";
+        pendingFocusRawKeys = Collections.emptyList();
+        if (group != null
+                && !group.channels.isEmpty()
+                && (!key.isEmpty() || !rawFocusCandidates.isEmpty())) {
+            List<String> groupKeys = LivePreferences.assignGroupChannelKeys(group.channels);
+            if (key.isEmpty() || !groupKeys.contains(key)) {
+                String remapped = remapFocusKeyForGroup(group, groupKeys, key, rawFocusCandidates);
+                if (!remapped.isEmpty()) key = remapped;
+            }
+        }
+        final String resolvedKey = key;
         a.ui.removeCallbacks(bindInspector);
         pendingInspector = null;
         if (!sameGroup) bindInspector(null);
-        channels.setVisibility(group == null || group.channels.isEmpty() ? View.INVISIBLE : View.VISIBLE);
+        channels.setVisibility(
+                group == null || group.channels.isEmpty() ? View.INVISIBLE : View.VISIBLE);
         adapter.setReorderKey(reorderChannelKey);
         List<LiveCatalog.Channel> rows = group == null ? Collections.emptyList() : group.channels;
         channelBindPending = true;
-        adapter.submit(rows, current.channels, favorites, current.epgGuide, null, false, () -> {
-            if (!active() || session != current || activeGroup() != group) return;
-            channelBindPending = false;
-            boundGroup = group;
-            ChannelVm latest = currentInspectorTarget();
-            String restore = !moveFocus && sameGroup && latest != null ? latest.channelOrderKey : key;
-            int selected = Math.max(0, adapter.indexForKey(restore));
-            bindInspector(adapter.rowAt(selected));
-            if (moveFocus && !a.isOwnModalDialogShowing()) {
-                if (adapter.getItemCount() > 0) adapter.focusChannel(selected, !sameGroup && selected > 0);
-                else rail.focusActive();
-            }
-            if (deferredGuideRefresh) {
-                deferredGuideRefresh = false;
-                channels.postOnAnimation(() -> {
-                    if (active() && session == current && activeGroup() == group && !channelBindPending) {
-                        refreshProgrammeRows();
+        adapter.submit(
+                rows,
+                current.channels,
+                favorites,
+                current.epgGuide,
+                null,
+                false,
+                () -> {
+                    if (!active() || session != current || activeGroup() != group) return;
+                    channelBindPending = false;
+                    boundGroup = group;
+                    ChannelVm latest = currentInspectorTarget();
+                    String restore =
+                            !moveFocus && sameGroup && latest != null
+                                    ? latest.channelOrderKey
+                                    : resolvedKey;
+                    int selected = Math.max(0, adapter.indexForKey(restore));
+                    bindInspector(adapter.rowAt(selected));
+                    if (moveFocus && !a.isOwnModalDialogShowing()) {
+                        if (adapter.getItemCount() > 0)
+                            adapter.focusChannel(selected, !sameGroup && selected > 0);
+                        else rail.focusActive();
+                    }
+                    if (deferredGuideRefresh) {
+                        deferredGuideRefresh = false;
+                        channels.postOnAnimation(
+                                () -> {
+                                    if (active()
+                                            && session == current
+                                            && activeGroup() == group
+                                            && !channelBindPending) {
+                                        refreshProgrammeRows();
+                                    }
+                                });
                     }
                 });
-            }
-        });
     }
 
     private void bindPendingInspector() {
@@ -737,9 +1285,15 @@ final class TvV17LiveScreen {
         programme.setAvailable(row != null);
         favorite.setContentDescription(row != null && row.favorite ? "取消收藏" : "收藏频道");
         favorite.label.setText(row != null && row.favorite ? "已收藏" : "收藏");
-        favorite.setIcon(row != null && row.favorite ? TvLiveGlyphs.Icon.STAR : TvLiveGlyphs.Icon.STAR_OUTLINE);
+        favorite.setIcon(
+                row != null && row.favorite
+                        ? TvLiveGlyphs.Icon.STAR
+                        : TvLiveGlyphs.Icon.STAR_OUTLINE);
         programme.label.setText(row != null && row.catchup ? "节目单 / 回看" : "节目单");
-        if (row != null && session != null && row.nowTitle.isEmpty() && diypRequestedChannel != row.channel) {
+        if (row != null
+                && session != null
+                && row.nowTitle.isEmpty()
+                && diypRequestedChannel != row.channel) {
             final LiveSession current = session;
             final LiveCatalog.Channel target = row.channel;
             diypRequestedChannel = target;
@@ -756,24 +1310,31 @@ final class TvV17LiveScreen {
         }
     }
 
-    private ChannelVm currentInspectorTarget() { return pendingInspector != null ? pendingInspector : inspected; }
+    private ChannelVm currentInspectorTarget() {
+        return pendingInspector != null ? pendingInspector : inspected;
+    }
 
     private boolean onChannelKey(View view, ChannelVm row, int position, int key, KeyEvent event) {
         if (boundGroup != activeGroup()) return true;
         if (key == KeyEvent.KEYCODE_MENU) {
-            if (menuRelease.key(event.getAction(), event.getRepeatCount(), event.getDownTime(),
+            if (menuRelease.key(
+                    event.getAction(),
+                    event.getRepeatCount(),
+                    event.getDownTime(),
                     event.isCanceled())) showChannelMenu(row);
             return true;
         }
         menuRelease.reset();
         if (event.getAction() != KeyEvent.ACTION_DOWN) return false;
-        if (key == KeyEvent.KEYCODE_BOOKMARK || key == KeyEvent.KEYCODE_PROG_YELLOW
+        if (key == KeyEvent.KEYCODE_BOOKMARK
+                || key == KeyEvent.KEYCODE_PROG_YELLOW
                 || key == KeyEvent.KEYCODE_STAR) {
             if (event.getRepeatCount() == 0) toggleFavorite(row);
             return true;
         }
         if (reordering) {
-            if (key == KeyEvent.KEYCODE_DPAD_LEFT || key == KeyEvent.KEYCODE_DPAD_RIGHT) return true;
+            if (key == KeyEvent.KEYCODE_DPAD_LEFT || key == KeyEvent.KEYCODE_DPAD_RIGHT)
+                return true;
             if (key == KeyEvent.KEYCODE_DPAD_UP || key == KeyEvent.KEYCODE_DPAD_DOWN) {
                 moveOrderedChannel(view, position, key);
                 return true;
@@ -862,19 +1423,64 @@ final class TvV17LiveScreen {
         LiveCatalog.Group group = activeGroup();
         if (group == null) return;
         Runnable refresh = () -> refreshKeeping(row.channelOrderKey);
-        TvLiveChannelActions.showMenu(a, rawCatalog, group, row, group.channels.indexOf(row.channel),
-                reordering, false, refresh, () -> toggleReorder(row), () -> {
+        TvLiveChannelActions.showMenu(
+                a,
+                rawCatalog,
+                group,
+                row,
+                group.channels.indexOf(row.channel),
+                reordering,
+                false,
+                refresh,
+                () -> toggleReorder(row),
+                () -> {
                     resetReorder();
                     refresh.run();
-                }, () -> chooseStream(row),
+                },
+                () -> chooseStream(row),
                 () -> TvLiveChannelActions.confirmHide(a, group, () -> rebuildDisplay(true)));
+    }
+
+    private static String remapFocusKeyForGroup(
+            LiveCatalog.Group group,
+            List<String> groupKeys,
+            String key,
+            List<String> rawFocusCandidates) {
+        if (group == null || group.channels == null || group.channels.isEmpty()) return "";
+        if (key != null && !key.isEmpty()) {
+            for (int i = 0; i < group.channels.size(); i++) {
+                LiveCatalog.Channel ch = group.channels.get(i);
+                if (ch != null && ch.mergedRawOrderKeys.contains(key)) {
+                    return i < groupKeys.size() ? groupKeys.get(i) : "";
+                }
+            }
+        }
+        if (rawFocusCandidates != null && !rawFocusCandidates.isEmpty()) {
+            for (String candidate : rawFocusCandidates) {
+                if (candidate == null || candidate.isEmpty()) continue;
+                int directIdx = groupKeys.indexOf(candidate);
+                if (directIdx >= 0) return candidate;
+                for (int i = 0; i < group.channels.size(); i++) {
+                    LiveCatalog.Channel ch = group.channels.get(i);
+                    if (ch != null && ch.mergedRawOrderKeys.contains(candidate)) {
+                        return i < groupKeys.size() ? groupKeys.get(i) : "";
+                    }
+                }
+            }
+        }
+        return "";
     }
 
     private void chooseStream(ChannelVm row) {
         String[] names = LiveController.streamLabelsFor(a, row.channel);
-        new AppDialog.Builder(a).live().setTitle(row.name + " · 选择线路")
-                .setItems(names, (dialog, which) -> play(row.channel, row.channelOrderKey, which, true))
-                .setNegativeButton("取消", null).show();
+        new AppDialog.Builder(a)
+                .live()
+                .setTitle(row.name + " · 选择线路（共 " + names.length + " 条）")
+                .setItems(
+                        names,
+                        (dialog, which) -> play(row.channel, row.channelOrderKey, which, true))
+                .setNegativeButton("取消", null)
+                .show();
     }
 
     private void play(LiveCatalog.Channel channel, String orderKey, int stream) {
@@ -882,25 +1488,63 @@ final class TvV17LiveScreen {
     }
 
     private void play(LiveCatalog.Channel channel, String orderKey, int stream, boolean manual) {
+        play(channel, orderKey, stream, manual, activeGroupName);
+    }
+
+    private void play(
+            LiveCatalog.Channel channel,
+            String orderKey,
+            int stream,
+            boolean manual,
+            String launchGroupName) {
         if (!active()) return;
+        cancelAutoPlayIntent();
         if (channel == null || stream < 0 || stream >= channel.streams.size()) {
             a.notice("此频道没有可播放的线路。");
             return;
         }
         LiveCatalog.Source source = activeSource();
-        rememberReturnFocus(source.url, activeGroupName, orderKey, channel);
-        LiveController.playFromCatalog(a, source, rawCatalog, channel, channel.streams.get(stream), context, manual);
+        if (source == null) return;
+        rememberReturnFocus(source.selectionKey(), launchGroupName, orderKey, channel);
+        LiveController.playFromCatalog(
+                a,
+                source,
+                rawCatalog,
+                channel,
+                channel.streams.get(stream),
+                context,
+                manual,
+                false,
+                launchGroupName);
     }
 
     private void tuneNumber(LiveSession owner, int index) {
-        if (!active() || owner != session || !pageRoot.hasWindowFocus()
+        if (!active()
+                || owner != session
+                || !pageRoot.hasWindowFocus()
                 || TvDialogFocusCoordinator.peekTopShowingDialog(a, null) != null
-                || index < 0 || index >= owner.channels.size()) return;
+                || index < 0
+                || index >= owner.channels.size()) return;
         LiveCatalog.Channel channel = owner.channels.get(index);
         LiveCatalog.Group group = activeGroup();
-        String key = group == null ? "" : LivePreferences.channelOrderKeyAt(
-                group.channels, group.channels.indexOf(channel));
-        play(channel, key, 0);
+        String targetGroup = activeGroupName;
+        if (group == null
+                || LivePreferences.FAVORITES_GROUP_NAME.equals(group.name)
+                || !group.channels.contains(channel)) {
+            LiveCatalog.Group natural = owner.realGroupFor(owner.groups, channel);
+            if (natural != null) {
+                group = natural;
+                targetGroup = natural.name;
+            } else {
+                targetGroup = "";
+            }
+        }
+        String key =
+                group == null
+                        ? ""
+                        : LivePreferences.channelOrderKeyAt(
+                                group.channels, group.channels.indexOf(channel));
+        play(channel, key, 0, false, targetGroup);
     }
 
     private void showProgramme(ChannelVm row) {
@@ -912,6 +1556,7 @@ final class TvV17LiveScreen {
     }
 
     private void chooseSource() {
+        cancelAutoPlayIntent();
         if (sources.isEmpty()) return;
         LinkedHashMap<String, List<Integer>> sections = new LinkedHashMap<>();
         for (int i = 0; i < sources.size(); i++) {
@@ -924,28 +1569,51 @@ final class TvV17LiveScreen {
             list.add(i);
         }
         LinearLayout list = a.vertical();
-        AppDialog dialog = new AppDialog.Builder(a).live().setTitle("直播源").setView(list)
-                .setNegativeButton("取消", null)
-                .setNeutralButton("刷新当前源", (d, which) -> loadActiveSource(true))
-                .setPositiveButton("导入与管理", (d, which) -> SourceController.showLiveImportDialog(a))
-                .create();
+        AppDialog dialog =
+                new AppDialog.Builder(a)
+                        .live()
+                        .setTitle("直播源")
+                        .setView(list)
+                        .setNegativeButton("取消", null)
+                        .setNeutralButton("刷新当前源", (d, which) -> loadActiveSource(true))
+                        .setPositiveButton(
+                                "导入与管理", (d, which) -> SourceController.showLiveImportDialog(a))
+                        .create();
         TvLivePill selected = null;
         if (a.config != null) {
-            TvLivePill manage = new TvLivePill(a, "订阅自带直播源  ·  启用或停用", null,
-                    "v17-live-feeds", () -> TvLiveSourceManager.showSubscriptions(a, () -> {
-                        dialog.dismiss();
-                        a.refresh();
-                    }));
+            TvLivePill manage =
+                    new TvLivePill(
+                            a,
+                            "订阅自带直播源  ·  启用或停用",
+                            null,
+                            "v17-live-feeds",
+                            () ->
+                                    TvLiveSourceManager.showSubscriptions(
+                                            a,
+                                            () -> {
+                                                dialog.dismiss();
+                                                a.refresh();
+                                            }));
             list.addView(manage, new LinearLayout.LayoutParams(-1, a.dp(TvLiveStyle.PILL_HEIGHT)));
         }
         List<LiveQualityPolicy.CustomLiveSource> saved = TvLiveSourceManager.custom(a.prefs);
         if (!saved.isEmpty()) {
-            TvLivePill edit = new TvLivePill(a, "自定义直播源  ·  编辑或移除", null,
-                    "v17-live-custom", () -> TvLiveSourceManager.show(a, saved, () -> {
-                        dialog.dismiss();
-                        a.refresh();
-                    }));
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, a.dp(TvLiveStyle.PILL_HEIGHT));
+            TvLivePill edit =
+                    new TvLivePill(
+                            a,
+                            "自定义直播源  ·  编辑或移除",
+                            null,
+                            "v17-live-custom",
+                            () ->
+                                    TvLiveSourceManager.show(
+                                            a,
+                                            saved,
+                                            () -> {
+                                                dialog.dismiss();
+                                                a.refresh();
+                                            }));
+            LinearLayout.LayoutParams lp =
+                    new LinearLayout.LayoutParams(-1, a.dp(TvLiveStyle.PILL_HEIGHT));
             lp.topMargin = a.dp(8);
             list.addView(edit, lp);
         }
@@ -955,15 +1623,21 @@ final class TvV17LiveScreen {
             list.addView(title, new LinearLayout.LayoutParams(-1, -2));
             for (int i : section.getValue()) {
                 boolean checked = i == activeSourceIdx;
-                TvLivePill choice = new TvLivePill(a, (checked ? "当前  ·  " : "") + sourceLabel(sources.get(i)), null,
-                        "v17-live-source-choice", () -> {
-                            dialog.dismiss();
-                            selectFeed(i);
-                        });
+                TvLivePill choice =
+                        new TvLivePill(
+                                a,
+                                (checked ? "当前  ·  " : "") + sourceLabel(sources.get(i)),
+                                null,
+                                "v17-live-source-choice",
+                                () -> {
+                                    dialog.dismiss();
+                                    selectFeed(i);
+                                });
                 choice.setIdle(checked ? TvLiveStyle.ROW_SELECTED : TvLiveStyle.ROW);
                 choice.setSelected(checked);
                 choice.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
-                list.addView(choice, new LinearLayout.LayoutParams(-1, a.dp(TvLiveStyle.PILL_HEIGHT)));
+                list.addView(
+                        choice, new LinearLayout.LayoutParams(-1, a.dp(TvLiveStyle.PILL_HEIGHT)));
                 if (checked) selected = choice;
             }
         }
@@ -972,6 +1646,7 @@ final class TvV17LiveScreen {
     }
 
     private void selectFeed(int index) {
+        cancelAutoPlayIntent();
         if (index == activeSourceIdx) return;
         activeSourceIdx = index;
         positions.clear();
@@ -987,32 +1662,64 @@ final class TvV17LiveScreen {
     }
 
     private void showMore() {
+        cancelAutoPlayIntent();
         if (rawCatalog == null) {
-            new AppDialog.Builder(a).live().setTitle("直播")
-                    .setItems(new String[]{"导入与管理直播源", "订阅自带直播源", "直播设置"}, (d, which) -> {
-                        if (which == 0) SourceController.showLiveImportDialog(a);
-                        if (which == 1) showSubscriptions();
-                        if (which == 2) showSettings();
-                    }).setNegativeButton("取消", null).show();
+            new AppDialog.Builder(a)
+                    .live()
+                    .setTitle("直播")
+                    .setItems(
+                            new String[] {"导入与管理直播源", "订阅自带直播源", "直播设置"},
+                            (d, which) -> {
+                                if (which == 0) SourceController.showLiveImportDialog(a);
+                                if (which == 1) showSubscriptions();
+                                if (which == 2) showSettings();
+                            })
+                    .setNegativeButton("取消", null)
+                    .show();
             return;
         }
         String[] labels = {
-            reordering ? "完成排台" : "排台模式", "分组管理", "刷新",
-            "导入与管理直播源", "手机扫码排台", "直播设置", "订阅自带直播源"
+            reordering ? "完成排台" : "排台模式", "分组管理", "刷新", "导入与管理直播源", "手机扫码排台", "直播设置", "订阅自带直播源"
         };
-        new AppDialog.Builder(a).live().setTitle("直播").setItems(labels, (dialog, which) -> {
-            switch (which) {
-                case 0: toggleReorder(currentInspectorTarget()); break;
-                case 1: showGroupManager(); break;
-                case 2: loadActiveSource(true); break;
-                case 3: SourceController.showLiveImportDialog(a); break;
-                case 4: TvLiveChannelActions.showQrOrder(a, rawCatalog,
-                        activeGroup(), false, () -> rebuildDisplay(true)); break;
-                case 5: showSettings(); break;
-                case 6: showSubscriptions(); break;
-                default: break;
-            }
-        }).setNegativeButton("取消", null).show();
+        new AppDialog.Builder(a)
+                .live()
+                .setTitle("直播")
+                .setItems(
+                        labels,
+                        (dialog, which) -> {
+                            switch (which) {
+                                case 0:
+                                    toggleReorder(currentInspectorTarget());
+                                    break;
+                                case 1:
+                                    showGroupManager();
+                                    break;
+                                case 2:
+                                    loadActiveSource(true);
+                                    break;
+                                case 3:
+                                    SourceController.showLiveImportDialog(a);
+                                    break;
+                                case 4:
+                                    TvLiveChannelActions.showQrOrder(
+                                            a,
+                                            rawCatalog,
+                                            activeGroup(),
+                                            false,
+                                            () -> rebuildDisplay(true));
+                                    break;
+                                case 5:
+                                    showSettings();
+                                    break;
+                                case 6:
+                                    showSubscriptions();
+                                    break;
+                                default:
+                                    break;
+                            }
+                        })
+                .setNegativeButton("取消", null)
+                .show();
     }
 
     private void showGroupManager() {
@@ -1020,30 +1727,115 @@ final class TvV17LiveScreen {
     }
 
     private void showSettings() {
-        boolean preferQuality = a.prefs.getBoolean(Prefs.LIVE_HIGH_QUALITY, true);
-        boolean mergeSources = a.prefs.getBoolean(Prefs.LIVE_MERGE_SOURCES, true);
-        LiveLineMemory memory = LiveController.lineMemory(a);
-        String[] settings = {
-            "节目单地址", "组播转单播网关",
-            "优先高清 · " + (preferQuality ? "开" : "关"),
-            "智能聚合 · " + (mergeSources ? "开" : "关"),
-            "上下键换台 · " + (memory.reverseSteps() ? "上键下一台" : "上键上一台"),
-            "进入直播自动播放上次频道 · " + (memory.autoPlayLastChannel() ? "开" : "关")
-        };
-        new AppDialog.Builder(a).live().setTitle("直播设置").setItems(settings, (d, which) -> {
-            if (which == 0) SourceController.showEpgDialog(a);
-            if (which == 1) SourceController.showUdpxyDialog(a);
-            if (which == 2) {
-                a.prefs.edit().putBoolean(Prefs.LIVE_HIGH_QUALITY, !preferQuality).apply();
-                loadActiveSource(true);
+        cancelAutoPlayIntent();
+        final boolean preferQuality = a.prefs.getBoolean(Prefs.LIVE_HIGH_QUALITY, true);
+        final boolean mergeSources = a.prefs.getBoolean(Prefs.LIVE_MERGE_SOURCES, true);
+        final LiveLineMemory memory = LiveController.lineMemory(a);
+        final boolean mergeSameName = memory.mergeSameName();
+        final boolean reverseSteps = memory.reverseSteps();
+        final boolean autoPlayLast = memory.autoPlayLastChannel();
+        List<String> labels = new ArrayList<>();
+        List<Runnable> actions = new ArrayList<>();
+        labels.add("节目单地址");
+        actions.add(() -> SourceController.showEpgDialog(a));
+        labels.add("组播转单播网关");
+        actions.add(() -> SourceController.showUdpxyDialog(a));
+        labels.add("优先高清 · " + (preferQuality ? "开" : "关"));
+        actions.add(
+                () -> {
+                    a.prefs.edit().putBoolean(Prefs.LIVE_HIGH_QUALITY, !preferQuality).apply();
+                    if (!sources.isEmpty()) {
+                        firstCatalog = false;
+                        loadActiveSource(false);
+                    }
+                });
+        labels.add("同名频道合并多线路 · " + (mergeSameName ? "开" : "关"));
+        actions.add(() -> toggleSingleSourceMerge(memory, !mergeSameName));
+        labels.add("跨源同名频道智能聚合 · " + (mergeSources ? "开" : "关"));
+        actions.add(() -> toggleCrossSourceMerge(!mergeSources));
+        labels.add("上下键换台 · " + (reverseSteps ? "上键下一台" : "上键上一台"));
+        actions.add(() -> memory.reverseSteps(!reverseSteps));
+        labels.add("点击直播自动播放上次频道 · " + (autoPlayLast ? "开" : "关"));
+        actions.add(
+                () -> {
+                    boolean next = !autoPlayLast;
+                    memory.autoPlayLastChannel(next);
+                    a.toast(next ? "已开启：点击直播自动播放上次频道" : "已关闭：点击直播自动播放上次频道");
+                });
+        new AppDialog.Builder(a)
+                .live()
+                .setTitle("直播设置")
+                .setItems(
+                        labels.toArray(new String[0]),
+                        (d, which) -> {
+                            if (which >= 0 && which < actions.size()) actions.get(which).run();
+                        })
+                .setNegativeButton("完成", null)
+                .show();
+    }
+
+    private void toggleSingleSourceMerge(LiveLineMemory memory, boolean nextEnabled) {
+        if (reordering) finishReorder(reorderChannelKey);
+        else if (adapter != null) adapter.flushOrder();
+        ChannelVm focusVm = currentInspectorTarget();
+        String focusKey = focusVm != null ? focusVm.channelOrderKey : pendingFocusChannelKey;
+        List<String> rawKeys =
+                focusVm != null && focusVm.channel != null
+                        ? new ArrayList<>(focusVm.channel.mergedRawOrderKeys)
+                        : Collections.emptyList();
+        memory.mergeSameName(nextEnabled);
+        a.preparedLiveDrawer = null;
+        TvLiveChannelDrawer.dismissIfShowing();
+        firstCatalog = false;
+        pendingReturnFocus = null;
+        a.toast(nextEnabled ? "已开启同名频道合并多线路" : "已关闭同名频道合并多线路");
+        LiveCatalog.Source active = activeSource();
+        if (active == null) return;
+        if (LiveQualityPolicy.MERGED_SOURCE_URL.equals(active.url)) {
+            // Cross-source aggregation stays independent of single-source same-name merge.
+            return;
+        }
+        pendingFocusChannelKey = focusKey == null ? "" : focusKey;
+        pendingFocusRawKeys = rawKeys;
+        loadActiveSource(false);
+    }
+
+    private void toggleCrossSourceMerge(boolean nextEnabled) {
+        if (reordering) finishReorder(reorderChannelKey);
+        else if (adapter != null) adapter.flushOrder();
+        LiveCatalog.Source prevSource = activeSource();
+        String prevKey = prevSource != null ? prevSource.selectionKey() : "";
+        boolean wasOnMergedVirtual =
+                prevSource != null && LiveQualityPolicy.MERGED_SOURCE_URL.equals(prevSource.url);
+        a.prefs.edit().putBoolean(Prefs.LIVE_MERGE_SOURCES, nextEnabled).apply();
+        a.toast(nextEnabled ? "已开启跨源同名频道智能聚合" : "已关闭跨源同名频道智能聚合");
+        sources = LiveController.sourcesFor(a);
+        firstCatalog = false;
+        if (sources.isEmpty()) {
+            activeSourceIdx = 0;
+            updateHeaderStatus();
+            return;
+        }
+        if (!wasOnMergedVirtual && !prevKey.isEmpty()) {
+            for (int i = 0; i < sources.size(); i++) {
+                if (prevKey.equals(sources.get(i).selectionKey())) {
+                    activeSourceIdx = i;
+                    updateHeaderStatus();
+                    return;
+                }
             }
-            if (which == 3) {
-                a.prefs.edit().putBoolean(Prefs.LIVE_MERGE_SOURCES, !mergeSources).apply();
-                new TvV17LiveScreen(a).show();
-            }
-            if (which == 4) memory.reverseSteps(!memory.reverseSteps());
-            if (which == 5) memory.autoPlayLastChannel(!memory.autoPlayLastChannel());
-        }).setNegativeButton("完成", null).show();
+        }
+        activeSourceIdx = 0;
+        positions.clear();
+        beforeSearchGroup = "";
+        pendingReturnFocus = null;
+        searchQuery = "";
+        activeGroupIdx = 0;
+        activeGroupName = "";
+        rawCatalog = null;
+        pendingFocusChannelKey = "";
+        pendingFocusRawKeys = Collections.emptyList();
+        loadActiveSource(false);
     }
 
     private void openQrImport() {
@@ -1051,9 +1843,11 @@ final class TvV17LiveScreen {
         AppDialog dialog = a.appDialog;
         if (dialog == null || dialog.getWindow() == null) return;
         View qr = dialog.getWindow().getDecorView().findViewWithTag(TvQrInputHelper.TAG_QR_BUTTON);
-        if (qr != null) qr.post(() -> {
-            if (dialog.isShowing()) qr.performClick();
-        });
+        if (qr != null)
+            qr.post(
+                    () -> {
+                        if (dialog.isShowing()) qr.performClick();
+                    });
     }
 
     private void onSearchActionClicked() {
@@ -1065,6 +1859,7 @@ final class TvV17LiveScreen {
     }
 
     private void editSearch() {
+        cancelAutoPlayIntent();
         EditText input = new EditText(a);
         input.setSingleLine(true);
         input.setText(searchQuery);
@@ -1075,10 +1870,14 @@ final class TvV17LiveScreen {
         input.setTextSize(TvLiveStyle.T_SUB);
         input.setPadding(a.dp(12), a.dp(8), a.dp(12), a.dp(8));
         input.setBackground(TvLiveStyle.badge(a, TvLiveStyle.RAIL));
-        new AppDialog.Builder(a).live().setTitle("搜索直播频道")
+        new AppDialog.Builder(a)
+                .live()
+                .setTitle("搜索直播频道")
                 .setView(TvQrInputHelper.wrap(a, input, "搜索直播频道"))
-                .setPositiveButton("搜索", (d, which) -> applyQuery(input.getText().toString().trim()))
-                .setNegativeButton("取消", null).show();
+                .setPositiveButton(
+                        "搜索", (d, which) -> applyQuery(input.getText().toString().trim()))
+                .setNegativeButton("取消", null)
+                .show();
     }
 
     private void applyQuery(String query) {
@@ -1098,7 +1897,8 @@ final class TvV17LiveScreen {
 
         @Override
         public boolean dispatchKeyEvent(KeyEvent event) {
-            if (numberInput != null && numberInput.handle(session, event)) return true;
+            if (!reordering && numberInput != null && numberInput.handle(session, event))
+                return true;
             int key = event.getKeyCode();
             if (key == KeyEvent.KEYCODE_DPAD_LEFT && channels != null && channels.hasFocus()) {
                 if (reordering) return true;
@@ -1116,12 +1916,14 @@ final class TvV17LiveScreen {
                 return true;
             }
             if (key == KeyEvent.KEYCODE_BACK && reordering) {
-                if (event.getAction() == KeyEvent.ACTION_UP && !event.isCanceled()) finishReorder(reorderChannelKey);
+                if (event.getAction() == KeyEvent.ACTION_UP && !event.isCanceled())
+                    finishReorder(reorderChannelKey);
                 return true;
             }
             if (key == KeyEvent.KEYCODE_BACK
                     && (watch.hasFocus() || favorite.hasFocus() || programme.hasFocus())) {
-                if (event.getAction() == KeyEvent.ACTION_UP && !event.isCanceled()) focusInspectedChannel();
+                if (event.getAction() == KeyEvent.ACTION_UP && !event.isCanceled())
+                    focusInspectedChannel();
                 return true;
             }
             if (key == KeyEvent.KEYCODE_BACK && !searchQuery.isEmpty()) {
@@ -1129,7 +1931,8 @@ final class TvV17LiveScreen {
                 return true;
             }
             if (key == KeyEvent.KEYCODE_GUIDE || key == KeyEvent.KEYCODE_INFO) {
-                if (event.getAction() == KeyEvent.ACTION_UP && !event.isCanceled()) showProgramme(currentInspectorTarget());
+                if (event.getAction() == KeyEvent.ACTION_UP && !event.isCanceled())
+                    showProgramme(currentInspectorTarget());
                 return true;
             }
             return super.dispatchKeyEvent(event);
@@ -1137,15 +1940,31 @@ final class TvV17LiveScreen {
 
         @Override
         protected void onDetachedFromWindow() {
+            cancelAutoPlayIntent();
+            boolean leavingLive = a.current == null || (!a.current.player && !a.current.liveScreen);
+            if (leavingLive) {
+                a.playbackResolveSerial++;
+                PlaybackController.stopWeb(a);
+                a.clearLiveAutoPlayRecovery();
+                if (a.liveSession == session) a.liveSession = null;
+                if (a.restoredLiveLine == session) a.restoredLiveLine = null;
+                if (a.pendingLiveAttempt != null && a.pendingLiveAttempt.liveSession == session) {
+                    a.pendingLiveAttempt = null;
+                }
+                a.preparedLiveDrawer = null;
+            }
             a.ui.removeCallbacks(bindInspector);
             if (adapter != null) {
-                adapter.flushOrder();
+                boolean flushedOrder = adapter.flushOrder();
                 adapter.cancelPending();
+                if (!leavingLive && session != null && (flushedOrder || changedOrder)) {
+                    changedOrder = false;
+                    LivePreferences.refreshSession(a, session);
+                }
             }
             if (inspector != null) inspector.releaseLogo();
             menuRelease.reset();
             super.onDetachedFromWindow();
         }
     }
-
 }

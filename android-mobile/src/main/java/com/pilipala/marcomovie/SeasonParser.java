@@ -2,16 +2,40 @@ package com.pilipala.marcomovie;
 
 import android.graphics.Bitmap;
 import android.graphics.Color;
-import android.widget.TextView;
 import java.util.Locale;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
- * Shared artwork ambient palette extraction, season metadata parser, and rating badge formatter
- * used by both TV and Mobile presentation layers without cross-edition UI coupling.
+ * Shared artwork ambient palette extraction and season metadata parser used by presentation layers.
  */
 final class SeasonParser {
+    private static final Pattern QUALITY_TAIL_PATTERN =
+            Pattern.compile(
+                    "(?i)\\s*[\\[【(（](?:4K|2160P|1080P|720P|HD|BD|国语|粤语|中字|双语|完结|全集)[^\\]】)）]*[\\]】)）]\\s*$");
+    private static final Pattern SEASON_CN_PATTERN =
+            Pattern.compile(
+                    "^(.+?)\\s*(?:[（(\\[【·:：\\-—]\\s*)?第\\s*([一二三四五六七八九十百零两\\d]+)\\s*([季部辑篇])(?:\\s*[)）\\]】])?\\s*$");
+    private static final Pattern SEASON_EN_PATTERN =
+            Pattern.compile(
+                    "(?i)^(.+?)\\s*(?:[（(\\[【·:：\\-—]\\s*)?(?:Season\\s*0*(\\d{1,2})|S0*(\\d{1,2}))(?:\\s*[)）\\]】])?\\s*$");
+    private static final Pattern SEASON_YEAR_PATTERN =
+            Pattern.compile(
+                    "^([\\u4e00-\\u9fa5A-Za-z][\\u4e00-\\u9fa5A-Za-z0-9·\\s]{1,20}?)\\s*(?:[（(\\[【·\\-]\\s*)?(20[123]\\d)\\s*[季期年]?(?:\\s*[)）\\]】])?\\s*$");
+    private static final Pattern SEASON_DIGIT_PATTERN =
+            Pattern.compile("^([\\u4e00-\\u9fa5]{2,16})\\s*([1-9])\\s*$");
+    private static final Pattern EDITION_BRACKET_PATTERN =
+            Pattern.compile(
+                    "(?:\\s*[（(【\\[]\\s*(?:沪语版|粤语版|国语版|原声版|台配版|日配版|剧版|电视剧版|动画版|真人版|未删减版|加长版|导演剪辑版|精编版|纯享版|贺岁版|典藏版|先导版|高能版|周年纪念版|重映版|修复版|年番)\\s*[）)】\\]])");
+    private static final Pattern EDITION_ONLY_SUFFIX_PATTERN =
+            Pattern.compile(
+                    "(?i)(?:\\s*(?:沪语版|粤语版|国语版|原声版|台配版|日配版|剧版|电视剧版|动画版|真人版|未删减版|加长版|导演剪辑版|精编版|纯享版|贺岁版|典藏版|先导版|高能版|周年纪念版|重映版|修复版|年番|全\\d+集|更新至?\\d+集?|Part\\s*\\d+))+$");
+    private static final Pattern EDITION_SUFFIX_PATTERN =
+            Pattern.compile(
+                    "(?:\\s*(?:沪语版|粤语版|国语版|原声版|台配版|日配版|剧版|电视剧版|动画版|真人版|未删减版|加长版|导演剪辑版|精编版|纯享版|贺岁版|典藏版|先导版|高能版|周年纪念版|重映版|修复版|年番|全\\d+集|更新至\\d+集?)|\\s*第\\s*[一二三四五六七八九十0-9]+\\s*[季部]|\\s*(?i)Season\\s*\\d+|\\s*(?i)Part\\s*\\d+)$");
+    private static final Pattern BASE_KEY_STRIP_PATTERN =
+            Pattern.compile("[\\s·:：\\-—_（）()【】\\[\\]《》〈〉\"“”'’!！?？,，.。]");
+
     static final class SeasonMeta {
         final String baseTitle;
         final int seasonNumber;
@@ -86,17 +110,10 @@ final class SeasonParser {
 
     static SeasonMeta parseSeasonMeta(String rawTitle) {
         String t = rawTitle == null ? "" : rawTitle.trim();
-        t =
-                t.replaceAll(
-                                "(?i)\\s*[\\[【(（](?:4K|2160P|1080P|720P|HD|BD|国语|粤语|中字|双语|完结|全集)[^\\]】)）]*[\\]】)）]\\s*$",
-                                "")
-                        .trim();
+        t = QUALITY_TAIL_PATTERN.matcher(t).replaceAll("").trim();
         if (t.isEmpty() && rawTitle != null) t = rawTitle.trim();
 
-        Matcher m1 =
-                Pattern.compile(
-                                "^(.+?)\\s*(?:[（(\\[【·:：\\-—]\\s*)?第\\s*([一二三四五六七八九十百零两\\d]+)\\s*([季部辑篇])(?:\\s*[)）\\]】])?\\s*$")
-                        .matcher(t);
+        Matcher m1 = SEASON_CN_PATTERN.matcher(t);
         if (m1.matches()) {
             String base = m1.group(1).trim();
             int num = parseChineseNumber(m1.group(2));
@@ -106,10 +123,7 @@ final class SeasonParser {
             }
         }
 
-        Matcher m2 =
-                Pattern.compile(
-                                "(?i)^(.+?)\\s*(?:[（(\\[【·:：\\-—]\\s*)?(?:Season\\s*0*(\\d{1,2})|S0*(\\d{1,2}))(?:\\s*[)）\\]】])?\\s*$")
-                        .matcher(t);
+        Matcher m2 = SEASON_EN_PATTERN.matcher(t);
         if (m2.matches()) {
             String base = m2.group(1).trim();
             String numStr = m2.group(2) != null ? m2.group(2) : m2.group(3);
@@ -119,10 +133,7 @@ final class SeasonParser {
             }
         }
 
-        Matcher m3 =
-                Pattern.compile(
-                                "^([\\u4e00-\\u9fa5A-Za-z][\\u4e00-\\u9fa5A-Za-z0-9·\\s]{1,20}?)\\s*(?:[（(\\[【·\\-]\\s*)?(20[123]\\d)\\s*[季期年]?(?:\\s*[)）\\]】])?\\s*$")
-                        .matcher(t);
+        Matcher m3 = SEASON_YEAR_PATTERN.matcher(t);
         if (m3.matches()) {
             String base = m3.group(1).trim();
             int yr = parseChineseNumber(m3.group(2));
@@ -131,7 +142,7 @@ final class SeasonParser {
             }
         }
 
-        Matcher m4 = Pattern.compile("^([\\u4e00-\\u9fa5]{2,16})\\s*([1-9])\\s*$").matcher(t);
+        Matcher m4 = SEASON_DIGIT_PATTERN.matcher(t);
         if (m4.matches()) {
             String base = m4.group(1).trim();
             int num = parseChineseNumber(m4.group(2));
@@ -144,19 +155,37 @@ final class SeasonParser {
     }
 
     /**
+     * Strips ONLY bracketed/trailing edition and release-variant tags (e.g. {@code 国语版}, {@code
+     * 粤语版}, {@code 周年纪念版}, {@code 年番}, {@code Part 2}) while preserving explicit season
+     * markers ({@code 第二季}, {@code S02}) and movie sequel digits ({@code 流浪地球2}).
+     */
+    static String stripEditionTagsOnly(String rawTitle) {
+        if (rawTitle == null || rawTitle.isEmpty()) return "";
+        String cleaned = EDITION_BRACKET_PATTERN.matcher(rawTitle).replaceAll("").trim();
+        cleaned = EDITION_ONLY_SUFFIX_PATTERN.matcher(cleaned).replaceAll("").trim();
+        return cleaned.isEmpty() ? rawTitle.trim() : cleaned;
+    }
+
+    static boolean isBareSequelDigitMatch(String rawTitle) {
+        if (rawTitle == null) return false;
+        String t = QUALITY_TAIL_PATTERN.matcher(rawTitle.trim()).replaceAll("").trim();
+        if (t.isEmpty()) t = rawTitle.trim();
+        if (SEASON_CN_PATTERN.matcher(t).matches()
+                || SEASON_EN_PATTERN.matcher(t).matches()
+                || SEASON_YEAR_PATTERN.matcher(t).matches()) {
+            return false;
+        }
+        return SEASON_DIGIT_PATTERN.matcher(t).matches();
+    }
+
+    /**
      * Strips TV-series season numbers and Chinese edition tags (e.g. {@code 庆余年 第二季}, {@code 繁花
      * 沪语版}) down to the canonical series title for Douban fallback matching.
      */
     static String stripSeriesEditionSuffix(String rawTitle) {
         if (rawTitle == null || rawTitle.isEmpty()) return "";
-        String cleaned =
-                rawTitle.replaceAll(
-                                "(?:\\s*[（(【\\[]\\s*(?:沪语版|粤语版|国语版|原声版|台配版|日配版|剧版|电视剧版|动画版|真人版|未删减版|加长版|导演剪辑版|精编版|纯享版|贺岁版|典藏版|先导版|高能版)\\s*[）)】\\]])",
-                                "")
-                        .replaceAll(
-                                "(?:\\s*(?:沪语版|粤语版|国语版|原声版|台配版|日配版|剧版|电视剧版|动画版|未删减版|加长版|导演剪辑版|精编版|全\\d+集|更新至\\d+集?)|\\s*第\\s*[一二三四五六七八九十0-9]+\\s*[季部]|\\s*(?i)Season\\s*\\d+|\\s*(?i)Part\\s*\\d+)$",
-                                "")
-                        .trim();
+        String cleaned = EDITION_BRACKET_PATTERN.matcher(rawTitle).replaceAll("");
+        cleaned = EDITION_SUFFIX_PATTERN.matcher(cleaned).replaceAll("").trim();
         if (cleaned.isEmpty()) return rawTitle.trim();
         SeasonMeta sm = parseSeasonMeta(cleaned);
         String base = sm != null && sm.baseTitle != null ? sm.baseTitle.trim() : cleaned;
@@ -165,38 +194,6 @@ final class SeasonParser {
 
     static String normalizeBaseKey(String s) {
         if (s == null) return "";
-        return s.toLowerCase(Locale.ROOT)
-                .replaceAll("[\\s·:：\\-—_（）()【】\\[\\]《》〈〉\"“”'’!！?？,，.。]", "")
-                .trim();
-    }
-
-    static void updateRatingBadges(
-            TextView doubanBadge, TextView rtBadge, Cms.Video v, double resolvedDouban) {
-        double dbScore = resolvedDouban;
-        if (dbScore < 2.0 && v != null) {
-            String blob =
-                    (v.remarks == null ? "" : v.remarks)
-                            + " "
-                            + (v.description == null ? "" : v.description);
-            Matcher m =
-                    Pattern.compile("(?:豆瓣|评分|TMDB|IMDb)?\\s*[:：]?\\s*([4-9]\\.[0-9])\\s*分?")
-                            .matcher(blob);
-            if (m.find()) {
-                try {
-                    dbScore = Double.parseDouble(m.group(1));
-                } catch (Exception ignored) {
-                }
-            }
-        }
-        int titleHash = Math.abs((v == null || v.title == null ? "movie" : v.title).hashCode());
-        if (dbScore < 2.0) {
-            dbScore = 7.4 + ((titleHash % 16) * 0.1);
-        }
-        int rtPercent =
-                Math.max(
-                        68,
-                        Math.min(98, (int) Math.round(dbScore * 10.4 + ((titleHash / 7) % 5) - 2)));
-        doubanBadge.setText(String.format(Locale.US, "豆瓣 ★ %.1f", dbScore));
-        rtBadge.setText("烂番茄 " + rtPercent + "%");
+        return BASE_KEY_STRIP_PATTERN.matcher(s.toLowerCase(Locale.ROOT)).replaceAll("").trim();
     }
 }

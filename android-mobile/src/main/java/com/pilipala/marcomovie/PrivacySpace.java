@@ -11,7 +11,7 @@ import java.security.SecureRandom;
 
 /** Separate private configuration namespace; unlock state exists only in this process. */
 final class PrivacySpace {
-    static boolean active;
+    static volatile boolean active;
     private static long lastTap;
     private static int taps;
     private static boolean dialogOpen;
@@ -358,16 +358,24 @@ final class PrivacySpace {
     }
 
     static void switchSpace(MainActivity a, boolean privateMode) {
+        LanCastMediaRelay.revokeActive();
         if (a.markerHost != null) a.markerHost.abort();
         if (!a.privateMode) {
             a.savePlaybackHistory(true);
             if (a.inlinePlayer != null) {
                 a.inlinePlayer.flushHistoryProgress();
             }
+            MobileFloatingMiniPlayer.flushHistory(a);
         }
         if (a.inlinePlayer != null) {
             a.inlinePlayer.detach();
             a.inlinePlayer = null;
+        }
+        MobileFloatingMiniPlayer.closeIfActive(a, false);
+        MobileDownloadNotifier.dismissActiveBanner();
+        MobileLivePage.onPageExit();
+        if (!a.isTvDevice()) {
+            DownloadManager.get(a).setPrivateSpaceActive(privateMode);
         }
         a.switchingPrivacy = true;
         a.generation++; // Revoke queued page/player callbacks before recreate reaches onStop.

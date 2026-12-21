@@ -65,6 +65,12 @@ final class MobileSettingsIndex {
         add(SUB_APPEARANCE, "ms-reduced-motion", "外观与导航", "减弱界面动态效果", "动画 动效 精简 流畅 减弱");
         add(
                 SUB_APPEARANCE,
+                "ms-shell-chrome-style",
+                "外观与导航",
+                "首页顶栏与底部导航样式",
+                "首页 顶栏 底部 底栏 导航 样式 风格 导航样式 经典悬浮 经典 悬浮 灵动胶囊 灵动 胶囊 切换 三键 多仓 换源 配置 旧版");
+        add(
+                SUB_APPEARANCE,
                 "ms-home-sections",
                 "外观与导航",
                 "首页栏目与展示",
@@ -81,13 +87,25 @@ final class MobileSettingsIndex {
                 "片源与直播",
                 "片源与线路管理",
                 "片源管理 线路管理 删除线路 批量删除 恢复线路 分组 排序 编辑线路 站点");
-        add(SUB_SOURCES, "ms-saved-configs", "片源与直播", "订阅源与多仓管理", "多仓 子仓 删除子仓 恢复子仓 批量删除 仓库 订阅 历史配置 合并");
+        add(
+                SUB_SOURCES,
+                "ms-saved-configs",
+                "片源与直播",
+                "订阅源与多仓管理",
+                "多仓 子仓 删除子仓 恢复子仓 批量删除 仓库 订阅 历史配置 合并");
         add(SUB_SOURCES, "ms-sub-auto", "片源与直播", "每日自动更新订阅", "自动更新 刷新 订阅 静默");
         add(SUB_SOURCES, "ms-sub-refresh-now", "片源与直播", "立即刷新订阅源", "刷新 拉取 更新 订阅");
         add(SUB_SOURCES, "ms-live-import", "片源与直播", "电视直播源管理", "直播 频道 iptv m3u txt json");
         add(SUB_SOURCES, "ms-live-epg", "片源与直播", "直播节目单 (EPG)", "epg xmltv 预告 回看 节目表 节目单");
         add(SUB_SOURCES, "ms-live-hq", "片源与直播", "直播优先高画质与 IPv6", "ipv6 4k 高清 画质 直播");
         add(SUB_SOURCES, "ms-live-merge", "片源与直播", "同名频道多线路合并", "同名 合并 多线路 聚合 直播");
+        add(
+                SUB_SOURCES,
+                "ms-live-stall-timeout",
+                "片源与直播",
+                "直播卡顿自动换源超时",
+                "直播 卡顿 缓冲 超时 自动换源 换线 切换 线路 秒数 自定义");
+        add(SUB_SOURCES, "ms-search-groups", "片源与直播", "搜索片源分组", "搜索分组 自定义分组 多分组 指定源 组合 片源分组");
         add(SUB_SOURCES, "ms-search-sidebar", "片源与直播", "搜索页左侧片源筛选栏", "侧边栏 顶部 搜索 平台");
         add(SUB_SOURCES, "ms-search-threads", "片源与直播", "聚合搜索并发片源数", "并发 线程 搜索 速度");
         add(SUB_SOURCES, "ms-live-udpxy", "片源与直播", "组播转单播 (udpxy)", "udpxy rtp 组播 单播 路由器 代理 高级 调试");
@@ -101,11 +119,17 @@ final class MobileSettingsIndex {
                 "python py cpython 3.11 脚本 爬虫 高级 调试");
         add(SUB_SOURCES, "ms-https-only", "片源与直播", "仅允许 HTTPS 插件", "https 安全 插件 限制 高级 调试");
 
-        // Cluster 2: 内容与观影 — 播放与触控手势 (subPage = 3)
+        // Cluster 1: 观影与片源 — 播放与触控手势 (subPage = 3)
         add(SUB_PLAYBACK, "ms-zone-gestures", "播放与触控手势", "全屏分区手势", "左侧 中央 右侧 双击 长按 快进 后退");
         add(SUB_PLAYBACK, "ms-detail-tap", "播放与触控手势", "点选剧集起播方式", "内嵌 小窗 全屏 竖屏 短剧 详情页 起播");
         add(SUB_PLAYBACK, "ms-ep-clean", "播放与触控手势", "自动整理清晰集名", "正则 净化 原名 乱码 集名");
         add(SUB_PLAYBACK, "ms-auto-next", "播放与触控手势", "播完自动连播下一集", "连播 下一集 自动播放");
+        add(
+                SUB_PLAYBACK,
+                "ms-history-cross-source",
+                "播放与触控手势",
+                "历史记录跨源合并",
+                "历史 合并 跨源 换源 续播 进度 打通 统一 tmdb tmbd 豆瓣 自动续播");
         add(SUB_PLAYBACK, "ms-repeat-mode", "播放与触控手势", "循环播放模式", "循环 单集循环 列表循环");
         add(
                 SUB_PLAYBACK,
@@ -133,7 +157,7 @@ final class MobileSettingsIndex {
                 "ms-corner-hud",
                 "播放与触控手势",
                 "播放状态与角落信息",
-                "网速 电量 时间 播放进度 时间进度 分辨率 hud 角标 位置 偏移 拖动 角落 左上 右上 右下 左下 一键关闭");
+                "网速 电量 时间 播放进度 时间进度 分辨率 hud 角标 位置 偏移 拖动 角落 左上 右上 右下 左下 一键关闭 hud隐藏后 保持显示 常显 随hud 随播放控件 显示或隐藏 独立位置");
         add(
                 SUB_PLAYBACK,
                 "ms-artistic-watermark",
@@ -162,7 +186,7 @@ final class MobileSettingsIndex {
                 "画面渲染输出模式",
                 "输出 保真 兼容 调色 surface texture 高级 调试");
         add(SUB_PLAYBACK, "ms-hls-proxy", "播放与触控手势", "防盗链视频流修复", "hls m3u8 代理 伪装头 防盗链 高级 调试");
-        add(SUB_PLAYBACK, "ms-hls-ad", "播放与触控手势", "HLS 切片插播去广告", "去广告 广告 过滤 hls m3u8 高级 调试");
+        add(SUB_PLAYBACK, "ms-hls-ad", "播放与触控手势", "自动跳过广告", "自动跳过广告 跳过广告 去广告 广告 过滤 hls m3u8 切片");
 
         // Cluster 2: 内容与观影 — 字幕与弹幕 (subPage = 4)
         add(
@@ -184,79 +208,85 @@ final class MobileSettingsIndex {
                 "ms-danmu-panel",
                 "字幕与弹幕",
                 "弹幕样式与屏蔽设置",
-                "弹幕 屏蔽词 样式 行数 字体 区域 透明度 不透明度 滚动 速度 高级");
+                "弹幕 屏蔽词 样式 行数 字体 字体样式 粗细 字重 颜色 配色 渐变 区域 透明度 不透明度 滚动 速度 高级");
         add(SUB_SUBTITLE, "ms-danmaku-src", "字幕与弹幕", "弹幕源管理与测速", "弹弹play dandan logvar 测速 弹幕源");
 
-        // Cluster 2: 内容与观影 — 网盘、追剧与 AI 助手 (subPage = 5)
-        add(SUB_SERVICES, "ms-netdisk", "网盘、追剧与 AI 助手", "我的云盘", "夸克 阿里 百度 uc 115 网盘 扫码 账号 授权 云盘");
+        // Cluster 2: 外观与扩展 — 媒体库、刮削与 AI (subPage = 5)
+        add(SUB_SERVICES, "ms-netdisk", "媒体库、刮削与 AI", "我的云盘", "夸克 阿里 百度 uc 115 网盘 扫码 账号 授权 云盘");
         add(
                 SUB_SERVICES,
                 "ms-netdisk-sync-all",
-                "网盘、追剧与 AI 助手",
+                "媒体库、刮削与 AI",
                 "一键同步网盘 Cookie",
                 "网盘 cookie token 一键同步 多仓 夸克 阿里 百度 uc 115");
         add(
                 SUB_SERVICES,
+                "ms-tmdb-enabled",
+                "媒体库、刮削与 AI",
+                "使用 TMDB 影片资料",
+                "tmdb tmbd 刮削 开关 影片资料 海报 分集简介 跨源合并");
+        add(
+                SUB_SERVICES,
                 "ms-tmdb-key",
-                "网盘、追剧与 AI 助手",
+                "媒体库、刮削与 AI",
                 "TMDB 个人 API 与反代",
                 "TMBD TMDB 个人密钥 反代 代理 域名 镜像 图床 proxy doh 申请 填写 电影 元数据 影片资料 评分 海报 API Key Read Access Token");
         add(
                 SUB_SERVICES,
                 "ms-detail-ratings",
-                "网盘、追剧与 AI 助手",
+                "媒体库、刮削与 AI",
                 "详情页评分铭牌",
                 "评分 铭牌 图标 开关 豆瓣 TMDB TMBD MDBList 烂番茄 详情页 rating rotten tomatoes");
         add(
                 SUB_SERVICES,
                 "ms-mdblist-key",
-                "网盘、追剧与 AI 助手",
+                "媒体库、刮削与 AI",
                 "MDBList 评分 API",
                 "MDBList mdblist 烂番茄 rotten tomatoes imdb trakt 评分 密钥 API Key 免费");
         add(
                 SUB_SERVICES,
                 "ms-media-badges",
-                "网盘、追剧与 AI 助手",
+                "媒体库、刮削与 AI",
                 "媒体徽章",
                 "媒体徽章 徽章包 4k hdr dolby vision atmos hevc web-dl bluray 导入 样式 预览 播放器 资源卡片");
-        add(SUB_SERVICES, "ms-alist", "网盘、追剧与 AI 助手", "AList 网盘挂载", "alist webdav 挂载 网盘");
-        add(SUB_SERVICES, "ms-emby", "网盘、追剧与 AI 助手", "Emby 私有媒体库", "emby 媒体库 服务器 挂载");
+        add(SUB_SERVICES, "ms-alist", "媒体库、刮削与 AI", "AList 网盘挂载", "alist webdav 挂载 网盘");
+        add(SUB_SERVICES, "ms-emby", "媒体库、刮削与 AI", "Emby 私有媒体库", "emby 媒体库 服务器 挂载");
         add(
                 SUB_SERVICES,
                 "ms-bgm-trakt",
-                "网盘、追剧与 AI 助手",
+                "媒体库、刮削与 AI",
                 "Bangumi / Trakt 追剧",
                 "追剧 日历 bangumi trakt 豆瓣 douban cookie");
         add(
                 SUB_SERVICES,
                 "ms-ai-lab-gate",
-                "网盘、追剧与 AI 助手",
+                "媒体库、刮削与 AI",
                 "AI 观影实验室",
                 "ai 内测 口令 实验室 观影助手 找片 前情提要 双语字幕");
-        addAiOnly(SUB_SERVICES, "ms-ai-enable", "网盘、追剧与 AI 助手", "启用 AI 观影助手", "ai 智能 开关 大模型");
+        addAiOnly(SUB_SERVICES, "ms-ai-enable", "媒体库、刮削与 AI", "启用 AI 观影助手", "ai 智能 开关 大模型");
         addAiOnly(
                 SUB_SERVICES,
                 "ms-ai-cfg",
-                "网盘、追剧与 AI 助手",
+                "媒体库、刮削与 AI",
                 "AI 模型与认证中心",
                 "ai api key oauth openrouter moonshot kimi openai claude anthropic gemini deepseek 通义千问 硅基流动 glm ollama");
         addAiOnly(
                 SUB_SERVICES,
                 "ms-ai-discovery",
-                "网盘、追剧与 AI 助手",
+                "媒体库、刮削与 AI",
                 "今晚看什么 · AI 找片",
                 "ai 找片 推荐 选片 今晚看什么 电影 电视剧");
-        addAiOnly(SUB_SERVICES, "ms-ai-clean-search", "网盘、追剧与 AI 助手", "AI 净化搜索片名", "ai 搜索 净化 片名");
+        addAiOnly(SUB_SERVICES, "ms-ai-clean-search", "媒体库、刮削与 AI", "AI 净化搜索片名", "ai 搜索 净化 片名");
         addAiOnly(
                 SUB_SERVICES,
                 "ms-ai-translate-sub",
-                "网盘、追剧与 AI 助手",
+                "媒体库、刮削与 AI",
                 "全片 AI 双语字幕",
                 "ai 字幕 翻译 双语 全片");
         addAiOnly(
                 SUB_SERVICES,
                 "ms-ai-py-audit",
-                "网盘、追剧与 AI 助手",
+                "媒体库、刮削与 AI",
                 "Python 脚本安全扫描",
                 "ai python 安全 审计 扫描");
 
@@ -270,8 +300,18 @@ final class MobileSettingsIndex {
         add(SUB_SYNC, "ms-spider-gw", "云同步与隐私互联", "局域网爬虫网关 (Spider)", "spider 网关 局域网 共享 扩展 高级 调试");
 
         // Cluster 3: 互联与系统 — 存储、备份与关于 (subPage = 7)
-        add(SUB_STORAGE, "ms-backup-export", "存储、备份与关于", "导出配置备份", "备份 导出 json");
-        add(SUB_STORAGE, "ms-backup-restore", "存储、备份与关于", "从备份恢复配置", "备份 恢复 还原 导入");
+        add(
+                SUB_STORAGE,
+                "ms-backup-export",
+                "存储、备份与关于",
+                "导出配置备份",
+                "备份 导出 json 网盘 云盘 webdav alist 夸克 百度 阿里 uc");
+        add(
+                SUB_STORAGE,
+                "ms-backup-restore",
+                "存储、备份与关于",
+                "从备份恢复配置",
+                "备份 恢复 还原 导入 网盘 云盘 webdav alist 夸克 百度 阿里 uc");
         add(SUB_STORAGE, "ms-reset-mobile", "存储、备份与关于", "恢复默认设置", "重置 恢复默认 偏好");
         add(SUB_STORAGE, "ms-disk-cache", "存储、备份与关于", "视频缓存上限", "缓存 空间 磁盘 视频 mb");
         add(
@@ -326,6 +366,17 @@ final class MobileSettingsIndex {
 
     static List<Entry> all() {
         return Collections.unmodifiableList(ALL);
+    }
+
+    /** Pure-JVM invariant helper ensuring every indexed setting key is globally unique. */
+    static boolean hasUniqueKeys() {
+        java.util.Set<String> seen = new java.util.HashSet<>();
+        for (Entry e : ALL) {
+            if (e == null || e.key == null || e.key.isEmpty() || !seen.add(e.key)) {
+                return false;
+            }
+        }
+        return true;
     }
 
     static List<Entry> search(String rawQuery) {

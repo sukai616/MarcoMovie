@@ -45,6 +45,64 @@ extension _WindowsShell on _AdaptiveShellState {
     }
   }
 
+  Rect? _resolveWindowsSearchBarTargetRect() {
+    final ro =
+        _windowsSearchBarAnchorKey.currentContext?.findRenderObject();
+    if (ro is RenderBox && ro.hasSize && ro.attached) {
+      return ro.localToGlobal(Offset.zero) & ro.size;
+    }
+    return null;
+  }
+
+  void _commitWindowsFloatingSearch(String keyword) {
+    final kw = keyword.trim();
+    if (kw.isEmpty || !mounted) return;
+    // Pop any pushed sub-routes (e.g. DetailScreen) so the expanding bar lands
+    // cleanly on the Shell's Search page.
+    final nav = Navigator.maybeOf(context);
+    if (nav != null && nav.canPop()) {
+      nav.popUntil((route) => route.isFirst);
+    }
+    _searchController.text = kw;
+    WindowsImmersiveFrame.scrollProgress.value = 0.0;
+    _updateWindowsState(() => _windowsPage = 'search');
+    _runGlobalSearch(kw);
+  }
+
+  void _toggleWindowsFloatingSearch() {
+    if (!mounted) return;
+    final hasFrame =
+        context.findAncestorWidgetOfExactType<WindowsImmersiveFrame>() != null;
+    if (hasFrame) {
+      if (WindowsImmersiveFrame.activeFloatingSearch.value != null) {
+        WindowsImmersiveFrame.activeFloatingSearch.value = null;
+        return;
+      }
+      final history =
+          widget.storage.getSearchHistory(forPrivate: _privateSessionUnlocked);
+      WindowsImmersiveFrame.activeFloatingSearch.value =
+          WindowsFloatingSearchRequest(
+        initialQuery: _searchController.text,
+        history: history,
+        isPrivate: _privateSessionUnlocked,
+        showAiSearch: !_privateSessionUnlocked &&
+            AiLabPasscodeStore.instance.isUnlocked,
+        onOpenAiSearch: _openWindowsAiSearchDialog,
+        resolveTargetBarRect: _resolveWindowsSearchBarTargetRect,
+        onCommitSearch: _commitWindowsFloatingSearch,
+        onDismissed: () {
+          if (WindowsImmersiveFrame.activeFloatingSearch.value != null) {
+            WindowsImmersiveFrame.activeFloatingSearch.value = null;
+          }
+        },
+      );
+      return;
+    }
+    _updateWindowsState(
+      () => _windowsLocalFloatingSearchOpen = !_windowsLocalFloatingSearchOpen,
+    );
+  }
+
   void _syncWindowsTitleBarSlot() {
     final overHomeHero = _windowsPage == 'home' &&
         widget.storage.showHeroBanner &&
@@ -54,14 +112,15 @@ extension _WindowsShell on _AdaptiveShellState {
       showBack: false,
       showBrand: true,
       onBrandTap: _handleHomeLogoTap,
-      showSearchBox: true,
+      showSearchBox: false,
       searchQuery: _searchController.text,
-      onOpenSearch: () => _windowsNavigate('search'),
+      onOpenSearch: _toggleWindowsFloatingSearch,
       privacyUnlocked: _privateSessionUnlocked,
       onLockPrivacy: _exitPrivacySpace,
       transparentOnTop: true,
       lightInkOnTop: overHomeHero,
     );
+    WindowsImmersiveFrame.onInvokeGlobalSearch = _toggleWindowsFloatingSearch;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
       WindowsImmersiveFrame.titleBarConfig.value = next;
@@ -116,7 +175,7 @@ extension _WindowsShell on _AdaptiveShellState {
       };
       return Padding(
         padding: EdgeInsets.only(
-          top: topBarClearance,
+          top: _privateSessionUnlocked ? 0.0 : topBarClearance,
           left: islandClearance,
         ),
         child: subPage,
@@ -125,10 +184,12 @@ extension _WindowsShell on _AdaptiveShellState {
 
     return CallbackShortcuts(
       bindings: <ShortcutActivator, VoidCallback>{
-        const SingleActivator(LogicalKeyboardKey.keyK, control: true): () =>
-            _windowsNavigate('search'),
-        const SingleActivator(LogicalKeyboardKey.keyF, control: true): () =>
-            _windowsNavigate('search'),
+        if (!hasImmersiveFrame) ...{
+          const SingleActivator(LogicalKeyboardKey.keyK, control: true):
+              _toggleWindowsFloatingSearch,
+          const SingleActivator(LogicalKeyboardKey.keyF, control: true):
+              _toggleWindowsFloatingSearch,
+        },
         const SingleActivator(LogicalKeyboardKey.f11): () => unawaited(
               WindowsImmersiveFrame.toggleFullScreenWindow(),
             ),
@@ -200,15 +261,19 @@ extension _WindowsShell on _AdaptiveShellState {
                                       size: 16,
                                     ),
                                     const SizedBox(width: 8),
-                                    Text(
-                                      '隐私空间已解锁 · 历史与缓存已隔离',
-                                      style: TextStyle(
-                                        color: t.inkPrimary,
-                                        fontSize: 12.5,
-                                        fontWeight: FontWeight.w500,
+                                    Expanded(
+                                      child: Text(
+                                        '隐私空间已解锁 · 历史与缓存已隔离',
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: TextStyle(
+                                          color: t.inkPrimary,
+                                          fontSize: 12.5,
+                                          fontWeight: FontWeight.w500,
+                                        ),
                                       ),
                                     ),
-                                    const Spacer(),
+                                    const SizedBox(width: 12),
                                     WinButton(
                                       '退出隐私空间',
                                       onPressed: _exitPrivacySpace,
@@ -231,51 +296,74 @@ extension _WindowsShell on _AdaptiveShellState {
                   ),
                 ),
 
-                // Concept D: Detached Floating Twin Smoked-Glass Vertical Islands
+                // Immersive floating twin-capsule frosted ceramic navigation rail
+                // hovering over the full-bleed edge-to-edge canvas.
                 Positioned(
                   left: WindowsFluentNavRail.islandLeftMargin,
-                  top: topBarClearance + 14,
-                  bottom: 18,
+                  top: topBarClearance + 12,
+                  bottom: 16,
                   child: Align(
                     alignment: Alignment.centerLeft,
-                    child: AnimatedBuilder(
-                      animation: DownloadService.instance,
-                      builder: (context, _) => WindowsFluentNavRail(
-                        activePage: _windowsPage,
-                        expanded: railExpanded,
-                        floatingOverDarkHero: overHomeHero,
-                        showStandaloneBrand: !hasImmersiveFrame,
-                        onBrandTap: _handleHomeLogoTap,
-                        onToggleExpanded: () {
-                          final next = !railExpanded;
-                          _updateWindowsState(
-                            () => _windowsNavExpandedOverride = next,
-                          );
-                          unawaited(widget.storage.setWindowsNavExpanded(next));
-                        },
-                        onSelectPage: _windowsNavigate,
-                        activeSiteName: _activeSite?.name ?? '',
-                        activeSiteHealthy: _homeError == null,
-                        hasDepots: !_privateSessionUnlocked && depots.isNotEmpty,
-                        activeDownloadCount: DownloadService.instance.activeCount,
-                        onOpenSourcePicker: _showSitePickerDialog,
-                        onOpenDepotPicker:
-                            !_privateSessionUnlocked && depots.isNotEmpty
-                                ? _showDepotPickerDialog
-                                : null,
-                        onOpenSourceHealth: () =>
-                            unawaited(_showWindowsSourceHealthDialog()),
-                        onOpenAppearance: () {
-                          WindowsImmersiveFrame.scrollProgress.value = 0.0;
-                          _updateWindowsState(() {
-                            _windowsSettings = '背景与外观';
-                            _windowsPage = 'settings';
-                          });
-                        },
+                    child: ValueListenableBuilder<double>(
+                      valueListenable: WindowsImmersiveFrame.scrollProgress,
+                      builder: (context, scrollT, _) => AnimatedBuilder(
+                        animation: DownloadService.instance,
+                        builder: (context, _) => WindowsFluentNavRail(
+                          activePage: _windowsPage,
+                          expanded: railExpanded,
+                          canExpand: width >= 1040,
+                          floatingOverDarkHero: overHomeHero && scrollT < 0.68,
+                          showStandaloneBrand: !hasImmersiveFrame,
+                          onBrandTap: _handleHomeLogoTap,
+                          onToggleExpanded: () {
+                            final next = !railExpanded;
+                            _updateWindowsState(
+                              () => _windowsNavExpandedOverride = next,
+                            );
+                            unawaited(widget.storage.setWindowsNavExpanded(next));
+                          },
+                          onSelectPage: _windowsNavigate,
+                          activeSiteName: _activeSite?.name ?? '',
+                          activeSiteHealthy: _homeError == null,
+                          hasDepots:
+                              !_privateSessionUnlocked && depots.isNotEmpty,
+                          activeDownloadCount:
+                              DownloadService.instance.activeCount,
+                          onOpenSourcePicker: _showSitePickerDialog,
+                          onOpenDepotPicker:
+                              !_privateSessionUnlocked && depots.isNotEmpty
+                                  ? _showDepotPickerDialog
+                                  : null,
+                        ),
                       ),
                     ),
                   ),
                 ),
+                if (!hasImmersiveFrame && _windowsLocalFloatingSearchOpen)
+                  Positioned.fill(
+                    child: WindowsFloatingSearchOverlay(
+                      key: const ValueKey('windows-local-floating-search'),
+                      request: WindowsFloatingSearchRequest(
+                        initialQuery: _searchController.text,
+                        history: widget.storage.getSearchHistory(
+                          forPrivate: _privateSessionUnlocked,
+                        ),
+                        isPrivate: _privateSessionUnlocked,
+                        showAiSearch: !_privateSessionUnlocked &&
+                            AiLabPasscodeStore.instance.isUnlocked,
+                        onOpenAiSearch: _openWindowsAiSearchDialog,
+                        resolveTargetBarRect: _resolveWindowsSearchBarTargetRect,
+                        onCommitSearch: _commitWindowsFloatingSearch,
+                        onDismissed: () {
+                          if (mounted && _windowsLocalFloatingSearchOpen) {
+                            _updateWindowsState(
+                              () => _windowsLocalFloatingSearchOpen = false,
+                            );
+                          }
+                        },
+                      ),
+                    ),
+                  ),
               ],
             ),
           ),
@@ -380,14 +468,18 @@ extension _WindowsShell on _AdaptiveShellState {
     final showHero = widget.storage.showHeroBanner;
     return LayoutBuilder(builder: (context, box) {
       final viewportSize = MediaQuery.sizeOf(context);
+      final viewportAspect =
+          viewportSize.width / math.max(1.0, viewportSize.height);
+      final effectiveTopBar = _privateSessionUnlocked ? 0.0 : topBarClearance;
       final tightHeight = box.maxHeight < 620;
-      final isPortraitViewport =
-          box.maxWidth < 700 || (viewportSize.width / math.max(1.0, viewportSize.height)) < 1.02;
+      final isPortraitViewport = box.maxWidth < 700 || viewportAspect < 0.96;
+      final wideMaxHero = box.maxHeight >= 1100 ? 740.0 : 650.0;
       final heroHeight = tightHeight
-          ? 256.0 + topBarClearance
+          ? 272.0 + effectiveTopBar
           : (isPortraitViewport
-              ? (box.maxHeight * 0.64).clamp(380.0, 580.0)
-              : (box.maxHeight * 0.66).clamp(470.0, 660.0));
+              ? (box.maxWidth * 0.94)
+                  .clamp(420.0, (box.maxHeight * 0.70).clamp(420.0, 660.0))
+              : (box.maxHeight * 0.65).clamp(470.0, wideMaxHero));
 
       final spotlightEntries = <WindowsHeroEntry>[
         if (showHero && _activeSite != null)
@@ -414,7 +506,7 @@ extension _WindowsShell on _AdaptiveShellState {
                 height: heroHeight,
                 edgeToEdge: true,
                 leftOverlayClearance: islandClearance,
-                topOverlayClearance: topBarClearance,
+                topOverlayClearance: effectiveTopBar,
                 isPrivate: _privateSessionUnlocked,
                 storage: widget.storage,
                 onPrefetchEntry: (entry) {
@@ -627,7 +719,7 @@ extension _WindowsShell on _AdaptiveShellState {
       padding: const EdgeInsets.all(2.5),
       decoration: BoxDecoration(
         color: t.cardSurface,
-        borderRadius: BorderRadius.circular(999),
+        borderRadius: BorderRadius.circular(8),
         border: Border.all(color: t.strokeSubtle),
       ),
       child: Row(
@@ -638,7 +730,7 @@ extension _WindowsShell on _AdaptiveShellState {
               color: Colors.transparent,
               child: InkWell(
                 key: ValueKey('win-cat-view-$scope-${item.id}'),
-                borderRadius: BorderRadius.circular(999),
+                borderRadius: BorderRadius.circular(6),
                 onTap: () {
                   unawaited(widget.storage.setWindowsCatalogViewMode(item.id));
                   _updateWindowsState(() {});
@@ -651,7 +743,7 @@ extension _WindowsShell on _AdaptiveShellState {
                     color: mode == item.id
                         ? t.accent.withValues(alpha: t.dark ? 0.22 : 0.16)
                         : Colors.transparent,
-                    borderRadius: BorderRadius.circular(999),
+                    borderRadius: BorderRadius.circular(6),
                   ),
                   child: Row(
                     mainAxisSize: MainAxisSize.min,
@@ -869,6 +961,7 @@ extension _WindowsShell on _AdaptiveShellState {
               HeroArtworkCoordinator.instance.resolve(
                 title: video.title,
                 year: video.year,
+                siteName: site.name,
                 preferTv: HeroArtworkCoordinator.inferPreferTv(
                   title: video.title,
                   remarks: video.remarks,
@@ -1520,7 +1613,7 @@ extension _WindowsShell on _AdaptiveShellState {
                               color: accent.withValues(
                                 alpha: isDark ? 0.16 : 0.10,
                               ),
-                              borderRadius: BorderRadius.circular(999),
+                              borderRadius: BorderRadius.circular(6),
                               border: Border.all(
                                 color: accent.withValues(
                                   alpha: isDark ? 0.36 : 0.25,
@@ -1560,7 +1653,9 @@ extension _WindowsShell on _AdaptiveShellState {
                       vertical: 6,
                     ),
                     minimumSize: const Size(0, 28),
-                    shape: const StadiumBorder(),
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(6),
+                    ),
                   ),
                   child: const Text(
                     '重置筛选',
@@ -1580,7 +1675,9 @@ extension _WindowsShell on _AdaptiveShellState {
                     vertical: 6,
                   ),
                   minimumSize: const Size(0, 28),
-                  shape: const StadiumBorder(),
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(6),
+                  ),
                 ),
                 icon: const Icon(CupertinoIcons.chevron_up, size: 12.5),
                 label: const Text('收起', style: TextStyle(fontSize: 12)),
@@ -1733,7 +1830,7 @@ extension _WindowsShell on _AdaptiveShellState {
       color: Colors.transparent,
       child: InkWell(
         onTap: onTap,
-        borderRadius: BorderRadius.circular(999),
+        borderRadius: BorderRadius.circular(6),
         hoverColor: selected
             ? accent.withValues(alpha: 0.92)
             : (isDark
@@ -1742,14 +1839,14 @@ extension _WindowsShell on _AdaptiveShellState {
         child: AnimatedContainer(
           duration: const Duration(milliseconds: 140),
           constraints: const BoxConstraints(minHeight: 30),
-          padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 5.5),
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 5.5),
           decoration: BoxDecoration(
             color: selected
                 ? accent
                 : (isDark
-                    ? Colors.white.withValues(alpha: 0.05)
-                    : const Color(0x0A0F172A)),
-            borderRadius: BorderRadius.circular(999),
+                    ? const Color(0xFF23211E)
+                    : const Color(0xFFF3EFE8)),
+            borderRadius: BorderRadius.circular(6),
             border: Border.all(
               color: selected ? accent : winSurfaceBorder(context),
               width: 0.9,
@@ -1758,7 +1855,9 @@ extension _WindowsShell on _AdaptiveShellState {
           child: Text(
             label,
             style: TextStyle(
-              color: selected ? Colors.white : winInk(context),
+              color: selected
+                  ? WinFluentTokens.of(context).accentForeground
+                  : winInk(context),
               fontSize: 12.5,
               fontWeight: selected ? FontWeight.w600 : FontWeight.w400,
               height: 1.2,
@@ -1827,9 +1926,41 @@ extension _WindowsShell on _AdaptiveShellState {
                   icon: CupertinoIcons.cloud, onPressed: _openCloudSyncCenter),
             if (segment == 1 && history.isNotEmpty)
               WinButton('管理记录', onPressed: _showWatchHistorySheet),
-            if (segment == 2 && DownloadService.instance.canOpenFolder)
+            if (segment == 2 && DownloadService.instance.canOpenFolder) ...[
+              WinButton(
+                '下载位置',
+                key: const ValueKey('windows-downloads-change-dir'),
+                icon: CupertinoIcons.folder,
+                onPressed: () async {
+                  final picked = await WindowsStoragePathsHelper.pickDirectory(
+                    dialogTitle: '选择离线下载保存位置',
+                    initialDirectory:
+                        await DownloadService.instance.resolveCurrentRootPath(),
+                  );
+                  if (picked == null || picked.trim().isEmpty) return;
+                  try {
+                    await WindowsStoragePathsHelper.applyCustomDownloadDir(
+                      widget.storage,
+                      picked,
+                    );
+                    if (mounted) {
+                      ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+                        SnackBar(content: Text('离线下载位置已更新：$picked')),
+                      );
+                      _updateWindowsState(() {});
+                    }
+                  } catch (e) {
+                    if (mounted) {
+                      ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+                        SnackBar(content: Text(CmsClient.cleanErrorMessage(e))),
+                      );
+                    }
+                  }
+                },
+              ),
               WinButton('打开文件夹',
                   onPressed: DownloadService.instance.openFolder),
+            ],
           ]),
           WinFluentPivotBar(
             items: pivotItems,
@@ -2103,211 +2234,106 @@ extension _WindowsShell on _AdaptiveShellState {
 
   Widget _windowsLive(double pad) {
     final sources = _visibleLives;
-    if (sources.isEmpty)
-      return _windowsEmpty('添加你的直播频道', '支持独立导入 M3U / TXT 直播源，自动归类、测速并匹配台标。',
-          action: () => _showStandaloneLiveImportSheet());
+    if (sources.isEmpty) {
+      return _windowsEmpty(
+        '添加你的直播频道',
+        '支持独立导入 M3U / TXT 直播源，自动归类、测速并匹配台标。',
+        action: () => _showStandaloneLiveImportSheet(),
+      );
+    }
     final displayGroups = _displayLiveGroups;
-    final query = _liveSearchQuery.trim().toLowerCase();
-    final channels = <LiveChannel>[
-      for (var i = 0; i < displayGroups.length; i++)
-        if (query.isNotEmpty ||
-            _selectedLiveGroup < 0 ||
-            i == _selectedLiveGroup)
-          for (final channel in displayGroups[i].channels)
-            if (query.isEmpty ||
-                channel.name.toLowerCase().contains(query) ||
-                displayGroups[i].name.toLowerCase().contains(query))
-              channel,
-    ];
     final selected = _windowsLiveChannel;
-    final player = ClipRRect(
-        borderRadius: BorderRadius.circular(24),
-        child: ColoredBox(
-            color: const Color(0xFF172638),
-            child: selected == null
-                ? const Center(
-                    child: Text('选择右侧频道，开始观看',
-                        style: TextStyle(color: Colors.white70)))
-                : LayoutBuilder(
-                    builder: (context, box) => MediaQuery(
-                        data: MediaQuery.of(context).copyWith(
-                            size: box.biggest, padding: EdgeInsets.zero),
-                        child: PlayerScreen(
-                            key: ValueKey('live-$_windowsLiveRevision'),
-                            site: sources[_selectedLiveSource.clamp(
-                                    0, sources.length - 1)]
-                                .playbackSite,
-                            video: CmsVideo(
-                                id: selected.name,
-                                title: selected.name,
-                                lines: [
-                                  CmsLine(
-                                      name: selected.group,
-                                      episodes: selected.episodes)
-                                ]),
-                            initialLineIndex: 0,
-                            initialEpisodeIndex: _windowsLiveLine,
-                            storage: widget.storage,
-                            isLive: true,
-                            liveGroups: displayGroups,
-                            initialLiveChannel: selected,
-                            embedded: true,
-                            debugPlayer: widget.debugPlayerFactoryForTest
-                                ?.call(embedded: true),
-                            debugVideoSurface: widget.debugVideoSurfaceForTest,
-                            onEmbeddedClose: () => _updateWindowsState(
-                                () => _windowsLiveChannel = null),
-                            onEmbeddedExpandWithState: (state) {
-                              final targetChannel =
-                                  state.liveChannel ?? selected;
-                              final maxLine = targetChannel.urls.isEmpty
-                                  ? 0
-                                  : targetChannel.urls.length - 1;
-                              final targetLine =
-                                  state.episodeIndex.clamp(0, maxLine);
-                              _updateWindowsState(() {
-                                _windowsLiveChannel = null;
-                                _windowsLiveLine = targetLine;
-                              });
-                              _openLiveChannelStream(
-                                  sources, targetChannel, targetLine);
-                            })))));
-    final list = WinPanel(
-        padding: const EdgeInsets.all(12),
-        child: Column(children: [
-          TextField(
-              controller: _liveSearchController,
-              style: TextStyle(color: winInk(context)),
-              decoration: const InputDecoration(
-                  hintText: '搜索全部频道', prefixIcon: Icon(CupertinoIcons.search)),
-              onChanged: (v) {
-                if (_liveSearchController.value.isComposingRangeValid) return;
-                _updateWindowsState(() => _liveSearchQuery = v);
-              },
-              onSubmitted: (v) =>
-                  _updateWindowsState(() => _liveSearchQuery = v)),
-          const SizedBox(height: 12),
-          if (_liveLoading) const LinearProgressIndicator(minHeight: 2),
-          Expanded(
-              child: channels.isEmpty
-                  ? Center(
-                      child: Column(mainAxisSize: MainAxisSize.min, children: [
-                      Text(_liveError ?? (_liveLoading ? '正在加载频道…' : '没有匹配频道'),
-                          style: TextStyle(color: winMuted(context))),
-                      WinButton(_liveError == null ? '清除搜索' : '重新加载',
-                          onPressed: () {
-                        if (_liveError != null) {
-                          _loadLivePlaylist(_selectedLiveSource);
-                        } else {
-                          _updateWindowsState(() {
-                            _liveSearchController.clear();
-                            _liveSearchQuery = '';
-                            _selectedLiveGroup = -1;
-                          });
-                        }
-                      }),
-                    ]))
-                  : ListView.builder(
-                      key: const PageStorageKey('windows-live-channels'),
-                      itemCount: channels.length,
-                      itemBuilder: (_, i) {
-                        final ch = channels[i];
-                        final speedBadge = LiveHealthVisual.badgeText(ch);
-                        return ListTile(
-                            selected: ch == selected,
-                            shape: RoundedRectangleBorder(
-                                borderRadius: BorderRadius.circular(14)),
-                            leading: LiveStationBadge(
-                              channel: ch,
-                              size: 36,
-                              radius: 9,
-                            ),
-                            title: Text(ch.name,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: TextStyle(color: winInk(context))),
-                            subtitle: Text(
-                                '${ch.group} · ${ch.urls.length} 条线路${speedBadge != null ? ' · $speedBadge' : ''}',
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: TextStyle(color: winMuted(context))),
-                            onTap: () => _windowsPlayChannel(ch),
-                            trailing: ch.urls.length <= 1
-                                ? null
-                                : PopupMenuButton<int>(
-                                    tooltip: '选择线路',
-                                    onSelected: (line) =>
-                                        _windowsPlayChannel(ch, line),
-                                    itemBuilder: (_) => [
-                                          for (var line = 0;
-                                              line < ch.urls.length;
-                                              line++)
-                                            PopupMenuItem(
-                                                value: line,
-                                                child: Text(
-                                                  line < ch.episodes.length &&
-                                                          ch.episodes[line].name
-                                                              .isNotEmpty
-                                                      ? ch.episodes[line].name
-                                                      : '线路 ${line + 1}',
-                                                ))
-                                        ]));
-                      })),
-        ]));
-    return Padding(
-        padding: EdgeInsets.fromLTRB(pad, 8, pad, 20),
-        child: Column(children: [
-          _windowsHeading('直播', actions: [
-            WinButton('独立导入', onPressed: () => _showStandaloneLiveImportSheet()),
-            if (_liveGroups.isNotEmpty)
-              WinButton(_liveProbing ? '停止测速' : '测速归类',
-                  selected: _liveProbing,
-                  onPressed: _probeCurrentLiveGroups),
-            WinButton('管理来源', onPressed: _showLiveSourceManagerSheet),
-          ]),
-          SizedBox(
-              height: 48,
-              child: ListView(scrollDirection: Axis.horizontal, children: [
-                for (int i = 0; i < sources.length; i++)
-                  SizedBox(
-                      width: 180,
-                      child: WinButton(sources[i].name,
-                          selected: i == _selectedLiveSource,
-                          onPressed: () => _loadLivePlaylist(i))),
-              ])),
-          SizedBox(
-              height: 48,
-              child: ListView(scrollDirection: Axis.horizontal, children: [
-                WinButton('全部',
-                    selected: _selectedLiveGroup < 0,
-                    onPressed: () =>
-                        _updateWindowsState(() => _selectedLiveGroup = -1)),
-                for (int i = 0; i < displayGroups.length; i++)
-                  WinButton('${displayGroups[i].name} (${displayGroups[i].channels.length})',
-                      selected: _selectedLiveGroup == i,
-                      onPressed: () =>
-                          _updateWindowsState(() => _selectedLiveGroup = i)),
-              ])),
-          const SizedBox(height: 14),
-          Expanded(
-              child: LayoutBuilder(
-                  builder: (_, box) => box.maxWidth >= 900
-                      ? Row(
-                          crossAxisAlignment: CrossAxisAlignment.stretch,
-                          children: [
-                              Expanded(child: player),
-                              const SizedBox(width: 22),
-                              SizedBox(width: 300, child: list)
-                            ])
-                      : SingleChildScrollView(
-                          child: Column(children: [
-                          SizedBox(
-                              height: (box.maxWidth * 9 / 16).clamp(180, 340),
-                              child: player),
-                          const SizedBox(height: 12),
-                          SizedBox(height: 360, child: list)
-                        ])))),
-        ]));
+    final safeSourceIdx = _selectedLiveSource.clamp(0, sources.length - 1);
+    final playerWidget = selected == null
+        ? const SizedBox.shrink()
+        : LayoutBuilder(
+            builder: (context, box) => MediaQuery(
+              data: MediaQuery.of(context).copyWith(
+                size: box.biggest,
+                padding: EdgeInsets.zero,
+              ),
+              child: PlayerScreen(
+                key: ValueKey('live-$_windowsLiveRevision'),
+                site: sources[safeSourceIdx].playbackSite,
+                video: CmsVideo(
+                  id: selected.name,
+                  title: selected.name,
+                  lines: [
+                    CmsLine(
+                      name: selected.group,
+                      episodes: selected.episodes,
+                    ),
+                  ],
+                ),
+                initialLineIndex: 0,
+                initialEpisodeIndex: _windowsLiveLine,
+                storage: widget.storage,
+                isLive: true,
+                liveGroups: displayGroups,
+                initialLiveChannel: selected,
+                embedded: true,
+                debugPlayer: widget.debugPlayerFactoryForTest
+                    ?.call(embedded: true),
+                debugVideoSurface: widget.debugVideoSurfaceForTest,
+                onEmbeddedClose: () => _updateWindowsState(
+                  () => _windowsLiveChannel = null,
+                ),
+                onEmbeddedExpandWithState: (state) {
+                  final targetChannel = state.liveChannel ?? selected;
+                  final maxLine = targetChannel.urls.isEmpty
+                      ? 0
+                      : targetChannel.urls.length - 1;
+                  final targetLine = state.episodeIndex.clamp(0, maxLine);
+                  _updateWindowsState(() {
+                    _windowsLiveChannel = null;
+                    _windowsLiveLine = targetLine;
+                  });
+                  _openLiveChannelStream(sources, targetChannel, targetLine);
+                },
+              ),
+            ),
+          );
+
+    return WindowsLiveWorkspace(
+      horizontalPadding: pad,
+      sources: sources,
+      selectedSourceIndex: safeSourceIdx,
+      displayGroups: displayGroups,
+      selectedGroupIndex: _selectedLiveGroup,
+      searchController: _liveSearchController,
+      searchQuery: _liveSearchQuery,
+      loading: _liveLoading,
+      probing: _liveProbing,
+      errorMessage: _liveError,
+      activeChannel: selected,
+      activeLineIndex: _windowsLiveLine,
+      playerWidget: playerWidget,
+      onSelectSource: _loadLivePlaylist,
+      onSelectGroup: (i) => _updateWindowsState(() {
+        _liveSearchController.clear();
+        _liveSearchQuery = '';
+        _selectedLiveGroup = i;
+      }),
+      onSearchChanged: (v) =>
+          _updateWindowsState(() => _liveSearchQuery = v),
+      onClearSearch: () => _updateWindowsState(() {
+        _liveSearchController.clear();
+        _liveSearchQuery = '';
+        _selectedLiveGroup = -1;
+      }),
+      onReloadSource: () => _loadLivePlaylist(safeSourceIdx),
+      onPlayChannel: _windowsPlayChannel,
+      onImportSource: () => _showStandaloneLiveImportSheet(),
+      onToggleProbe: _probeCurrentLiveGroups,
+      onManageSources: _showLiveSourceManagerSheet,
+      onExpandFullscreen: selected == null
+          ? null
+          : () {
+              final targetLine = _windowsLiveLine;
+              _updateWindowsState(() => _windowsLiveChannel = null);
+              _openLiveChannelStream(sources, selected, targetLine);
+            },
+    );
   }
 
   Widget _windowsSettingsPage(double pad) {
@@ -2594,6 +2620,12 @@ extension _WindowsShell on _AdaptiveShellState {
         _windowsSettingRow('片源管理', '管理各个来源的启用状态与显示顺序', _showSitePickerDialog,
             bottomGap: rowGap),
         _windowsSettingRow(
+          '片源体检与测速',
+          '并发检测各片源连通性与延迟，自动排查不可用来源',
+          () => unawaited(_showWindowsSourceHealthDialog()),
+          bottomGap: rowGap,
+        ),
+        _windowsSettingRow(
           '蜘蛛扩展与 .so 网关',
           '热插拔脚本扩展包、局域网 Android / Docker 原生 .so 网关配对与教程',
           () => _updateWindowsState(() => _windowsSettings = '蜘蛛扩展与网关'),
@@ -2719,17 +2751,19 @@ extension _WindowsShell on _AdaptiveShellState {
         widget.storage.getSearchHistory(forPrivate: _privateSessionUnlocked);
     final isGridLayout = widget.storage.windowsSearchLayout != 'list';
     final isDark = winDark(context);
-    return Padding(
-        padding: EdgeInsets.fromLTRB(pad, 8, pad, 20),
-        child: Column(children: [
+    return Stack(
+      children: [
+        Padding(
+          padding: EdgeInsets.fromLTRB(pad, 8, pad, 20),
+          child: Column(children: [
           _windowsHeading(_privateSessionUnlocked ? '隐私空间搜索' : '搜索', actions: [
             Container(
               padding: const EdgeInsets.all(3),
               decoration: BoxDecoration(
                 color: isDark
-                    ? Colors.white.withValues(alpha: .06)
-                    : const Color(0x0D0F172A),
-                borderRadius: BorderRadius.circular(999),
+                    ? const Color(0xFF211E1C)
+                    : const Color(0xFFF1ECE4),
+                borderRadius: BorderRadius.circular(8),
                 border: Border.all(color: winSurfaceBorder(context)),
               ),
               child: Row(
@@ -2768,6 +2802,7 @@ extension _WindowsShell on _AdaptiveShellState {
             }),
           ]),
           WinPanel(
+              key: _windowsSearchBarAnchorKey,
               padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 8),
               child: Row(children: [
                 Expanded(
@@ -2840,26 +2875,6 @@ extension _WindowsShell on _AdaptiveShellState {
                 ],
               )),
           if (_searching) const LinearProgressIndicator(minHeight: 2),
-          if (_searchNotices.isNotEmpty)
-            ConstrainedBox(
-                constraints: const BoxConstraints(maxHeight: 120),
-                child: SingleChildScrollView(
-                    child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                      for (final entry in _searchNotices.entries)
-                        Row(children: [
-                          Expanded(
-                              child: Text(entry.value,
-                                  style: TextStyle(color: winMuted(context)))),
-                          if (_searchVerificationSites[entry.key]
-                              case final site?)
-                            SourceVerificationButton(
-                                client: widget.client,
-                                site: site,
-                                onVerified: () => _retryVerifiedSearch(site)),
-                        ]),
-                    ]))),
           const SizedBox(height: 16),
           Expanded(
               child: groups.isEmpty
@@ -2876,7 +2891,24 @@ extension _WindowsShell on _AdaptiveShellState {
                           ? _windowsSearchPosterGrid(groups, box.maxWidth)
                           : _windowsSearchAdaptiveList(groups, box.maxWidth),
                     )),
-        ]));
+        ]),
+        ),
+        Positioned(
+          left: pad,
+          right: pad,
+          bottom: 20,
+          child: WindowsSearchNoticeToast(
+            key: const ValueKey('windows-search-notice-toast-host'),
+            searchEpoch: _searchEpoch,
+            notices: Map<String, String>.unmodifiable(_searchNotices),
+            verificationSites:
+                Map<String, CmsSite>.unmodifiable(_searchVerificationSites),
+            client: widget.client,
+            onVerified: (site) => unawaited(_retryVerifiedSearch(site)),
+          ),
+        ),
+      ],
+    );
   }
 
   Widget _windowsSearchLayoutToggleButton({
@@ -2892,13 +2924,13 @@ extension _WindowsShell on _AdaptiveShellState {
       child: InkWell(
         key: key,
         onTap: onTap,
-        borderRadius: BorderRadius.circular(999),
+        borderRadius: BorderRadius.circular(6),
         child: AnimatedContainer(
           duration: const Duration(milliseconds: 140),
           padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 6.5),
           decoration: BoxDecoration(
             color: selected ? accent : Colors.transparent,
-            borderRadius: BorderRadius.circular(999),
+            borderRadius: BorderRadius.circular(6),
           ),
           child: Row(
             mainAxisSize: MainAxisSize.min,
@@ -2906,13 +2938,17 @@ extension _WindowsShell on _AdaptiveShellState {
               Icon(
                 icon,
                 size: 13.5,
-                color: selected ? Colors.white : winMuted(context),
+                color: selected
+                    ? WinFluentTokens.of(context).accentForeground
+                    : winMuted(context),
               ),
               const SizedBox(width: 5),
               Text(
                 label,
                 style: TextStyle(
-                  color: selected ? Colors.white : winInk(context),
+                  color: selected
+                      ? WinFluentTokens.of(context).accentForeground
+                      : winInk(context),
                   fontSize: 12.5,
                   fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
                 ),
@@ -3263,12 +3299,17 @@ class _WindowsPlaybackEnhancementGroupState
       widget.storage.windowsPlaybackEngine,
     );
     _hudPrefs.addListener(_onHudPrefsChanged);
+    PlayerHudPrefs.sharedRevision.addListener(_onSharedHudPrefsChanged);
     unawaited(_hudPrefs.load());
     unawaited(_loadPresets());
   }
 
   void _onHudPrefsChanged() {
     if (mounted) setState(() {});
+  }
+
+  void _onSharedHudPrefsChanged() {
+    unawaited(_hudPrefs.load());
   }
 
   Future<void> _loadPresets() async {
@@ -3284,6 +3325,7 @@ class _WindowsPlaybackEnhancementGroupState
 
   @override
   void dispose() {
+    PlayerHudPrefs.sharedRevision.removeListener(_onSharedHudPrefsChanged);
     _hudPrefs.removeListener(_onHudPrefsChanged);
     _hudPrefs.dispose();
     _qualityController.dispose();
@@ -3293,7 +3335,25 @@ class _WindowsPlaybackEnhancementGroupState
   @override
   Widget build(BuildContext context) {
     final isMdk = _windowsEngine == WindowsPlaybackEngine.mdk;
-    return WinSettingsGroup(
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        WinSettingsGroup(
+          header: '播放页透明艺术字',
+          footer: '支持常显 / 渐隐 / 隐藏、四角位置与 50%–180% 线性缩放；播放中也可在右下角「更多」实时调整。',
+          children: [
+            Padding(
+              key: const ValueKey('windows-settings-artistic-title'),
+              padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 16),
+              child: PlayerArtisticTitleSettingsPanel(
+                hudPrefs: _hudPrefs,
+                onChanged: widget.onChanged,
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(height: 22),
+        WinSettingsGroup(
       header: 'Windows 播放引擎、画质与流媒体净化',
       footer: isMdk
           ? '当前已选用 MDK 核显兼容引擎：采用原生 D3D11 / MFT / DXVA 零拷贝硬解，显著降低 Intel / AMD 核显占用并提升 4K/HDR 流畅度；播放页右下角「更多」可随时热切引擎。'
@@ -3542,13 +3602,133 @@ class _WindowsPlaybackEnhancementGroupState
                         widget.onChanged();
                       },
                     ),
-                ],
-              ),
-            ],
+                  ],
+                ),
+              ],
+            ),
           ),
-        ),
+        ],
+      ),
       ],
     );
+  }
+}
+
+class WindowsStoragePathsHelper {
+  @visibleForTesting
+  static Future<String?> Function({
+    String? dialogTitle,
+    String? initialDirectory,
+  })? debugDirectoryPickerOverride;
+
+  static Future<String?> pickDirectory({
+    String? dialogTitle,
+    String? initialDirectory,
+  }) async {
+    final override = debugDirectoryPickerOverride;
+    if (override != null) {
+      return override(
+        dialogTitle: dialogTitle,
+        initialDirectory: initialDirectory,
+      );
+    }
+    return FilePicker.platform.getDirectoryPath(
+      dialogTitle: dialogTitle,
+      initialDirectory:
+          (initialDirectory != null && initialDirectory.trim().isNotEmpty)
+              ? initialDirectory.trim()
+              : null,
+    );
+  }
+
+  static Future<void> _verifyWritable(Directory dir) async {
+    await dir.create(recursive: true);
+    var base = dir.path.trim();
+    while (base.length > 1 && (base.endsWith('/') || base.endsWith('\\'))) {
+      if (Platform.isWindows && base.length == 3 && base[1] == ':') break;
+      base = base.substring(0, base.length - 1);
+    }
+    final probeName =
+        '.marco_cache_probe_${pid}_${DateTime.now().microsecondsSinceEpoch}';
+    final probePath = (base.endsWith('/') || base.endsWith('\\'))
+        ? '$base$probeName'
+        : '$base${Platform.pathSeparator}$probeName';
+    final probe = File(probePath);
+    try {
+      await probe.writeAsString('ok', flush: true);
+    } finally {
+      try {
+        if (await probe.exists()) await probe.delete();
+      } catch (_) {}
+    }
+  }
+
+  static Future<String> applyCustomDownloadDir(
+    StorageService storage,
+    String? rawPath,
+  ) async {
+    final trimmed = (rawPath ?? '').trim();
+    final resolved = await DownloadService.instance.setCustomRootDirectory(
+      trimmed.isEmpty ? null : trimmed,
+    );
+    await storage.setCustomDownloadDir(trimmed.isEmpty ? '' : resolved.path);
+    return resolved.path;
+  }
+
+  static Future<String> applyCustomCacheDir(
+    StorageService storage,
+    String? rawPath,
+  ) async {
+    final trimmed = (rawPath ?? '').trim();
+    if (trimmed.isEmpty) {
+      await storage.setCustomCacheDir('');
+      final mediaDir = await DiskBlockCache.instance.setBaseCacheDirectory(null);
+      await PosterLoader.setCustomCacheDirectory(null);
+      await HeroArtworkCoordinator.instance.configureStorage(
+        storage.dataDirectory,
+      );
+      return mediaDir.parent.path;
+    }
+    final target = Directory(trimmed);
+    try {
+      await _verifyWritable(target);
+    } catch (_) {
+      throw const FormatException('所选缓存目录无法创建或写入，请检查权限或更换目录');
+    }
+    await storage.setCustomCacheDir(target.path);
+    await DiskBlockCache.instance.setBaseCacheDirectory(target);
+    await PosterLoader.setCustomCacheDirectory(target);
+    await HeroArtworkCoordinator.instance.configureStorage(target);
+    return target.path;
+  }
+
+  static Future<String> resolveCurrentCacheRootPath(
+    StorageService storage,
+  ) async {
+    if (storage.customCacheDir.isNotEmpty) return storage.customCacheDir;
+    try {
+      final mediaPath = await DiskBlockCache.instance.currentCacheDirectoryPath();
+      return Directory(mediaPath).parent.path;
+    } catch (_) {
+      return storage.dataDirectory.path;
+    }
+  }
+
+  static Future<void> openDirectoryInExplorer(String path) async {
+    final trimmed = path.trim();
+    if (trimmed.isEmpty || kIsWeb) return;
+    try {
+      await Directory(trimmed).create(recursive: true);
+    } catch (_) {}
+    try {
+      if (Platform.isWindows) {
+        await Process.run('explorer', [trimmed]);
+      } else if (Platform.isMacOS) {
+        await Process.run('open', [trimmed]);
+      } else if (Platform.isLinux) {
+        await Process.run('xdg-open', [trimmed]);
+      }
+    } catch (_) {}
   }
 }
 
@@ -3569,6 +3749,12 @@ class _WindowsMediaCacheAndRuntimeSection extends StatefulWidget {
 class _WindowsMediaCacheAndRuntimeSectionState
     extends State<_WindowsMediaCacheAndRuntimeSection> {
   int _cacheBytes = 0;
+  int _posterAndArtworkCacheBytes = 0;
+  String _downloadDirPath = '';
+  String _cacheDirPath = '';
+  String _pathFeedback = '';
+  bool _pathFeedbackError = false;
+  bool _updatingPath = false;
   bool _clearingCache = false;
   late PythonRuntimeStatus _pythonStatus;
   bool _catPawNodeReady = false;
@@ -3594,6 +3780,10 @@ class _WindowsMediaCacheAndRuntimeSectionState
     final (nodeReady, nodePath) = _probeCatPawNodeRuntime();
     _catPawNodeReady = nodeReady;
     _catPawNodePath = nodePath;
+    _downloadDirPath = widget.storage.customDownloadDir.isNotEmpty
+        ? widget.storage.customDownloadDir
+        : DownloadService.instance.rootPath;
+    _cacheDirPath = widget.storage.customCacheDir;
     unawaited(_refreshStatus());
   }
 
@@ -3615,7 +3805,171 @@ class _WindowsMediaCacheAndRuntimeSectionState
       if (!mounted) return;
       setState(() => _cacheBytes = b);
     });
-    await Future.wait<void>([webviewFuture, bytesFuture]);
+    final artworkPosterFuture = Future.wait<int>([
+      PosterLoader.diskCacheBytes(),
+      HeroArtworkCoordinator.instance.diskCacheBytes(),
+    ]).then((vals) {
+      if (!mounted) return;
+      setState(() => _posterAndArtworkCacheBytes = vals[0] + vals[1]);
+    });
+    final downloadDirFuture =
+        DownloadService.instance.resolveCurrentRootPath().then((p) {
+      if (!mounted || p.isEmpty) return;
+      setState(() => _downloadDirPath = p);
+    });
+    final cacheDirFuture =
+        WindowsStoragePathsHelper.resolveCurrentCacheRootPath(widget.storage)
+            .then((p) {
+      if (!mounted || p.isEmpty) return;
+      setState(() => _cacheDirPath = p);
+    });
+    await Future.wait<void>([
+      webviewFuture,
+      bytesFuture,
+      artworkPosterFuture,
+      downloadDirFuture,
+      cacheDirFuture,
+    ]);
+  }
+
+  Future<void> _pickDownloadDirectory() async {
+    if (_updatingPath) return;
+    final picked = await WindowsStoragePathsHelper.pickDirectory(
+      dialogTitle: '选择离线下载保存目录',
+      initialDirectory: _downloadDirPath,
+    );
+    if (picked == null || picked.trim().isEmpty) return;
+    setState(() {
+      _updatingPath = true;
+      _pathFeedback = '';
+      _pathFeedbackError = false;
+    });
+    try {
+      final resolved = await WindowsStoragePathsHelper.applyCustomDownloadDir(
+        widget.storage,
+        picked,
+      );
+      if (mounted) {
+        setState(() {
+          _downloadDirPath = resolved;
+          _pathFeedback = '离线下载目录已切换至：$resolved';
+          _pathFeedbackError = false;
+        });
+      }
+      widget.onChanged();
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          _pathFeedback = CmsClient.cleanErrorMessage(e);
+          _pathFeedbackError = true;
+        });
+      }
+    } finally {
+      if (mounted) setState(() => _updatingPath = false);
+    }
+  }
+
+  Future<void> _resetDownloadDirectory() async {
+    if (_updatingPath) return;
+    setState(() {
+      _updatingPath = true;
+      _pathFeedback = '';
+      _pathFeedbackError = false;
+    });
+    try {
+      final resolved = await WindowsStoragePathsHelper.applyCustomDownloadDir(
+        widget.storage,
+        null,
+      );
+      if (mounted) {
+        setState(() {
+          _downloadDirPath = resolved;
+          _pathFeedback = '离线下载目录已恢复默认位置';
+          _pathFeedbackError = false;
+        });
+      }
+      widget.onChanged();
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          _pathFeedback = CmsClient.cleanErrorMessage(e);
+          _pathFeedbackError = true;
+        });
+      }
+    } finally {
+      if (mounted) setState(() => _updatingPath = false);
+    }
+  }
+
+  Future<void> _pickCacheDirectory() async {
+    if (_updatingPath) return;
+    final picked = await WindowsStoragePathsHelper.pickDirectory(
+      dialogTitle: '选择缓存存储目录',
+      initialDirectory: _cacheDirPath,
+    );
+    if (picked == null || picked.trim().isEmpty) return;
+    setState(() {
+      _updatingPath = true;
+      _pathFeedback = '';
+      _pathFeedbackError = false;
+    });
+    try {
+      final resolved = await WindowsStoragePathsHelper.applyCustomCacheDir(
+        widget.storage,
+        picked,
+      );
+      await _refreshStatus();
+      if (mounted) {
+        setState(() {
+          _cacheDirPath = resolved;
+          _pathFeedback = '缓存目录已切换至：$resolved（新缓存将写入该位置）';
+          _pathFeedbackError = false;
+        });
+      }
+      widget.onChanged();
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          _pathFeedback = CmsClient.cleanErrorMessage(e);
+          _pathFeedbackError = true;
+        });
+      }
+    } finally {
+      if (mounted) setState(() => _updatingPath = false);
+    }
+  }
+
+  Future<void> _resetCacheDirectory() async {
+    if (_updatingPath) return;
+    setState(() {
+      _updatingPath = true;
+      _pathFeedback = '';
+      _pathFeedbackError = false;
+    });
+    try {
+      final resolved = await WindowsStoragePathsHelper.applyCustomCacheDir(
+        widget.storage,
+        null,
+      );
+      await _refreshStatus();
+      if (mounted) {
+        setState(() {
+          _cacheDirPath = resolved;
+          _pathFeedback = '缓存目录已恢复默认位置';
+          _pathFeedbackError = false;
+        });
+      }
+      widget.onChanged();
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          _pathFeedback = CmsClient.cleanErrorMessage(e);
+          _pathFeedbackError = true;
+        });
+      }
+    } finally {
+      if (mounted) setState(() => _updatingPath = false);
+    }
   }
 
   static String _formatBytes(int bytes) {
@@ -3651,10 +4005,184 @@ class _WindowsMediaCacheAndRuntimeSectionState
         : (wvReady
             ? '已就绪${wvVersion.isNotEmpty ? " · v$wvVersion" : ""}'
             : '不可用 ($wvReason)');
+    final hasCustomDownload = widget.storage.customDownloadDir.isNotEmpty;
+    final hasCustomCache = widget.storage.customCacheDir.isNotEmpty;
+    final totalCacheBytes = _cacheBytes + _posterAndArtworkCacheBytes;
+
+    Widget buildStoragePathTile({
+      required Key key,
+      required Key pathKey,
+      required Key pickKey,
+      required Key resetKey,
+      required IconData icon,
+      required String title,
+      required String pathText,
+      required bool isCustom,
+      required VoidCallback onPick,
+      required VoidCallback onOpen,
+      required VoidCallback onReset,
+    }) {
+      return Padding(
+        key: key,
+        padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 14),
+        child: LayoutBuilder(
+          builder: (ctx, constraints) {
+            final compact = constraints.maxWidth < 560;
+            final info = Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Padding(
+                  padding: const EdgeInsets.only(top: 2),
+                  child: Icon(icon, size: 20, color: winMuted(ctx)),
+                ),
+                const SizedBox(width: 14),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Wrap(
+                        spacing: 8,
+                        runSpacing: 4,
+                        crossAxisAlignment: WrapCrossAlignment.center,
+                        children: [
+                          Text(
+                            title,
+                            style: TextStyle(
+                              color: winInk(ctx),
+                              fontSize: 14,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                          Text(
+                            isCustom ? '自定义' : '默认',
+                            style: TextStyle(
+                              color: isCustom ? winAccent(ctx) : winMuted(ctx),
+                              fontSize: 11.5,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 3),
+                      Text(
+                        pathText,
+                        key: pathKey,
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          color: winMuted(ctx),
+                          fontSize: 12,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            );
+            final buttons = Wrap(
+              spacing: 8,
+              runSpacing: 6,
+              children: [
+                WinButton(
+                  '更改目录',
+                  key: pickKey,
+                  onPressed: _updatingPath ? null : onPick,
+                ),
+                if (DownloadService.instance.canOpenFolder)
+                  WinButton(
+                    '打开目录',
+                    onPressed: onOpen,
+                  ),
+                if (isCustom)
+                  WinButton(
+                    '恢复默认',
+                    key: resetKey,
+                    onPressed: _updatingPath ? null : onReset,
+                  ),
+              ],
+            );
+            if (compact) {
+              return Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  info,
+                  const SizedBox(height: 10),
+                  Padding(
+                    padding: const EdgeInsets.only(left: 34),
+                    child: buttons,
+                  ),
+                ],
+              );
+            }
+            return Row(
+              crossAxisAlignment: CrossAxisAlignment.center,
+              children: [
+                Expanded(child: info),
+                const SizedBox(width: 12),
+                buttons,
+              ],
+            );
+          },
+        ),
+      );
+    }
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
+        WinSettingsGroup(
+          header: '缓存与下载位置',
+          footer: '自定义路径仅保存在本机，不会覆盖其他设备配置；切换离线下载目录后，已完成的历史下载仍保留原路径可直接播放。',
+          children: [
+            buildStoragePathTile(
+              key: const ValueKey('windows-settings-download-dir'),
+              pathKey: const ValueKey('windows-settings-download-dir-path'),
+              pickKey: const ValueKey('windows-settings-pick-download-dir'),
+              resetKey: const ValueKey('windows-settings-reset-download-dir'),
+              icon: CupertinoIcons.arrow_down_circle,
+              title: '离线下载保存位置',
+              pathText: _downloadDirPath.isNotEmpty
+                  ? _downloadDirPath
+                  : '系统默认下载目录 (Downloads\\Marco Movie)',
+              isCustom: hasCustomDownload,
+              onPick: _pickDownloadDirectory,
+              onOpen: DownloadService.instance.openFolder,
+              onReset: _resetDownloadDirectory,
+            ),
+            buildStoragePathTile(
+              key: const ValueKey('windows-settings-cache-dir'),
+              pathKey: const ValueKey('windows-settings-cache-dir-path'),
+              pickKey: const ValueKey('windows-settings-pick-cache-dir'),
+              resetKey: const ValueKey('windows-settings-reset-cache-dir'),
+              icon: CupertinoIcons.folder,
+              title: '媒体与海报缓存位置',
+              pathText: _cacheDirPath.isNotEmpty
+                  ? _cacheDirPath
+                  : '系统默认缓存目录 (LocalAppData\\MarcoMovie\\cache)',
+              isCustom: hasCustomCache,
+              onPick: _pickCacheDirectory,
+              onOpen: () => WindowsStoragePathsHelper.openDirectoryInExplorer(
+                _cacheDirPath,
+              ),
+              onReset: _resetCacheDirectory,
+            ),
+            if (_pathFeedback.isNotEmpty)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(18, 0, 18, 12),
+                child: Text(
+                  _pathFeedback,
+                  key: const ValueKey('windows-settings-path-feedback'),
+                  style: TextStyle(
+                    color: _pathFeedbackError
+                        ? AppleColors.systemRed
+                        : AppleColors.systemGreen,
+                    fontSize: 12,
+                  ),
+                ),
+              ),
+          ],
+        ),
+        const SizedBox(height: 22),
         WinSettingsGroup(
           header: '媒体磁盘块缓存',
           footer: '点播直链按 256 KiB 对齐分块落盘缓存，加速拖动回放并降低网盘/直链重复拉流。',
@@ -3684,7 +4212,8 @@ class _WindowsMediaCacheAndRuntimeSectionState
                             ),
                             const SizedBox(height: 3),
                             Text(
-                              '当前已用空间：${_formatBytes(_cacheBytes)}',
+                              '当前已用空间：${_formatBytes(_cacheBytes)}'
+                              '${_posterAndArtworkCacheBytes > 0 ? ' · 海报/艺术字 ${_formatBytes(_posterAndArtworkCacheBytes)}（共 ${_formatBytes(totalCacheBytes)}）' : ''}',
                               key: const ValueKey(
                                   'windows-settings-disk-cache-used'),
                               style: TextStyle(
@@ -3705,6 +4234,9 @@ class _WindowsMediaCacheAndRuntimeSectionState
                                 try {
                                   await DiskBlockCache.instance
                                       .clearDiskCache();
+                                  await PosterLoader.clearCache();
+                                  await HeroArtworkCoordinator.instance
+                                      .clearCache();
                                   await _refreshStatus();
                                 } finally {
                                   if (mounted) {
@@ -4234,6 +4766,322 @@ class _WinFluentPosterCardState extends State<_WinFluentPosterCard> {
               ),
             ],
           ],
+        ),
+      ),
+    );
+  }
+}
+
+/// Compact bottom floating toast for Windows search source failure notices.
+///
+/// Replaces the old tall inline error list above search results so the poster
+/// grid starts immediately underneath the site filter chips. Automatically
+/// fades out after [autoDismissDuration] (pausing while hovered) and retains
+/// one-click verification when any source requires human verification.
+class WindowsSearchNoticeToast extends StatefulWidget {
+  final int searchEpoch;
+  final Map<String, String> notices;
+  final Map<String, CmsSite> verificationSites;
+  final CmsClient client;
+  final ValueChanged<CmsSite> onVerified;
+  final Duration autoDismissDuration;
+
+  const WindowsSearchNoticeToast({
+    super.key,
+    required this.searchEpoch,
+    required this.notices,
+    required this.verificationSites,
+    required this.client,
+    required this.onVerified,
+    this.autoDismissDuration = const Duration(milliseconds: 4200),
+  });
+
+  @override
+  State<WindowsSearchNoticeToast> createState() =>
+      _WindowsSearchNoticeToastState();
+}
+
+class _WindowsSearchNoticeToastState extends State<WindowsSearchNoticeToast> {
+  Timer? _hideTimer;
+  bool _visible = false;
+  bool _hovered = false;
+  String _lastSignature = '';
+  int _lastEpoch = -1;
+  List<MapEntry<String, String>> _snapshotEntries = const [];
+
+  @override
+  void initState() {
+    super.initState();
+    _syncNotices(initial: true);
+  }
+
+  @override
+  void didUpdateWidget(covariant WindowsSearchNoticeToast oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    _syncNotices(initial: false);
+  }
+
+  String _computeSignature(Map<String, String> map) {
+    if (map.isEmpty) return '';
+    return map.entries.map((e) => '${e.key}=${e.value}').join('\n');
+  }
+
+  void _syncNotices({required bool initial}) {
+    final sig = _computeSignature(widget.notices);
+    if (widget.notices.isEmpty) {
+      _hideTimer?.cancel();
+      _hideTimer = null;
+      _lastSignature = '';
+      _lastEpoch = widget.searchEpoch;
+      if (_visible) {
+        if (initial) {
+          _visible = false;
+        } else {
+          setState(() => _visible = false);
+        }
+      }
+      return;
+    }
+
+    if (sig != _lastSignature || widget.searchEpoch != _lastEpoch) {
+      _lastSignature = sig;
+      _lastEpoch = widget.searchEpoch;
+      _snapshotEntries = widget.notices.entries.toList(growable: false);
+      if (initial) {
+        _visible = true;
+      } else {
+        setState(() => _visible = true);
+      }
+      _restartTimer();
+    }
+  }
+
+  void _restartTimer() {
+    _hideTimer?.cancel();
+    if (_hovered) return;
+    final hasVerify = widget.verificationSites.isNotEmpty;
+    final delay = hasVerify
+        ? widget.autoDismissDuration + const Duration(milliseconds: 2200)
+        : widget.autoDismissDuration;
+    _hideTimer = Timer(delay, () {
+      if (mounted && !_hovered) {
+        setState(() => _visible = false);
+      }
+    });
+  }
+
+  void _dismissNow() {
+    _hideTimer?.cancel();
+    _hideTimer = null;
+    if (mounted && _visible) {
+      setState(() => _visible = false);
+    }
+  }
+
+  void _showAllNoticesDialog(BuildContext context) {
+    final entries = _snapshotEntries;
+    if (entries.isEmpty) return;
+    unawaited(
+      showWinFluentDialog<void>(
+        context: context,
+        title: '搜索片源提示（${entries.length}）',
+        subtitle: '部分片源当前连接失败或请求超时，不影响其他已返回结果的片源',
+        maxWidth: 560,
+        maxHeight: 440,
+        builder: (ctx) => ListView.separated(
+          shrinkWrap: true,
+          itemCount: entries.length,
+          separatorBuilder: (_, __) => Divider(
+            height: 12,
+            color: winSurfaceBorder(ctx),
+          ),
+          itemBuilder: (ctx, idx) {
+            final entry = entries[idx];
+            final site = widget.verificationSites[entry.key];
+            return Row(
+              children: [
+                Icon(
+                  CupertinoIcons.exclamationmark_triangle_fill,
+                  size: 14,
+                  color: WinFluentTokens.of(ctx).warning,
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Text(
+                    entry.value,
+                    style: TextStyle(
+                      color: winInk(ctx),
+                      fontSize: 13,
+                      height: 1.4,
+                    ),
+                  ),
+                ),
+                if (site != null) ...[
+                  const SizedBox(width: 8),
+                  SourceVerificationButton(
+                    client: widget.client,
+                    site: site,
+                    onVerified: () async {
+                      widget.onVerified(site);
+                    },
+                  ),
+                ],
+              ],
+            );
+          },
+        ),
+      ),
+    );
+  }
+
+  @override
+  void dispose() {
+    _hideTimer?.cancel();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (_snapshotEntries.isEmpty) return const SizedBox.shrink();
+    final t = WinFluentTokens.of(context);
+    final isDark = winDark(context);
+    final count = _snapshotEntries.length;
+    final latest = _snapshotEntries.last.value;
+    final summary = count == 1
+        ? latest
+        : '$count 个片源暂时不可用 · $latest';
+    final firstVerifySite = widget.verificationSites.values.isNotEmpty
+        ? widget.verificationSites.values.first
+        : null;
+
+    return IgnorePointer(
+      ignoring: !_visible,
+      child: Center(
+        child: AnimatedSlide(
+          offset: _visible ? Offset.zero : const Offset(0, 0.35),
+          duration: const Duration(milliseconds: 220),
+          curve: Curves.easeOutCubic,
+          child: AnimatedOpacity(
+            opacity: _visible ? 1.0 : 0.0,
+            duration: const Duration(milliseconds: 240),
+            curve: Curves.easeOut,
+            child: MouseRegion(
+              onEnter: (_) {
+                _hovered = true;
+                _hideTimer?.cancel();
+              },
+              onExit: (_) {
+                _hovered = false;
+                if (_visible) _restartTimer();
+              },
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 640),
+                child: Container(
+                  key: const ValueKey('windows-search-notice-toast'),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 14,
+                    vertical: 9,
+                  ),
+                  decoration: BoxDecoration(
+                    color: isDark
+                        ? const Color(0xFF1E1C1A)
+                        : const Color(0xFFFFFFFF),
+                    borderRadius: BorderRadius.circular(10),
+                    border: Border.all(
+                      color: isDark
+                          ? const Color(0x30E2BD82)
+                          : const Color(0x269A6B2F),
+                    ),
+                    boxShadow: [
+                      BoxShadow(
+                        color: Colors.black.withValues(
+                          alpha: isDark ? 0.45 : 0.14,
+                        ),
+                        blurRadius: 20,
+                        offset: const Offset(0, 8),
+                      ),
+                    ],
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(
+                        CupertinoIcons.exclamationmark_circle_fill,
+                        size: 16,
+                        color: t.warning,
+                      ),
+                      const SizedBox(width: 9),
+                      Flexible(
+                        child: Text(
+                          summary,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            color: t.inkPrimary,
+                            fontSize: 12.5,
+                            fontWeight: FontWeight.w500,
+                          ),
+                        ),
+                      ),
+                      if (firstVerifySite != null) ...[
+                        const SizedBox(width: 8),
+                        SourceVerificationButton(
+                          client: widget.client,
+                          site: firstVerifySite,
+                          onVerified: () async {
+                            widget.onVerified(firstVerifySite);
+                          },
+                        ),
+                      ],
+                      if (count > 1) ...[
+                        const SizedBox(width: 6),
+                        TextButton(
+                          key: const ValueKey(
+                            'windows-search-notice-toast-details',
+                          ),
+                          style: TextButton.styleFrom(
+                            foregroundColor: t.accent,
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 8,
+                              vertical: 4,
+                            ),
+                            minimumSize: Size.zero,
+                            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                          ),
+                          onPressed: () => _showAllNoticesDialog(context),
+                          child: const Text(
+                            '详情',
+                            style: TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ),
+                      ],
+                      const SizedBox(width: 2),
+                      IconButton(
+                        key: const ValueKey(
+                          'windows-search-notice-toast-close',
+                        ),
+                        tooltip: '关闭提示',
+                        constraints: const BoxConstraints.tightFor(
+                          width: 24,
+                          height: 24,
+                        ),
+                        padding: EdgeInsets.zero,
+                        icon: Icon(
+                          CupertinoIcons.xmark,
+                          size: 13,
+                          color: t.inkTertiary,
+                        ),
+                        onPressed: _dismissNow,
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ),
         ),
       ),
     );

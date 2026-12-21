@@ -1012,6 +1012,14 @@ public final class IOSStorageManager: @unchecked Sendable {
     private static let privateTmdbApiKeyAccount = "private_marco_tmdb_api_key_v1"
     private static let mdblistApiKeyAccount = "marco_mdblist_api_key_v1"
     private static let privateMdblistApiKeyAccount = "private_marco_mdblist_api_key_v1"
+    private static let assrtApiTokenAccount = "marco_assrt_api_token_v1"
+    private static let privateAssrtApiTokenAccount = "private_marco_assrt_api_token_v1"
+    private static let openSubtitlesApiKeyAccount = "marco_opensubtitles_api_key_v1"
+    private static let privateOpenSubtitlesApiKeyAccount = "private_marco_opensubtitles_api_key_v1"
+    private static let customSubtitleApiUrlAccount = "marco_custom_subtitle_api_url_v1"
+    private static let privateCustomSubtitleApiUrlAccount = "private_marco_custom_subtitle_api_url_v1"
+    private static let customSubtitleApiKeyAccount = "marco_custom_subtitle_api_key_v1"
+    private static let privateCustomSubtitleApiKeyAccount = "private_marco_custom_subtitle_api_key_v1"
 
     public static func privateNetdiskKeychainAccount(for normalizedKey: String) -> String {
         let clean = normalizedKey.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -1067,6 +1075,8 @@ public final class IOSStorageManager: @unchecked Sendable {
     private var privateHistoryCache: [WatchHistoryItem] = []
     private var searchHistoryCache: [String] = []
     private var privateSearchHistoryCache: [String] = []
+    private var searchSourceGroupStateCache = SearchSourceGroupState()
+    private var privateSearchSourceGroupStateCache = SearchSourceGroupState()
     private var preferencesCache = PlaybackPreferences()
     private var privatePreferencesCache = PlaybackPreferences()
     private var userProfileCache = UserProfile()
@@ -1282,10 +1292,12 @@ public final class IOSStorageManager: @unchecked Sendable {
         privateHistoryCache = readCodable(from: file("private_history.json")) ?? []
         searchHistoryCache = readCodable(from: file("search_history.json")) ?? []
         privateSearchHistoryCache = readCodable(from: file("private_search_history.json")) ?? []
+        searchSourceGroupStateCache = readCodable(from: file("search_source_groups.json")) ?? SearchSourceGroupState()
+        privateSearchSourceGroupStateCache = readCodable(from: file("private_search_source_groups.json")) ?? SearchSourceGroupState()
         preferencesCache = readCodable(from: file("preferences.json")) ?? PlaybackPreferences()
         privatePreferencesCache = readCodable(from: file("private_preferences.json")) ?? PlaybackPreferences()
-        userProfileCache = readCodable(from: file("user_profile.json")) ?? UserProfile()
-        privateUserProfileCache = readCodable(from: file("private_user_profile.json")) ?? UserProfile()
+        userProfileCache = loadOrBootstrapUserProfileLocked(fileName: "user_profile.json")
+        privateUserProfileCache = loadOrBootstrapUserProfileLocked(fileName: "private_user_profile.json")
         tombstonesCache = readCodable(from: file("tombstones.json")) ?? [:]
         videoSkipRecordsCache = readCodable(from: file("video_skip_records.json")) ?? [:]
         standaloneLivesCache = readCodable(from: file("standalone_lives.json")) ?? []
@@ -1777,6 +1789,8 @@ public final class IOSStorageManager: @unchecked Sendable {
         var allParses: [CmsParse] = []
         var allRules: [CmsSniffRule] = []
         var allAds: [String] = []
+        var allPublicDanmakuUrls: [String] = []
+        var danmakuUrlsBySub: [String: [String]] = [:]
         var allOwners: [SiteOwnershipRecord] = []
         var privateSubIds = knownPrivateSubscriptionIds
         var publicSubIds = Set<String>()
@@ -1785,6 +1799,7 @@ public final class IOSStorageManager: @unchecked Sendable {
         var seenDepotUrls = Set<String>()
         var seenParseUrls = Set<String>()
         var seenAds = Set<String>()
+        var seenPublicDanmaku = Set<String>()
 
         for live in standaloneLives where live.enabled {
             allLives.append(live.toLiveSource())
@@ -1897,6 +1912,21 @@ public final class IOSStorageManager: @unchecked Sendable {
             for ad in cfg.ads where seenAds.insert(ad.lowercased()).inserted {
                 allAds.append(ad)
             }
+            if !cfg.danmakuUrls.isEmpty {
+                if !sub.id.isEmpty {
+                    var existing = danmakuUrlsBySub[sub.id] ?? []
+                    var seenSubDm = Set(existing)
+                    for dm in cfg.danmakuUrls where seenSubDm.insert(dm).inserted {
+                        existing.append(dm)
+                    }
+                    danmakuUrlsBySub[sub.id] = existing
+                }
+                if !subPriv {
+                    for dm in cfg.danmakuUrls where seenPublicDanmaku.insert(dm).inserted {
+                        allPublicDanmakuUrls.append(dm)
+                    }
+                }
+            }
             allSites.append(contentsOf: scopedSites)
             for var live in cfg.lives {
                 live.isPrivate = subPriv || live.isEffectivelyPrivate
@@ -1918,6 +1948,8 @@ public final class IOSStorageManager: @unchecked Sendable {
             rules: allRules,
             ads: allAds,
             spider: primarySpider,
+            danmakuUrls: allPublicDanmakuUrls,
+            danmakuUrlsBySubscription: danmakuUrlsBySub,
             siteOwners: allOwners,
             privateSubscriptionIds: privateSubIds,
             publicSubscriptionIds: publicSubIds,
@@ -2102,6 +2134,8 @@ public final class IOSStorageManager: @unchecked Sendable {
                 rules: rawConfig.rules,
                 ads: rawConfig.ads,
                 spider: rawConfig.spider,
+                danmakuUrls: rawConfig.danmakuUrls,
+                danmakuUrlsBySubscription: rawConfig.danmakuUrlsBySubscription,
                 siteOwners: mergedOwners,
                 privateSubscriptionIds: rawConfig.privateSubscriptionIds,
                 publicSubscriptionIds: rawConfig.publicSubscriptionIds,
@@ -2523,6 +2557,8 @@ public final class IOSStorageManager: @unchecked Sendable {
             rules: config.rules,
             ads: config.ads,
             spider: config.spider,
+            danmakuUrls: config.danmakuUrls,
+            danmakuUrlsBySubscription: config.danmakuUrlsBySubscription,
             siteOwners: updatedOwners,
             privateSubscriptionIds: config.privateSubscriptionIds,
             publicSubscriptionIds: config.publicSubscriptionIds,
@@ -3160,6 +3196,79 @@ public final class IOSStorageManager: @unchecked Sendable {
         }
     }
 
+    // MARK: - Search Fixed Source Groups (Public / Private Isolated)
+
+    public func searchSourceGroupState(isPrivateSpace: Bool = false) -> SearchSourceGroupState {
+        lock.lock()
+        defer { lock.unlock() }
+        return isPrivateSpace ? privateSearchSourceGroupStateCache : searchSourceGroupStateCache
+    }
+
+    public func searchSourceGroups(isPrivateSpace: Bool = false) -> [SearchSourceGroup] {
+        searchSourceGroupState(isPrivateSpace: isPrivateSpace).groups
+    }
+
+    public func activeSearchSourceGroupId(isPrivateSpace: Bool = false) -> String? {
+        let state = searchSourceGroupState(isPrivateSpace: isPrivateSpace)
+        guard let activeId = state.activeGroupId,
+              state.groups.contains(where: { $0.id == activeId })
+        else { return nil }
+        return activeId
+    }
+
+    public func saveSearchSourceGroupState(_ state: SearchSourceGroupState, isPrivateSpace: Bool = false) {
+        lock.lock()
+        defer { lock.unlock() }
+        let boundedGroups = Array(state.groups.prefix(SearchSourceScopeResolver.maxSavedGroups))
+        let validActive = state.activeGroupId.flatMap { activeId in
+            boundedGroups.contains(where: { $0.id == activeId }) ? activeId : nil
+        }
+        let clean = SearchSourceGroupState(groups: boundedGroups, activeGroupId: validActive)
+        if isPrivateSpace {
+            privateSearchSourceGroupStateCache = clean
+            writeCodableAtomically(privateSearchSourceGroupStateCache, to: file("private_search_source_groups.json"))
+        } else {
+            searchSourceGroupStateCache = clean
+            writeCodableAtomically(searchSourceGroupStateCache, to: file("search_source_groups.json"))
+        }
+    }
+
+    @discardableResult
+    public func upsertSearchSourceGroup(_ group: SearchSourceGroup, activate: Bool = false, isPrivateSpace: Bool = false) -> SearchSourceGroupState {
+        lock.lock()
+        defer { lock.unlock() }
+        var state = isPrivateSpace ? privateSearchSourceGroupStateCache : searchSourceGroupStateCache
+        let updatedGroups = SearchSourceScopeResolver.upsertGroup(group, in: state.groups)
+        state.groups = updatedGroups
+        if activate, updatedGroups.contains(where: { $0.id == group.id }) {
+            state.activeGroupId = group.id
+        }
+        saveSearchSourceGroupState(state, isPrivateSpace: isPrivateSpace)
+        return isPrivateSpace ? privateSearchSourceGroupStateCache : searchSourceGroupStateCache
+    }
+
+    @discardableResult
+    public func deleteSearchSourceGroup(id: String, isPrivateSpace: Bool = false) -> SearchSourceGroupState {
+        lock.lock()
+        defer { lock.unlock() }
+        let current = isPrivateSpace ? privateSearchSourceGroupStateCache : searchSourceGroupStateCache
+        let next = SearchSourceScopeResolver.deleteGroup(id: id, from: current)
+        saveSearchSourceGroupState(next, isPrivateSpace: isPrivateSpace)
+        return isPrivateSpace ? privateSearchSourceGroupStateCache : searchSourceGroupStateCache
+    }
+
+    public func setActiveSearchSourceGroupId(_ groupId: String?, isPrivateSpace: Bool = false) {
+        lock.lock()
+        defer { lock.unlock() }
+        var state = isPrivateSpace ? privateSearchSourceGroupStateCache : searchSourceGroupStateCache
+        if let groupId, state.groups.contains(where: { $0.id == groupId }) {
+            state.activeGroupId = groupId
+        } else {
+            state.activeGroupId = nil
+        }
+        saveSearchSourceGroupState(state, isPrivateSpace: isPrivateSpace)
+    }
+
     public func videoSkipRecord(for key: String) -> VideoSkipRecord? {
         lock.lock()
         defer { lock.unlock() }
@@ -3596,6 +3705,36 @@ public final class IOSStorageManager: @unchecked Sendable {
 
     // MARK: - User Profile & Custom Avatar
 
+    private func loadOrBootstrapUserProfileLocked(fileName: String) -> UserProfile {
+        let targetFile = file(fileName)
+        if var loaded: UserProfile = readCodable(from: targetFile) {
+            var needsPersist = false
+            if UserProfile.isPlaceholderDefaultNickname(loaded.nickname) {
+                loaded.nickname = UserProfile.makeRandomUserNickname()
+                needsPersist = true
+            }
+            if loaded.presetAvatarId == "cinema_prism", loaded.customAvatarFileName == nil {
+                loaded.presetAvatarId = UserProfile.defaultPresetAvatarId
+                needsPersist = true
+            }
+            if !UserProfile.isSupportedPresetAvatarId(loaded.presetAvatarId) {
+                loaded.presetAvatarId = UserProfile.defaultPresetAvatarId
+                needsPersist = true
+            }
+            if needsPersist {
+                writeCodableAtomically(loaded, to: targetFile)
+            }
+            return loaded
+        }
+        let fresh = UserProfile(
+            nickname: UserProfile.makeRandomUserNickname(),
+            bio: UserProfile.defaultBio,
+            presetAvatarId: UserProfile.defaultPresetAvatarId
+        )
+        writeCodableAtomically(fresh, to: targetFile)
+        return fresh
+    }
+
     public func publicUserProfile() -> UserProfile {
         lock.lock()
         defer { lock.unlock() }
@@ -3615,11 +3754,16 @@ public final class IOSStorageManager: @unchecked Sendable {
     public func updatePublicUserProfile(_ transform: (inout UserProfile) -> Void) {
         lock.lock()
         defer { lock.unlock() }
+        let previousNickname = userProfileCache.nickname
         var next = userProfileCache
         transform(&next)
+        let trimmedNick = next.nickname.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedNick = trimmedNick.isEmpty
+            ? (UserProfile.isPlaceholderDefaultNickname(previousNickname) ? UserProfile.makeRandomUserNickname() : previousNickname)
+            : trimmedNick
         next.updatedAtMs = Int64(Date().timeIntervalSince1970 * 1000.0)
         userProfileCache = UserProfile(
-            nickname: next.nickname,
+            nickname: resolvedNick,
             bio: next.bio,
             presetAvatarId: next.presetAvatarId,
             customAvatarFileName: next.customAvatarFileName,
@@ -3631,11 +3775,16 @@ public final class IOSStorageManager: @unchecked Sendable {
     public func updatePrivateUserProfile(_ transform: (inout UserProfile) -> Void) {
         lock.lock()
         defer { lock.unlock() }
+        let previousNickname = privateUserProfileCache.nickname
         var next = privateUserProfileCache
         transform(&next)
+        let trimmedNick = next.nickname.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedNick = trimmedNick.isEmpty
+            ? (UserProfile.isPlaceholderDefaultNickname(previousNickname) ? UserProfile.makeRandomUserNickname() : previousNickname)
+            : trimmedNick
         next.updatedAtMs = Int64(Date().timeIntervalSince1970 * 1000.0)
         privateUserProfileCache = UserProfile(
-            nickname: next.nickname,
+            nickname: resolvedNick,
             bio: next.bio,
             presetAvatarId: next.presetAvatarId,
             customAvatarFileName: next.customAvatarFileName,
@@ -4102,6 +4251,80 @@ public final class IOSStorageManager: @unchecked Sendable {
 
     public var hasMdblistApiKey: Bool {
         !mdblistApiKey().isEmpty
+    }
+
+    // MARK: - Online Subtitle Search API Credentials (Keychain-backed, Public / Private Isolated)
+
+    public func assrtApiToken(isPrivateSpace: Bool? = nil) -> String {
+        let priv = isPrivateSpace ?? isPrivateSpaceActive
+        let account = priv ? Self.privateAssrtApiTokenAccount : Self.assrtApiTokenAccount
+        return cachedKeychainString(forAccount: account)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    }
+
+    public func saveAssrtApiToken(_ rawToken: String, isPrivateSpace: Bool? = nil) {
+        let priv = isPrivateSpace ?? isPrivateSpaceActive
+        let account = priv ? Self.privateAssrtApiTokenAccount : Self.assrtApiTokenAccount
+        let trimmed = rawToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            try? deleteCachedKeychain(forAccount: account)
+        } else {
+            try? setCachedKeychainString(trimmed, forAccount: account)
+        }
+    }
+
+    public func openSubtitlesApiKey(isPrivateSpace: Bool? = nil) -> String {
+        let priv = isPrivateSpace ?? isPrivateSpaceActive
+        let account = priv ? Self.privateOpenSubtitlesApiKeyAccount : Self.openSubtitlesApiKeyAccount
+        return cachedKeychainString(forAccount: account)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    }
+
+    public func saveOpenSubtitlesApiKey(_ rawKey: String, isPrivateSpace: Bool? = nil) {
+        let priv = isPrivateSpace ?? isPrivateSpaceActive
+        let account = priv ? Self.privateOpenSubtitlesApiKeyAccount : Self.openSubtitlesApiKeyAccount
+        let trimmed = rawKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            try? deleteCachedKeychain(forAccount: account)
+        } else {
+            try? setCachedKeychainString(trimmed, forAccount: account)
+        }
+    }
+
+    public func customSubtitleApiUrl(isPrivateSpace: Bool? = nil) -> String {
+        let priv = isPrivateSpace ?? isPrivateSpaceActive
+        let account = priv ? Self.privateCustomSubtitleApiUrlAccount : Self.customSubtitleApiUrlAccount
+        return cachedKeychainString(forAccount: account)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    }
+
+    public func saveCustomSubtitleApiUrl(_ rawUrl: String, isPrivateSpace: Bool? = nil) {
+        let priv = isPrivateSpace ?? isPrivateSpaceActive
+        let account = priv ? Self.privateCustomSubtitleApiUrlAccount : Self.customSubtitleApiUrlAccount
+        let trimmed = rawUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            try? deleteCachedKeychain(forAccount: account)
+        } else {
+            try? setCachedKeychainString(trimmed, forAccount: account)
+        }
+    }
+
+    public func customSubtitleApiKey(isPrivateSpace: Bool? = nil) -> String {
+        let priv = isPrivateSpace ?? isPrivateSpaceActive
+        let account = priv ? Self.privateCustomSubtitleApiKeyAccount : Self.customSubtitleApiKeyAccount
+        return cachedKeychainString(forAccount: account)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    }
+
+    public func saveCustomSubtitleApiKey(_ rawKey: String, isPrivateSpace: Bool? = nil) {
+        let priv = isPrivateSpace ?? isPrivateSpaceActive
+        let account = priv ? Self.privateCustomSubtitleApiKeyAccount : Self.customSubtitleApiKeyAccount
+        let trimmed = rawKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            try? deleteCachedKeychain(forAccount: account)
+        } else {
+            try? setCachedKeychainString(trimmed, forAccount: account)
+        }
+    }
+
+    public var hasAnyOnlineSubtitleApiConfigured: Bool {
+        !assrtApiToken().isEmpty || !openSubtitlesApiKey().isEmpty || !customSubtitleApiUrl().isEmpty
     }
 
     public func tmdbApiMirror() -> String {
@@ -4753,6 +4976,14 @@ public final class IOSStorageManager: @unchecked Sendable {
             _ = self.cachedKeychainData(forAccount: Self.privateTmdbApiKeyAccount)
             _ = self.cachedKeychainData(forAccount: Self.mdblistApiKeyAccount)
             _ = self.cachedKeychainData(forAccount: Self.privateMdblistApiKeyAccount)
+            _ = self.cachedKeychainData(forAccount: Self.assrtApiTokenAccount)
+            _ = self.cachedKeychainData(forAccount: Self.privateAssrtApiTokenAccount)
+            _ = self.cachedKeychainData(forAccount: Self.openSubtitlesApiKeyAccount)
+            _ = self.cachedKeychainData(forAccount: Self.privateOpenSubtitlesApiKeyAccount)
+            _ = self.cachedKeychainData(forAccount: Self.customSubtitleApiUrlAccount)
+            _ = self.cachedKeychainData(forAccount: Self.privateCustomSubtitleApiUrlAccount)
+            _ = self.cachedKeychainData(forAccount: Self.customSubtitleApiKeyAccount)
+            _ = self.cachedKeychainData(forAccount: Self.privateCustomSubtitleApiKeyAccount)
             _ = self.cachedKeychainData(forAccount: Self.accountPrivacyPin)
             _ = self.cachedKeychainData(forAccount: Self.accountAiApiKey)
             _ = self.cachedKeychainData(forAccount: Self.accountAiOAuthSession)
@@ -5383,13 +5614,19 @@ public final class IOSStorageManager: @unchecked Sendable {
             privatePreferencesCache = PlaybackPreferences()
             privateDanmuSettingsCache = DanmuSettings()
             privateSpiderGatewayCache = SpiderGatewayConfig()
+            privateSearchSourceGroupStateCache = SearchSourceGroupState()
             writeCodableAtomically(privatePreferencesCache, to: file("private_preferences.json"))
             writeCodableAtomically(privateDanmuSettingsCache, to: file("private_danmu_settings.json"))
             writeCodableAtomically(privateSpiderGatewayCache, to: file("private_spider_gateway.json"))
+            writeCodableAtomically(privateSearchSourceGroupStateCache, to: file("private_search_source_groups.json"))
             try? deleteCachedKeychain(forAccount: Self.accountPrivateDanmuAppSecret)
             try? deleteCachedKeychain(forAccount: Self.accountPrivateSpiderGatewaySecret)
             try? deleteCachedKeychain(forAccount: Self.privateTmdbApiKeyAccount)
             try? deleteCachedKeychain(forAccount: Self.privateMdblistApiKeyAccount)
+            try? deleteCachedKeychain(forAccount: Self.privateAssrtApiTokenAccount)
+            try? deleteCachedKeychain(forAccount: Self.privateOpenSubtitlesApiKeyAccount)
+            try? deleteCachedKeychain(forAccount: Self.privateCustomSubtitleApiUrlAccount)
+            try? deleteCachedKeychain(forAccount: Self.privateCustomSubtitleApiKeyAccount)
             for provider in NetdiskProvider.allCases {
                 try? deleteCachedKeychain(forAccount: Self.privateNetdiskKeychainAccount(for: provider.rawValue))
             }
@@ -5423,6 +5660,8 @@ public final class IOSStorageManager: @unchecked Sendable {
         privateHistoryCache = []
         searchHistoryCache = []
         privateSearchHistoryCache = []
+        searchSourceGroupStateCache = SearchSourceGroupState()
+        privateSearchSourceGroupStateCache = SearchSourceGroupState()
         preferencesCache = PlaybackPreferences()
         privatePreferencesCache = PlaybackPreferences()
         userProfileCache = UserProfile()
@@ -5468,6 +5707,8 @@ public final class IOSStorageManager: @unchecked Sendable {
         persistCoordinator.cancelPendingAndWaitSync()
         try? FileManager.default.removeItem(at: storageDirectory)
         try? FileManager.default.createDirectory(at: storageDirectory, withIntermediateDirectories: true)
+        writeCodableAtomically(userProfileCache, to: file("user_profile.json"))
+        writeCodableAtomically(privateUserProfileCache, to: file("private_user_profile.json"))
 
         try? deleteCachedKeychain(forAccount: Self.accountWebDavSecret)
         try? deleteCachedKeychain(forAccount: Self.accountPrivacyPin)
@@ -5482,6 +5723,14 @@ public final class IOSStorageManager: @unchecked Sendable {
         try? deleteCachedKeychain(forAccount: Self.privateTmdbApiKeyAccount)
         try? deleteCachedKeychain(forAccount: Self.mdblistApiKeyAccount)
         try? deleteCachedKeychain(forAccount: Self.privateMdblistApiKeyAccount)
+        try? deleteCachedKeychain(forAccount: Self.assrtApiTokenAccount)
+        try? deleteCachedKeychain(forAccount: Self.privateAssrtApiTokenAccount)
+        try? deleteCachedKeychain(forAccount: Self.openSubtitlesApiKeyAccount)
+        try? deleteCachedKeychain(forAccount: Self.privateOpenSubtitlesApiKeyAccount)
+        try? deleteCachedKeychain(forAccount: Self.customSubtitleApiUrlAccount)
+        try? deleteCachedKeychain(forAccount: Self.privateCustomSubtitleApiUrlAccount)
+        try? deleteCachedKeychain(forAccount: Self.customSubtitleApiKeyAccount)
+        try? deleteCachedKeychain(forAccount: Self.privateCustomSubtitleApiKeyAccount)
         for acc in embyAccountsToClear {
             try? deleteCachedKeychain(forAccount: "emby_token_\(acc.key)")
         }

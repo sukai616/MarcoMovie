@@ -360,6 +360,7 @@ final class SourceController {
         String api = s.api == null ? "" : s.api;
         return api.startsWith(com.pilipala.emby.EmbyLibrary.PREFIX)
                 || api.startsWith(AlistEngine.PREFIX)
+                || api.startsWith(TvNetdiskDriveClient.ENGINE_PREFIX)
                 || api.startsWith("catpaw://")
                 || HttpT4Engine.eligible(s)
                 || s.supported()
@@ -496,6 +497,8 @@ final class SourceController {
                     if (api.startsWith(com.pilipala.emby.EmbyLibrary.PREFIX))
                         raw = new EmbyEngine(a, s);
                     else if (api.startsWith(AlistEngine.PREFIX)) raw = new AlistEngine(a, s);
+                    else if (api.startsWith(TvNetdiskDriveClient.ENGINE_PREFIX))
+                        raw = new TvNetdiskDriveClient.Engine(a, s);
                     else if (api.startsWith("catpaw://")) raw = new CatPawEngine(a, snapshot, s);
                     else if (HttpT4Engine.eligible(s)) raw = new HttpT4Engine(s);
                     else if (s.supported()) raw = new JsonCmsEngine(s);
@@ -522,7 +525,8 @@ final class SourceController {
                         raw = new CspEngine(a.getApplication(), snapshot, s);
                     } else if (a.prefs.getBoolean(Prefs.EXPERIMENTAL_CSP, true)
                             && NativePythonEngine.eligible(s)
-                            && a.prefs.getBoolean(Prefs.NATIVE_PYTHON_ENABLED, true)
+                            && TvHardwareCapability.isEffectiveEnabled(
+                                    a, a.prefs, Prefs.NATIVE_PYTHON_ENABLED, true)
                             && NativePythonEngine.isAvailable()
                             && snapshot != null) {
                         ensureProxy(a, snapshot);
@@ -590,6 +594,10 @@ final class SourceController {
                                                 ? a.prefs.getString(
                                                         Prefs.ACCOUNT_CONFIG_CENTER_KEY, "")
                                                 : "";
+                                String activeDetailKey =
+                                        a.lastActiveDetailSiteKey == null
+                                                ? ""
+                                                : a.lastActiveDetailSiteKey;
                                 evicted = new ArrayList<>();
                                 java.util.Iterator<java.util.Map.Entry<String, SourceEngine>> it =
                                         a.engines.entrySet().iterator();
@@ -598,7 +606,9 @@ final class SourceController {
                                     String ek = entry.getKey();
                                     if (ek.equals(s.key)
                                             || ek.equals(selectedKey)
-                                            || ek.equals(configCenterKey)) {
+                                            || ek.equals(configCenterKey)
+                                            || (!activeDetailKey.isEmpty()
+                                                    && ek.equals(activeDetailKey))) {
                                         continue;
                                     }
                                     evicted.add(entry.getValue());
@@ -637,6 +647,7 @@ final class SourceController {
         CspEngine.resetActiveProxy();
         TvNativeCheckClient.resetSharedPageClient();
         if (a.detailPrefetch != null) a.detailPrefetch.cancel(true);
+        if (a.historyEngineWarmup != null) a.historyEngineWarmup.cancel(true);
         a.detailCache.clear();
         a.homeData.clear();
         if (a.localProxy != null) {
@@ -660,8 +671,9 @@ final class SourceController {
         String api = site.api == null ? "" : site.api.toLowerCase(java.util.Locale.ROOT);
         String key = site.key == null ? "" : site.key.toLowerCase(java.util.Locale.ROOT);
         String name = site.name == null ? "" : site.name;
+        boolean apiIsHttpScript = api.startsWith("http://") || api.startsWith("https://");
         return api.contains("mydrive")
-                || api.contains("config")
+                || (!apiIsHttpScript && api.contains("config"))
                 || api.contains("panconfig")
                 || api.contains("wexconfig")
                 || api.contains("wexokconfig")
@@ -832,7 +844,17 @@ final class SourceController {
         return new java.io.File(dir, name);
     }
 
-    private static String readDetailDiskCache(MainActivity a, Cms.Site site, String id) {
+    static final class DiskCacheHit {
+        final String raw;
+        final long ageMs;
+
+        DiskCacheHit(String raw, long ageMs) {
+            this.raw = raw;
+            this.ageMs = ageMs;
+        }
+    }
+
+    static DiskCacheHit readDetailDiskCacheWithAge(MainActivity a, Cms.Site site, String id) {
         java.io.File f = detailDiskFile(a, site, id);
         if (f == null || !f.isFile() || f.length() < 16 || f.length() > 1024 * 1024) return null;
         long age = System.currentTimeMillis() - f.lastModified();
@@ -843,10 +865,16 @@ final class SourceController {
             byte[] buf = new byte[4096];
             int n;
             while ((n = in.read(buf)) != -1) out.write(buf, 0, n);
-            return new String(out.toByteArray(), java.nio.charset.StandardCharsets.UTF_8);
+            return new DiskCacheHit(
+                    new String(out.toByteArray(), java.nio.charset.StandardCharsets.UTF_8), age);
         } catch (Throwable ignored) {
             return null;
         }
+    }
+
+    private static String readDetailDiskCache(MainActivity a, Cms.Site site, String id) {
+        DiskCacheHit hit = readDetailDiskCacheWithAge(a, site, id);
+        return hit == null ? null : hit.raw;
     }
 
     private static void writeDetailDiskCache(MainActivity a, Cms.Site site, String id, String raw) {
@@ -878,7 +906,58 @@ final class SourceController {
         writeDetailDiskCache(a, site, id, raw);
     }
 
+    /**
+     * Safely pre-warms at most ONE focused WatchHistory site's engine when the TV is idle, joining
+     * {@code a.engineInitializations} single-flight so clicking before completion never duplicates
+     * engine initialization work. Never downloads remote JARs or fans out to multiple sites.
+     */
+    static void warmSingleHistoryEngineIfIdle(MainActivity a, Cms.Site site) {
+        if (a == null
+                || a.reduced
+                || a.privateMode
+                || a.startupPriorBootCrashes > 0
+                || site == null
+                || site.key == null
+                || site.key.isEmpty()
+                || a.config == null
+                || !a.available(site)) return;
+        if (isConfigOrNetdiskSite(site) || SearchCoordinator.isSiteWedged(site.key)) return;
+        synchronized (a) {
+            if (a.engines.get(site.key) != null) return;
+        }
+        if (a.historyEngineWarmup != null && !a.historyEngineWarmup.isDone()) return;
+        String api = site.api == null ? "" : site.api;
+        boolean lightSite =
+                site.supported()
+                        || HttpT4Engine.eligible(site)
+                        || api.startsWith(com.pilipala.emby.EmbyLibrary.PREFIX)
+                        || api.startsWith(AlistEngine.PREFIX);
+        boolean cachedCsp =
+                !lightSite
+                        && a.prefs.getBoolean(Prefs.EXPERIMENTAL_CSP, true)
+                        && CspEngine.eligible(site)
+                        && !GuardEngine.eligible(site)
+                        && CspEngine.hasCachedArtifact(a, site.primaryJar(a.config));
+        if (!lightSite && !cachedCsp) return;
+        final TvSearchContext ctx = new TvSearchContext(a.config, a.privateMode, a.engineEpoch);
+        a.historyEngineWarmup =
+                RequestScope.submit(
+                        a.details,
+                        () -> {
+                            try {
+                                if (!ctx.matches(a.config, a.privateMode, a.engineEpoch)) return;
+                                engine(a, site, ctx);
+                            } catch (Throwable ignored) {
+                            }
+                        });
+    }
+
     static void prefetchDetail(MainActivity a, Cms.Site site, Cms.Video video) {
+        prefetchDetail(a, site, video, false);
+    }
+
+    static void prefetchDetail(
+            MainActivity a, Cms.Site site, Cms.Video video, boolean networkOnlyForHistory) {
         if (a == null
                 || a.reduced
                 || site == null
@@ -904,20 +983,36 @@ final class SourceController {
                 && !video.description.trim().isEmpty()) return;
         final int epoch = a.engineEpoch;
         final boolean privateAtStart = a.privateMode;
+        final TvSearchContext prefetchContext =
+                new TvSearchContext(a.config, privateAtStart, epoch);
         final String id = video.id;
         final String key = epoch + ":" + site.key.length() + ":" + site.key + id;
-        if (a.detailCache.get(key) != null) return;
+        if (networkOnlyForHistory
+                ? a.detailCache.hasFreshNetwork(key)
+                : a.detailCache.get(key) != null) return;
         a.detailPrefetch =
                 RequestScope.submit(
                         a.details,
                         () -> {
                             try {
-                                if (a.detailCache.get(key) != null) return;
-                                String disk =
-                                        usableDetailResponse(readDetailDiskCache(a, site, id));
-                                if (disk != null && epoch == a.engineEpoch) {
-                                    a.detailCache.put(key, disk);
-                                    return;
+                                if (networkOnlyForHistory
+                                        ? a.detailCache.hasFreshNetwork(key)
+                                        : a.detailCache.get(key) != null) return;
+                                if (!networkOnlyForHistory) {
+                                    DiskCacheHit diskHit = readDetailDiskCacheWithAge(a, site, id);
+                                    String disk =
+                                            diskHit == null
+                                                    ? null
+                                                    : usableDetailResponse(diskHit.raw);
+                                    if (disk != null
+                                            && prefetchContext.matches(
+                                                    a.config, a.privateMode, a.engineEpoch)) {
+                                        // Preserve real disk age & DISK provenance; never reset TTL
+                                        // or masquerade disk data as a fresh in-session network
+                                        // hit.
+                                        a.detailCache.putFromDisk(key, disk, diskHit.ageMs);
+                                        return;
+                                    }
                                 }
                                 String raw =
                                         a.detailFlights.get(
@@ -925,7 +1020,12 @@ final class SourceController {
                                                 () -> {
                                                     String cached =
                                                             usableDetailResponse(
-                                                                    a.detailCache.get(key));
+                                                                    networkOnlyForHistory
+                                                                            ? a.detailCache
+                                                                                    .getFreshNetwork(
+                                                                                            key)
+                                                                            : a.detailCache.get(
+                                                                                    key));
                                                     if (cached != null) return cached;
                                                     long[] phases = new long[2];
                                                     String fetched =
@@ -933,7 +1033,10 @@ final class SourceController {
                                                                     phases,
                                                                     () -> source.detail(id));
                                                     if (fetched != null
-                                                            && epoch == a.engineEpoch
+                                                            && prefetchContext.matches(
+                                                                    a.config,
+                                                                    a.privateMode,
+                                                                    a.engineEpoch)
                                                             && usableDetailResponse(fetched)
                                                                     != null) {
                                                         a.detailCache.put(key, fetched);
@@ -987,6 +1090,17 @@ final class SourceController {
             MainActivity.Done<Cms.Video> done,
             MainActivity.Done<Throwable> onError,
             boolean refresh) {
+        loadDetail(a, site, id, done, onError, refresh, false);
+    }
+
+    static void loadDetail(
+            MainActivity a,
+            Cms.Site site,
+            String id,
+            MainActivity.Done<Cms.Video> done,
+            MainActivity.Done<Throwable> onError,
+            boolean refresh,
+            boolean requireFreshNetwork) {
         final int ticket = a.generation, epoch = a.engineEpoch;
         final TvSearchContext detailContext =
                 new TvSearchContext(a.config, a.privateMode, a.engineEpoch);
@@ -1003,18 +1117,24 @@ final class SourceController {
                                 String raw = null;
                                 Cms.Video cachedVideo = null;
                                 if (!skipDetailCache) {
-                                    String memRaw = a.detailCache.get(key);
+                                    String memRaw =
+                                            requireFreshNetwork
+                                                    ? a.detailCache.getFreshNetwork(key)
+                                                    : a.detailCache.get(key);
                                     cachedVideo = parseUsableDetail(memRaw);
                                     if (cachedVideo != null) {
                                         raw = memRaw;
-                                    } else {
-                                        String diskRaw = readDetailDiskCache(a, site, id);
+                                    } else if (!requireFreshNetwork) {
+                                        DiskCacheHit diskHit =
+                                                readDetailDiskCacheWithAge(a, site, id);
+                                        String diskRaw = diskHit == null ? null : diskHit.raw;
                                         cachedVideo = parseUsableDetail(diskRaw);
                                         if (cachedVideo != null) {
                                             raw = diskRaw;
                                             if (detailContext.matches(
                                                     a.config, a.privateMode, a.engineEpoch)) {
-                                                a.detailCache.put(key, diskRaw);
+                                                a.detailCache.putFromDisk(
+                                                        key, diskRaw, diskHit.ageMs);
                                             }
                                         }
                                     }
@@ -1030,8 +1150,15 @@ final class SourceController {
                                                                 skipDetailCache
                                                                         ? null
                                                                         : usableDetailResponse(
-                                                                                a.detailCache.get(
-                                                                                        key));
+                                                                                requireFreshNetwork
+                                                                                        ? a
+                                                                                                .detailCache
+                                                                                                .getFreshNetwork(
+                                                                                                        key)
+                                                                                        : a
+                                                                                                .detailCache
+                                                                                                .get(
+                                                                                                        key));
                                                         if (cached != null) return cached;
                                                         SourceEngine source =
                                                                 engine(a, site, detailContext);
@@ -1167,10 +1294,28 @@ final class SourceController {
                 && !s.isEmpty()) return s;
         if (e instanceof OutOfMemoryError) return "设备运行内存不足，已保护性中止加载。建议切换轻量片源。";
         if (e instanceof LinkageError) return "此片源扩展与当前电视系统版本不兼容，请切换其他片源。";
-        if (e instanceof java.net.UnknownHostException) return "无法解析来源域名，请检查网络或切换其他来源。";
-        if (e instanceof javax.net.ssl.SSLException) return "与来源建立安全连接失败，请检查设备时间或切换其他来源。";
-        if (e instanceof java.net.SocketTimeoutException) return "来源响应超时，请重试或切换其他来源。";
-        if (e instanceof java.net.ConnectException) return "无法连接来源服务，请重试或切换其他来源。";
+        Cms.NetworkFailureKind netKind = Cms.classifyNetworkFailure(e);
+        if (netKind == Cms.NetworkFailureKind.DNS_NO_ADDRESS) {
+            return "无法解析来源域名（DNS 无可用地址），请检查网络或切换其他来源。";
+        }
+        if (netKind == Cms.NetworkFailureKind.TLS_HOSTNAME_MISMATCH) {
+            return "来源 HTTPS 证书与域名不匹配，已安全拒绝连接。";
+        }
+        if (netKind == Cms.NetworkFailureKind.TLS_CERT_TIME) {
+            return "来源 HTTPS 证书已过期或设备时间不准确，请检查电视系统时间。";
+        }
+        if (netKind == Cms.NetworkFailureKind.TLS_CERT_CHAIN) {
+            return "来源 HTTPS 证书链校验失败（证书不受信任），已拒绝连接。";
+        }
+        if (netKind == Cms.NetworkFailureKind.TLS_HANDSHAKE) {
+            return "与来源建立 TLS 安全握手失败（协议不兼容或链路中断），请重试或切换其他来源。";
+        }
+        if (netKind == Cms.NetworkFailureKind.TCP_TIMEOUT) {
+            return "来源连接或响应超时，请重试或切换其他来源。";
+        }
+        if (netKind == Cms.NetworkFailureKind.TCP_CONNECT) {
+            return "无法建立来源 TCP 连接，请检查网络或切换其他来源。";
+        }
         if (s != null
                 && (s.startsWith("直播列表")
                         || s.startsWith("配置")
@@ -2522,7 +2667,7 @@ final class SourceController {
                                                 a.prefs.getString(Prefs.PREFERRED_SITE, ""),
                                                 (cfg, site) -> available(a, cfg, site));
                                 final int updCount = updated;
-                                a.ui.post(
+                                final Runnable applyFreshMulti =
                                         () -> {
                                             if (a.isFinishing()
                                                     || a.isDestroyed()
@@ -2537,6 +2682,13 @@ final class SourceController {
                                                     0,
                                                     0,
                                                     "已自动更新 " + updCount + " 个已启用订阅");
+                                        };
+                                a.ui.post(
+                                        () -> {
+                                            if (force) applyFreshMulti.run();
+                                            else
+                                                a.deferBackgroundHomeAction(
+                                                        "daily_sub_ms", applyFreshMulti);
                                         });
                             } else if (force) {
                                 final String finalStatus = statusText;
@@ -2591,7 +2743,7 @@ final class SourceController {
                                     Cms.parseConfig(
                                             summary.updatedActiveRaw, summary.updatedActiveOrigin);
                             a.configStore.write(fresh.raw);
-                            a.ui.post(
+                            final Runnable applyFreshSingle =
                                     () -> {
                                         if (a.isFinishing() || a.isDestroyed()) return;
                                         boolean playingNow =
@@ -2604,11 +2756,33 @@ final class SourceController {
                                         if (!playingNow && !searchingOrConfiguring) {
                                             SourcePicker.applyEdits(
                                                     a, fresh, summary.updatedActiveOrigin);
+                                            boolean siteInvalidated = false;
+                                            if (a.current != null
+                                                    && a.current.home
+                                                    && a.current.retainedHome != null
+                                                    && a.current.retainedHome.site != null) {
+                                                String activeKey = a.current.retainedHome.site.key;
+                                                Cms.Site match = null;
+                                                for (Cms.Site candidate : fresh.sites) {
+                                                    if (activeKey.equals(candidate.key)) {
+                                                        match = candidate;
+                                                        break;
+                                                    }
+                                                }
+                                                siteInvalidated =
+                                                        match == null
+                                                                || !available(a, fresh, match);
+                                            }
                                             closeEngines(a);
                                             a.config = fresh;
                                             a.configOrigin = summary.updatedActiveOrigin;
                                             if (a.current != null && a.current.home) {
-                                                a.refresh();
+                                                if (force) {
+                                                    a.refresh();
+                                                } else {
+                                                    a.applyBackgroundHomeDataSync(
+                                                            "daily_sub", siteInvalidated);
+                                                }
                                             }
                                             a.toast("已自动更新 " + summary.updatedCount + " 个订阅源");
                                         } else {
@@ -2618,6 +2792,13 @@ final class SourceController {
                                                             + " live reload during active"
                                                             + " playback/search");
                                         }
+                                    };
+                            a.ui.post(
+                                    () -> {
+                                        if (force) applyFreshSingle.run();
+                                        else
+                                            a.deferBackgroundHomeAction(
+                                                    "daily_sub", applyFreshSingle);
                                     });
                         } else if (force) {
                             final String msg =

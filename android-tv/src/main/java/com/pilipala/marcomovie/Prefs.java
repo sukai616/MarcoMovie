@@ -127,6 +127,7 @@ final class Prefs {
     static final String TV_PLAYER_TOOLBAR_ORDER = "tv_player_toolbar_order";
     static final String TV_SETTINGS_LAST_CATEGORY = "tv_settings_last_category";
     static final String TV_GLASS_TIER = "tv_glass_tier";
+    static final String TV_MEDIA_BADGE_PACK = "tv_media_badge_pack";
     static final String TV_FOCUS_SOUND = "tv_focus_sound";
     static final String CAST_ENABLED = "cast_enabled";
     static final String CAST_DEVICE_UUID = "cast_device_uuid";
@@ -150,6 +151,9 @@ final class Prefs {
     static final String SUBSCRIPTION_LAST_AUTO_UPDATE = "subscription_last_auto_update";
     static final String SUBSCRIPTION_LAST_AUTO_STATUS = "subscription_last_auto_status";
     static final String ACCOUNT_CONFIG_CENTER_KEY = "account_config_center_key";
+    static final String TV_DETAIL_EPISODE_VIEW = "tv_detail_episode_view";
+    static final String TV_HOME_CARD_TITLE_SIZE_SP = "tv_home_card_title_size_sp";
+    static final String TV_HOME_CARD_TITLE_WEIGHT = "tv_home_card_title_weight";
 
     // Appearance & playback settings exported/restored in backups; update the Prefs.KEYS.length
     // assertion in ReviewFixChecks.java whenever keys are added or removed.

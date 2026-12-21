@@ -975,7 +975,11 @@ final class PlaybackControls {
         timeline = new SeekBar(a);
         seekPreviewPreference =
                 a.isTvDevice()
-                        ? new TvSeekPreviewPreference(a.prefs, this::setSeekPreviewEnabled)
+                        ? new TvSeekPreviewPreference(
+                                a.prefs,
+                                this::setSeekPreviewEnabled,
+                                TvHardwareCapability.probe(a).seekPreview.supported,
+                                TvHardwareCapability.probe(a).seekPreview.marginal)
                         : null;
         timeline.setTag("timeline");
         timeline.setBackgroundColor(Color.TRANSPARENT);
@@ -2964,6 +2968,151 @@ final class PlaybackControls {
         showBubble(title, labels, selected, action, "", onCancelBack);
     }
 
+    void showBadgeStylePicker(Runnable onCancelBack) {
+        if (activeDialog != null) {
+            activeDialog.dismiss();
+            activeDialog = null;
+        }
+        if (skipCountdownPill != null) {
+            skipCountdownPill.dismissSilently();
+        }
+        if (a.touchPlayerGesture != null) {
+            a.touchPlayerGesture.onDialogOpened();
+        }
+        dialogOpen = true;
+        hideButtonTooltip(true);
+        if (a.hideControls != null) a.ui.removeCallbacks(a.hideControls);
+        final Dialog[] holder = new Dialog[1];
+        holder[0] =
+                TvMediaBadgePacks.showPackPickerDialog(
+                        a,
+                        () -> {
+                            if (a.playerChrome != null) a.playerChrome.refreshBadgeStyle();
+                        },
+                        () -> {
+                            if (activeDialog == holder[0]) {
+                                activeDialog = null;
+                                dialogOpen = false;
+                                if (onCancelBack != null) {
+                                    onCancelBack.run();
+                                } else {
+                                    a.scheduleHide();
+                                    if (a.ui != null) {
+                                        a.ui.post(
+                                                () -> {
+                                                    if (a.playbackControls == this && !dialogOpen) {
+                                                        restoreToolbarFocusAfterSubmenu();
+                                                        refreshTooltipForCurrentFocus();
+                                                    }
+                                                });
+                                    }
+                                }
+                            }
+                        });
+        activeDialog = holder[0];
+    }
+
+    private void showAppleTvMoreSheet(
+            String title,
+            String subtitle,
+            List<TvPlayerMoreSheet.Section> sections,
+            int initialFocusActionIndex) {
+        showAppleTvMoreSheet(title, subtitle, sections, initialFocusActionIndex, null);
+    }
+
+    private void showAppleTvMoreSheet(
+            String title,
+            String subtitle,
+            List<TvPlayerMoreSheet.Section> sections,
+            int initialFocusActionIndex,
+            Runnable onCancelBack) {
+        if (activeDialog != null) {
+            activeDialog.dismiss();
+            activeDialog = null;
+        }
+        if (skipCountdownPill != null) {
+            skipCountdownPill.dismissSilently();
+        }
+        if (a.touchPlayerGesture != null) {
+            a.touchPlayerGesture.onDialogOpened();
+        }
+        dialogOpen = true;
+        hideButtonTooltip(true);
+        if (a.hideControls != null) a.ui.removeCallbacks(a.hideControls);
+        final Dialog[] holder = new Dialog[1];
+        holder[0] =
+                TvPlayerMoreSheet.show(
+                        a,
+                        title,
+                        subtitle,
+                        sections,
+                        initialFocusActionIndex,
+                        () -> {
+                            // Always release dialogOpen/activeDialog when the sheet closes (even
+                            // for in-place leaf actions like restart/prev/reload that open no
+                            // replacement dialog) so TV remote keys & auto-hide never wedge.
+                            if (activeDialog == holder[0]) {
+                                activeDialog = null;
+                                dialogOpen = false;
+                                a.scheduleHide();
+                            }
+                        },
+                        () -> {
+                            if (onCancelBack != null) {
+                                onCancelBack.run();
+                            } else if (a.ui != null) {
+                                a.ui.post(
+                                        () -> {
+                                            if (a.playbackControls == this && !dialogOpen) {
+                                                restoreToolbarFocusAfterSubmenu();
+                                                refreshTooltipForCurrentFocus();
+                                            }
+                                        });
+                            }
+                        });
+        activeDialog = holder[0];
+    }
+
+    void showPlaybackDetails(Runnable onCancelBack) {
+        if (activeDialog != null) {
+            activeDialog.dismiss();
+            activeDialog = null;
+        }
+        if (skipCountdownPill != null) {
+            skipCountdownPill.dismissSilently();
+        }
+        if (a.touchPlayerGesture != null) {
+            a.touchPlayerGesture.onDialogOpened();
+        }
+        dialogOpen = true;
+        hideButtonTooltip(true);
+        if (a.hideControls != null) a.ui.removeCallbacks(a.hideControls);
+        final Dialog[] holder = new Dialog[1];
+        holder[0] =
+                TvPlaybackDetailsDialog.show(
+                        a,
+                        this,
+                        () -> {
+                            if (activeDialog == holder[0]) {
+                                activeDialog = null;
+                                dialogOpen = false;
+                                a.scheduleHide();
+                                if (a.ui != null) {
+                                    a.ui.post(
+                                            () -> {
+                                                if (a.playbackControls == this && !dialogOpen) {
+                                                    restoreToolbarFocusAfterSubmenu();
+                                                    refreshTooltipForCurrentFocus();
+                                                }
+                                            });
+                                }
+                            }
+                        },
+                        onCancelBack,
+                        () -> decoderMenu(() -> showPlaybackDetails(onCancelBack)));
+        activeDialog = holder[0];
+    }
+
     void message(String text) {
         showBubble("播放提示", new String[] {"完成"}, -1, i -> {}, text, null);
     }
@@ -3112,7 +3261,10 @@ final class PlaybackControls {
         Cms.Line line = video.lines.get(l);
         int total = line.episodes.size();
         int current = episodeIndex();
-        if (a.isTvDevice() && total > 0 && a.prefs.getBoolean(Prefs.TV_EPISODE_CARDS, true)) {
+        if (a.isTvDevice()
+                && total > 0
+                && TvHardwareCapability.isEffectiveEnabled(
+                        a, a.prefs, Prefs.TV_EPISODE_CARDS, true)) {
             int page =
                     EpisodeSelection.pageFor(
                             Math.max(0, current),
@@ -3210,12 +3362,37 @@ final class PlaybackControls {
                         ? resolved.media.optJSONArray("qualities")
                         : null;
         int qCount = qualities != null && qualities.length() > 1 ? qualities.length() : 0;
+        org.json.JSONArray embyVersions =
+                resolved != null && resolved.media != null
+                        ? resolved.media.optJSONArray("_embyVersions")
+                        : null;
+        int curEmbyVerIdx =
+                resolved != null && resolved.media != null
+                        ? resolved.media.optInt("_embyVersionIdx", 0)
+                        : 0;
+        Cms.Episode curActiveEp = a.activeEpisode != null ? a.activeEpisode : resolved;
+        String[] curEmbyParsed =
+                EmbyEngine.extractEmbyItemAndSourceId(
+                        curActiveEp != null && curActiveEp.url != null
+                                ? curActiveEp.url
+                                : (resolved != null ? resolved.url : ""));
+        String curEmbyItemId = curEmbyParsed != null ? curEmbyParsed[0] : "";
         List<String> videoTracks =
                 (a.player != null && a.prepared)
                         ? a.player.trackLabels(2)
                         : Collections.emptyList();
-        int vTrackMenuCount = videoTracks.size() > 1 ? videoTracks.size() + 1 : 0;
+        final boolean supportsAbr = a.player != null && a.player.supportsAdaptiveVideoBitrate();
+        int vTrackMenuCount =
+                videoTracks.size() > 1 ? videoTracks.size() + (supportsAbr ? 2 : 1) : 0;
         boolean isLiveMode = "live".equals(site.key);
+        int embyVerCount =
+                (!isLiveMode
+                                && embyVersions != null
+                                && embyVersions.length() > 1
+                                && !EmbyMediaSourcePicker.allVersionsCoveredByLines(
+                                        video, curEmbyItemId, embyVersions))
+                        ? embyVersions.length()
+                        : 0;
         boolean canCrossSearch =
                 video != null
                         && video.title != null
@@ -3223,12 +3400,18 @@ final class PlaybackControls {
                         && !isLiveMode;
         boolean canEpg = isLiveMode && a.liveSession != null && a.liveSession.index >= 0;
         int lineCount = video != null && video.lines != null ? video.lines.size() : 0;
-        if (lineCount == 0 && qCount == 0 && vTrackMenuCount == 0 && !canCrossSearch && !canEpg) {
+        if (lineCount == 0
+                && embyVerCount == 0
+                && qCount == 0
+                && vTrackMenuCount == 0
+                && !canCrossSearch
+                && !canEpg) {
             message("此内容只有当前地址。", onCancelBack);
             return;
         }
         int groupCount =
                 (lineCount > 0 ? 1 : 0)
+                        + (embyVerCount > 0 ? 1 : 0)
                         + ((qCount > 0 || vTrackMenuCount > 0) ? 1 : 0)
                         + (canEpg ? 1 : 0)
                         + (canCrossSearch ? 1 : 0);
@@ -3247,6 +3430,23 @@ final class PlaybackControls {
                 rows.add(
                         PlayerBubble.Row.item(
                                 nextActionIdx++, active ? (name + "（当前）") : name, active));
+            }
+        }
+
+        // 1b. 本集 Emby 多版本
+        final int embyVerStart = nextActionIdx;
+        if (embyVerCount > 0) {
+            if (useHeaders) rows.add(PlayerBubble.Row.header("本集版本"));
+            for (int ev = 0; ev < embyVerCount; ev++) {
+                org.json.JSONObject evObj = embyVersions.optJSONObject(ev);
+                String evName =
+                        evObj != null
+                                ? evObj.optString("name", "版本 " + (ev + 1))
+                                : "版本 " + (ev + 1);
+                boolean activeEv = (ev == curEmbyVerIdx);
+                rows.add(
+                        PlayerBubble.Row.item(
+                                nextActionIdx++, evName + (activeEv ? "（当前）" : ""), activeEv));
             }
         }
 
@@ -3270,16 +3470,21 @@ final class PlaybackControls {
         }
         final int vTrackStart = nextActionIdx;
         if (vTrackMenuCount > 0) {
-            boolean anyChecked = false;
-            for (String vt : videoTracks) {
-                if (vt != null && vt.startsWith("✓")) {
-                    anyChecked = true;
-                    break;
-                }
+            boolean manualOverride = a.player != null && a.player.hasManualVideoTrackOverride();
+            boolean abrMode =
+                    supportsAbr && a.player != null && a.player.isAdaptiveVideoBitrateMode();
+            rows.add(
+                    PlayerBubble.Row.item(
+                            nextActionIdx++, "视频轨 · 自动最高画质", !manualOverride && !abrMode));
+            if (supportsAbr) {
+                rows.add(
+                        PlayerBubble.Row.item(
+                                nextActionIdx++,
+                                "视频轨 · 自适应网速 (流畅优先)",
+                                !manualOverride && abrMode));
             }
-            rows.add(PlayerBubble.Row.item(nextActionIdx++, "视频轨 · 自动优选画质", !anyChecked));
             for (String vt : videoTracks) {
-                boolean checked = vt != null && vt.startsWith("✓");
+                boolean checked = manualOverride && vt != null && vt.startsWith("✓");
                 String clean = vt == null ? "" : vt.replaceFirst("^✓\\s*", "");
                 rows.add(PlayerBubble.Row.item(nextActionIdx++, "视频轨 · " + clean, checked));
             }
@@ -3299,8 +3504,12 @@ final class PlaybackControls {
         }
 
         int initialFocus;
-        if (lineCount > 0) {
+        if (embyVerCount > 0 && lineCount <= 1) {
+            initialFocus = embyVerStart + Math.max(0, Math.min(embyVerCount - 1, curEmbyVerIdx));
+        } else if (lineCount > 0) {
             initialFocus = lineStart + Math.max(0, Math.min(lineCount - 1, curLineIdx));
+        } else if (embyVerCount > 0) {
+            initialFocus = embyVerStart + Math.max(0, Math.min(embyVerCount - 1, curEmbyVerIdx));
         } else if (qCount > 0) {
             initialFocus = qStart + Math.max(0, Math.min(qCount - 1, currentQualityIdx));
         } else if (vTrackMenuCount > 0) {
@@ -3312,12 +3521,17 @@ final class PlaybackControls {
         final int finalVTrackMenuCount = vTrackMenuCount;
         final int finalQCount = qCount;
         final org.json.JSONArray finalQualities = qualities;
+        final int finalEmbyVerCount = embyVerCount;
+        final org.json.JSONArray finalEmbyVersions = embyVersions;
+        final String finalCurEmbyItemId = curEmbyItemId;
         String panelTitle =
-                (lineCount > 0 && (qCount > 0 || vTrackMenuCount > 0))
+                (lineCount > 0 && (embyVerCount > 0 || qCount > 0 || vTrackMenuCount > 0))
                         ? "线路 / 画质"
-                        : (lineCount > 0
-                                ? "线路"
-                                : (qCount > 0 || vTrackMenuCount > 0 ? "清晰度 / 画质" : "片源"));
+                        : (embyVerCount > 0
+                                ? "版本 / 画质"
+                                : (lineCount > 0
+                                        ? "线路"
+                                        : (qCount > 0 || vTrackMenuCount > 0 ? "清晰度 / 画质" : "片源")));
         showStructuredBubble(
                 panelTitle,
                 "",
@@ -3339,13 +3553,29 @@ final class PlaybackControls {
                             && i < vTrackStart + finalVTrackMenuCount) {
                         int vtChoice = i - vTrackStart;
                         if (a.player != null && a.prepared) {
-                            a.player.selectTrack(2, vtChoice == 0 ? -1 : vtChoice - 1);
-                            a.toast(vtChoice == 0 ? "已切换为自动优选画质" : "已锁定所选视频画质轨道");
+                            if (vtChoice == 0) {
+                                a.player.selectTrack(2, MoviePlayer.TRACK_AUTO_HIGHEST);
+                                a.toast("已切换为自动最高画质");
+                            } else if (supportsAbr && vtChoice == 1) {
+                                a.player.selectTrack(2, MoviePlayer.TRACK_ADAPTIVE_ABR);
+                                a.toast("已切换为自适应网速 (流畅优先)");
+                            } else {
+                                a.player.selectTrack(2, vtChoice - (supportsAbr ? 2 : 1));
+                                a.toast("已锁定所选视频画质轨道");
+                            }
                         }
                         return;
                     }
                     int qChoice = i - qStart;
                     if (qChoice >= 0 && qChoice < finalQCount && finalQualities != null) {
+                        if (isLiveMode
+                                && resolved != null
+                                && resolved.media != null
+                                && resolved.media.optBoolean("live")
+                                && a.liveSession != null) {
+                            LiveController.tuneLive(a, a.liveSession.index, qChoice);
+                            return;
+                        }
                         org.json.JSONObject qObj = finalQualities.optJSONObject(qChoice);
                         if (qObj != null) {
                             String nextUrl = qObj.optString("url", "");
@@ -3371,6 +3601,56 @@ final class PlaybackControls {
                         }
                         return;
                     }
+                    int evChoice = i - embyVerStart;
+                    if (evChoice >= 0
+                            && evChoice < finalEmbyVerCount
+                            && finalEmbyVersions != null) {
+                        org.json.JSONObject evObj = finalEmbyVersions.optJSONObject(evChoice);
+                        if (evObj != null) {
+                            String vUrl = evObj.optString("url", "").trim();
+                            String vItemId = evObj.optString("itemId", "").trim();
+                            String vSourceId = evObj.optString("id", "").trim();
+                            if (!vUrl.isEmpty()) {
+                                int resumePos =
+                                        !isLiveMode && a.prepared && a.player != null
+                                                ? a.player.getCurrentPosition()
+                                                : 0;
+                                markSleepTimerInPlaceSwitch();
+                                Object[] matchedLineEp =
+                                        EmbyMediaSourcePicker.findLineAndEpisodeForMediaSource(
+                                                video, vItemId, vSourceId);
+                                if (matchedLineEp != null) {
+                                    a.changeEpisode(
+                                            site,
+                                            video,
+                                            (Cms.Line) matchedLineEp[0],
+                                            (Cms.Episode) matchedLineEp[1],
+                                            resumePos);
+                                } else {
+                                    Cms.Episode prevEp =
+                                            a.activeEpisode != null ? a.activeEpisode : resolved;
+                                    Cms.Episode nextEp = new Cms.Episode();
+                                    nextEp.name =
+                                            prevEp != null && prevEp.name != null
+                                                    ? prevEp.name
+                                                    : "";
+                                    nextEp.url = vUrl;
+                                    if (prevEp != null && prevEp.headers != null) {
+                                        nextEp.headers.putAll(prevEp.headers);
+                                    }
+                                    Cms.Line targetLine = a.activeLine;
+                                    if (targetLine == null
+                                            && video != null
+                                            && video.lines != null
+                                            && !video.lines.isEmpty()) {
+                                        targetLine = video.lines.get(0);
+                                    }
+                                    a.changeEpisode(site, video, targetLine, nextEp, resumePos);
+                                }
+                            }
+                        }
+                        return;
+                    }
                     int lineIdx = i - lineStart;
                     if (lineIdx >= 0 && lineIdx < lineCount) {
                         Cms.Line line = video.lines.get(lineIdx);
@@ -3380,15 +3660,27 @@ final class PlaybackControls {
                             SeriesScrapeStore.OverrideRecord ov =
                                     SeriesScrapeStore.load(
                                             a, site != null ? site.key : "", video.id, video.title);
-                            Cms.Episode matched =
-                                    TvSeriesScraper.findMatchingEpisodeAcrossLines(
-                                            video.title, line, a.activeLine, prevEp, ov);
-                            if (matched == null) {
-                                int n =
-                                        Math.min(
-                                                Math.max(0, episodeIndex()),
-                                                line.episodes.size() - 1);
-                                matched = line.episodes.get(n);
+                            Cms.Episode matched;
+                            if (EmbyMediaSourcePicker.isSameEmbyLineSwitch(
+                                    finalCurEmbyItemId, line)) {
+                                matched =
+                                        EmbyMediaSourcePicker.findEpisodeByEmbyItemId(
+                                                line, finalCurEmbyItemId);
+                                if (matched == null) {
+                                    a.toast("这条线路没有当前可播剧集，已保持当前播放");
+                                    return;
+                                }
+                            } else {
+                                matched =
+                                        TvSeriesScraper.findMatchingEpisodeAcrossLines(
+                                                video.title, line, a.activeLine, prevEp, ov);
+                                if (matched == null) {
+                                    int n =
+                                            Math.min(
+                                                    Math.max(0, episodeIndex()),
+                                                    line.episodes.size() - 1);
+                                    matched = line.episodes.get(n);
+                                }
                             }
                             String prevName =
                                     prevEp != null && prevEp.name != null ? prevEp.name.trim() : "";
@@ -3423,6 +3715,13 @@ final class PlaybackControls {
     }
 
     private Cms.Episode peekAdjacentEpisode(int direction) {
+        if (EmbyMediaSourcePicker.isMultiLineEmbySeries(video, a.activeEpisode)) {
+            boolean repeatList = a.prefs != null && a.prefs.getInt(Prefs.REPEAT_MODE, 0) == 2;
+            EmbyMediaSourcePicker.AdjacentTarget adj =
+                    EmbyMediaSourcePicker.resolveAdjacentEmbyEpisode(
+                            video, a.activeLine, a.activeEpisode, direction, repeatList);
+            return adj != null ? adj.episode : null;
+        }
         int i = episodeIndex(), l = lineIndex();
         if (l < 0 || i < 0 || video == null || video.lines == null || l >= video.lines.size()) {
             return null;
@@ -3446,6 +3745,19 @@ final class PlaybackControls {
     }
 
     private boolean step(int direction, boolean automatic) {
+        if (EmbyMediaSourcePicker.isMultiLineEmbySeries(video, a.activeEpisode)) {
+            boolean repeatList = a.prefs != null && a.prefs.getInt(Prefs.REPEAT_MODE, 0) == 2;
+            EmbyMediaSourcePicker.AdjacentTarget adj =
+                    EmbyMediaSourcePicker.resolveAdjacentEmbyEpisode(
+                            video, a.activeLine, a.activeEpisode, direction, repeatList);
+            if (adj == null || adj.line == null || adj.episode == null) return false;
+            transitioning = true;
+            resetEpisodeTransientState();
+            markSleepTimerInPlaceSwitch();
+            if (a.touchPlayerGesture != null) a.touchPlayerGesture.onEpisodeSwitch();
+            PlaybackController.changeEpisode(a, site, video, adj.line, adj.episode, 0, automatic);
+            return true;
+        }
         int i = episodeIndex(), l = lineIndex();
         if (l < 0 || i < 0) return false;
         Cms.Line line = video.lines.get(l);
@@ -3625,7 +3937,14 @@ final class PlaybackControls {
         int decMode = a.prefs.getInt(Prefs.DECODER_MODE, 0);
         int engMode = a.prefs.getInt(Prefs.PLAYER_ENGINE, 0);
         int outMode = a.prefs.getInt(Prefs.VIDEO_OUTPUT, 0);
-        boolean anime4k = a.prefs.getBoolean(Prefs.ANIME4K_ENABLED, false);
+        final TvHardwareCapability.Gate anime4kGate =
+                a.isTvDevice() ? TvHardwareCapability.gateFor(a, Prefs.ANIME4K_ENABLED) : null;
+        final boolean anime4kLocked = anime4kGate != null && !anime4kGate.supported;
+        boolean anime4k =
+                anime4kLocked
+                        ? false
+                        : TvHardwareCapability.isEffectiveEnabled(
+                                a, a.prefs, Prefs.ANIME4K_ENABLED, false);
         String engLabel =
                 engMode == 3 ? "MPV" : (engMode == 2 ? "IJK" : (engMode == 1 ? "系统" : "Exo"));
         String[] items = {
@@ -3637,7 +3956,9 @@ final class PlaybackControls {
             (decMode == 1 ? "✓ " : "") + "解码方式 · 设备硬件解码 (HW)",
             (decMode == 2 ? "✓ " : "") + "解码方式 · 软件解码优先 (SW)",
             "画面输出 · " + (outMode == 0 ? "保真输出 (HDR)" : "兼容输出 (调色)"),
-            "Anime4K 实时超分 (MPV) · " + (anime4k ? "已开启" : "已关闭"),
+            anime4kLocked
+                    ? ("Anime4K 实时超分 (MPV) · " + anime4kGate.shortTag + "（已关闭）")
+                    : ("Anime4K 实时超分 (MPV) · " + (anime4k ? "已开启" : "已关闭")),
             "用电视上其他播放器打开本集"
         };
         int curIdx = engMode == 3 ? 1 : (engMode == 2 ? 2 : (engMode == 1 ? 3 : 0));
@@ -3658,6 +3979,11 @@ final class PlaybackControls {
                     } else if (i == 7) {
                         output(() -> decoderMenu(onCancelBack));
                     } else if (i == 8) {
+                        if (anime4kLocked) {
+                            a.toast(anime4kGate.disabledReason);
+                            decoderMenu(onCancelBack);
+                            return;
+                        }
                         a.prefs.edit().putBoolean(Prefs.ANIME4K_ENABLED, !anime4k).apply();
                         message(!anime4k ? "已开启 Anime4K 实时超分（MPV 内核生效）" : "已关闭 Anime4K 实时超分");
                         if (engMode == 3) reload(true);
@@ -6651,9 +6977,100 @@ final class PlaybackControls {
                     (a.isTvDevice() ? "右上角进度与时间：" : "播放页常显时间：")
                             + (alwaysClock ? "开启" : "关闭")
                             + "（以后播放沿用）");
-            liveList.add("播放信息");
+            liveList.add("播放详情");
             liveList.add("返回频道列表");
             final int liveOffset = offerCast ? 1 : 0;
+            if (a.isTvDevice()) {
+                List<TvPlayerMoreSheet.Item> liveNav = new ArrayList<>();
+                List<TvPlayerMoreSheet.Item> liveDiag = new ArrayList<>();
+                int lIdx = 0;
+                final int prevChIdx = lIdx++;
+                liveNav.add(
+                        TvPlayerMoreSheet.Item.action(
+                                prevChIdx, "上一频道", "快速切回上一个直播频道", () -> a.liveStep(-1)));
+                final int pickChIdx = lIdx++;
+                liveNav.add(
+                        TvPlayerMoreSheet.Item.nav(
+                                pickChIdx,
+                                "选择频道",
+                                "打开完整直播分组与频道列表",
+                                "",
+                                () -> {
+                                    if (a.controlsVisible) a.showControls(false);
+                                    a.chooseLiveChannel();
+                                }));
+                final int streamIdx = lIdx++;
+                liveNav.add(
+                        TvPlayerMoreSheet.Item.nav(
+                                streamIdx, "播放线路", "切换当前频道备用源", "", () -> a.chooseLiveStream()));
+                final int epgIdx = lIdx++;
+                liveNav.add(
+                        TvPlayerMoreSheet.Item.nav(
+                                epgIdx,
+                                "节目单与回看 (EPG)",
+                                "查看当前与历史节目单",
+                                "",
+                                () -> LiveController.showEpgAndCatchupDialog(a)));
+                final int liveSleepIdx = lIdx++;
+                liveNav.add(
+                        TvPlayerMoreSheet.Item.nav(
+                                liveSleepIdx,
+                                "定时关闭",
+                                "到时自动暂停退出",
+                                sleepSummary,
+                                () -> sleepTimerMenu(() -> more(liveSleepIdx))));
+
+                final int liveDetailIdx = lIdx++;
+                liveDiag.add(
+                        TvPlayerMoreSheet.Item.nav(
+                                liveDetailIdx,
+                                "播放详情",
+                                "实时分辨率、帧率、音轨与网络缓冲",
+                                "信号核验",
+                                () -> showPlaybackDetails(() -> more(liveDetailIdx))));
+                final int liveDecIdx = lIdx++;
+                liveDiag.add(
+                        TvPlayerMoreSheet.Item.nav(
+                                liveDecIdx,
+                                "播放器与解码",
+                                "以后播放沿用",
+                                "",
+                                () -> decoderMenu(() -> more(liveDecIdx))));
+                final int livePicIdx = lIdx++;
+                liveDiag.add(
+                        TvPlayerMoreSheet.Item.nav(
+                                livePicIdx,
+                                "画面色彩",
+                                "亮度、对比度与饱和度",
+                                "",
+                                () -> pictureEffect(() -> more(livePicIdx))));
+                final int liveClockIdx = lIdx++;
+                liveDiag.add(
+                        TvPlayerMoreSheet.Item.toggle(
+                                liveClockIdx,
+                                "右上角进度与时间",
+                                "播放直播时右上角常显时间",
+                                alwaysClock,
+                                () ->
+                                        toggleTopRightHudPref(
+                                                clockKey, !a.prefs.getBoolean(clockKey, true))));
+                final int liveExitIdx = lIdx++;
+                liveDiag.add(
+                        TvPlayerMoreSheet.Item.destructive(
+                                liveExitIdx,
+                                "返回频道列表",
+                                "结束当前直播播放",
+                                () -> {
+                                    clearSleepTimerOnLeave();
+                                    a.leavePlayback();
+                                }));
+                List<TvPlayerMoreSheet.Section> liveSections = new ArrayList<>();
+                liveSections.add(new TvPlayerMoreSheet.Section("live_nav", "频道与回看", liveNav));
+                liveSections.add(new TvPlayerMoreSheet.Section("live_diag", "画面与诊断", liveDiag));
+                String liveSub = video != null && video.title != null ? video.title : "直播频道";
+                showAppleTvMoreSheet("直播设置", liveSub, liveSections, initialFocusActionIndex);
+                return;
+            }
             choose(
                     "直播更多",
                     liveList.toArray(new String[0]),
@@ -6690,13 +7107,7 @@ final class PlaybackControls {
                                 toggleTopRightHudPref(clockKey, !alwaysClock);
                                 break;
                             case 8:
-                                message(
-                                        a.player == null
-                                                ? "播放器尚未准备好。"
-                                                : a.player.playbackInfo()
-                                                        + "\n"
-                                                        + surface.outputName(),
-                                        () -> more(i));
+                                showPlaybackDetails(() -> more(i));
                                 break;
                             case 9:
                                 clearSleepTimerOnLeave();
@@ -6733,6 +7144,297 @@ final class PlaybackControls {
         String decLabel = decMode == 1 ? "硬件解码" : (decMode == 2 ? "软件优先" : "自动");
         int outMode = a.prefs.getInt(Prefs.VIDEO_OUTPUT, 0);
         String outLabel = outMode == 0 ? "保真输出" : "兼容输出";
+
+        if (a.isTvDevice()) {
+            List<TvPlayerMoreSheet.Item> epItems = new ArrayList<>();
+            List<TvPlayerMoreSheet.Item> avItems = new ArrayList<>();
+            List<TvPlayerMoreSheet.Item> diagItems = new ArrayList<>();
+            List<TvPlayerMoreSheet.Item> uiItems = new ArrayList<>();
+            int tIdx = 0;
+
+            // 1. 剧集与时间
+            final int tvPrevEpIdx = tIdx++;
+            epItems.add(
+                    TvPlayerMoreSheet.Item.action(
+                            tvPrevEpIdx,
+                            "上一集",
+                            "切换至上一集播放",
+                            () -> {
+                                if (!step(-1)) message("已经是第一集。", () -> more(tvPrevEpIdx));
+                            }));
+            final int tvRestartIdx = tIdx++;
+            epItems.add(
+                    TvPlayerMoreSheet.Item.action(
+                            tvRestartIdx,
+                            "从头重播",
+                            "归零本集进度并重新开始",
+                            () -> {
+                                pendingResumeMs = 0;
+                                if (a.playingBookmark != null) a.playingBookmark.position = 0;
+                                if (a.player != null && a.prepared) {
+                                    recordUserSeek(0);
+                                    a.player.seekTo(0);
+                                    a.player.start();
+                                    a.playing = true;
+                                } else {
+                                    a.resumeAt = -1;
+                                    reload(false);
+                                }
+                            }));
+            final int tvSkipIdx = tIdx++;
+            epItems.add(
+                    TvPlayerMoreSheet.Item.nav(
+                            tvSkipIdx,
+                            "片头片尾",
+                            "本剧规则与本集跳过打点",
+                            "打点设置",
+                            () -> openMergedSkipPanel(() -> more(tvSkipIdx))));
+            final int tvRepeatIdx = tIdx++;
+            epItems.add(
+                    TvPlayerMoreSheet.Item.nav(
+                            tvRepeatIdx,
+                            "循环播放",
+                            "以后播放沿用",
+                            repeatLabels[repIdx],
+                            () -> repeat(() -> more(tvRepeatIdx))));
+            final int tvAutoNextIdx = tIdx++;
+            epItems.add(
+                    TvPlayerMoreSheet.Item.toggle(
+                            tvAutoNextIdx,
+                            "自动下一集",
+                            "本集播完后自动连播下一集",
+                            autoNext,
+                            () -> {
+                                boolean nextVal = !a.prefs.getBoolean(Prefs.AUTO_NEXT, true);
+                                a.prefs.edit().putBoolean(Prefs.AUTO_NEXT, nextVal).apply();
+                                a.toast(nextVal ? "已开启自动播放下一集" : "已关闭自动播放下一集");
+                            }));
+            final int tvSleepIdx = tIdx++;
+            epItems.add(
+                    TvPlayerMoreSheet.Item.nav(
+                            tvSleepIdx,
+                            "定时关闭",
+                            "到时自动暂停退出",
+                            sleepSummary,
+                            () -> sleepTimerMenu(() -> more(tvSleepIdx))));
+
+            // 2. 画面与声音
+            final int tvAspectIdx = tIdx++;
+            avItems.add(
+                    TvPlayerMoreSheet.Item.nav(
+                            tvAspectIdx,
+                            "画面比例",
+                            "缩放与黑边裁切模式（以后播放沿用）",
+                            aspectLabels[aspectIdx],
+                            () -> aspect(() -> more(tvAspectIdx))));
+            final int tvPicIdx = tIdx++;
+            avItems.add(
+                    TvPlayerMoreSheet.Item.nav(
+                            tvPicIdx,
+                            "画面色彩",
+                            "亮度、对比度与色彩调节（以后播放沿用）",
+                            "",
+                            () -> pictureEffect(() -> more(tvPicIdx))));
+            final int tvSoundIdx = tIdx++;
+            avItems.add(
+                    TvPlayerMoreSheet.Item.nav(
+                            tvSoundIdx,
+                            "音效与人声",
+                            "均衡器与音频增强（以后播放沿用）",
+                            "",
+                            () -> soundEffect(() -> more(tvSoundIdx))));
+            final int tvLineIdx = tIdx++;
+            avItems.add(
+                    TvPlayerMoreSheet.Item.nav(
+                            tvLineIdx,
+                            "切换线路 / 画质",
+                            "切换备用解析源或清晰度",
+                            "",
+                            () -> chooseLine(() -> more(tvLineIdx))));
+
+            // 3. 内核与诊断
+            final int tvInfoIdx = tIdx++;
+            diagItems.add(
+                    TvPlayerMoreSheet.Item.nav(
+                            tvInfoIdx,
+                            "播放详情",
+                            "信号核验 · 分辨率 / HDR / 帧率 / 音轨 / 缓冲",
+                            "信号核验",
+                            () -> showPlaybackDetails(() -> more(tvInfoIdx))));
+            final int tvRetryIdx = tIdx++;
+            diagItems.add(
+                    TvPlayerMoreSheet.Item.action(
+                            tvRetryIdx, "重试播放", "重新连接当前片源并恢复进度", () -> reload(true)));
+            final int tvEngIdx = tIdx++;
+            diagItems.add(
+                    TvPlayerMoreSheet.Item.nav(
+                            tvEngIdx,
+                            "播放器内核",
+                            "以后播放沿用",
+                            engLabel,
+                            () -> engine(() -> more(tvEngIdx))));
+            final int tvDecIdx = tIdx++;
+            diagItems.add(
+                    TvPlayerMoreSheet.Item.nav(
+                            tvDecIdx,
+                            "解码方式",
+                            "硬件 / 软件解码策略（以后播放沿用）",
+                            decLabel,
+                            () -> decoder(() -> more(tvDecIdx))));
+            final int tvOutIdx = tIdx++;
+            diagItems.add(
+                    TvPlayerMoreSheet.Item.nav(
+                            tvOutIdx,
+                            "画面输出",
+                            "SurfaceView / TextureView 管线",
+                            outLabel,
+                            () -> output(() -> more(tvOutIdx))));
+
+            // 4. 界面与外观
+            final int tvBadgePackIdx = tIdx++;
+            uiItems.add(
+                    TvPlayerMoreSheet.Item.nav(
+                            tvBadgePackIdx,
+                            "媒体徽章样式",
+                            "内置 6 套 4K / HDR / 杜比影院徽章，实时预览切换",
+                            TvMediaBadgePacks.activePackDisplayName(a),
+                            () -> showBadgeStylePicker(() -> more(tvBadgePackIdx))));
+            if (!danmuOnMainBar) {
+                final int tvDanmuIdx = tIdx++;
+                uiItems.add(
+                        TvPlayerMoreSheet.Item.nav(
+                                tvDanmuIdx,
+                                "弹幕设置",
+                                "弹幕状态、重试与外观偏好",
+                                "",
+                                () -> danmaku(() -> more(tvDanmuIdx))));
+            }
+            final int tvClockIdx = tIdx++;
+            uiItems.add(
+                    TvPlayerMoreSheet.Item.toggle(
+                            tvClockIdx,
+                            "右上角进度与时间",
+                            "全屏播放时右上角轻量展示当前时间与进度",
+                            alwaysClock,
+                            () ->
+                                    toggleTopRightHudPref(
+                                            clockKey, !a.prefs.getBoolean(clockKey, true))));
+            final int tvLogoIdx = tIdx++;
+            boolean tvLogoEnabled = a.prefs.getBoolean(Prefs.TV_PLAYBACK_TITLE_LOGO_ENABLED, false);
+            uiItems.add(
+                    TvPlayerMoreSheet.Item.nav(
+                            tvLogoIdx,
+                            "常显片名艺术字",
+                            "全屏播放时角落展示透明片名 Logo",
+                            tvLogoEnabled ? "开启" : "关闭",
+                            () -> titleLogoMenu(0, () -> more(tvLogoIdx))));
+            final int tvSlimIdx = tIdx++;
+            uiItems.add(
+                    TvPlayerMoreSheet.Item.toggle(
+                            tvSlimIdx,
+                            "底部细进度条",
+                            "隐藏播控栏后保留极细进度指示线",
+                            slimProgress,
+                            () -> {
+                                boolean nextSlim = !PlayerHudPrefs.isSlimProgressEnabled(a);
+                                PlayerHudPrefs.setSlimProgressEnabled(a, nextSlim);
+                                if (a.playerChrome != null) a.playerChrome.update();
+                                a.toast(nextSlim ? "已开启底部细进度条" : "已关闭底部细进度条");
+                            }));
+            final int tvSeekPrevIdx = tIdx++;
+            TvHardwareCapability.Report moreHwReport = TvHardwareCapability.probe(a);
+            TvHardwareCapability.Gate seekPrevGate = moreHwReport.seekPreview;
+            boolean seekPrevUnlocked = TvHardwareCapability.isGateUnlocked(seekPrevGate, a.prefs);
+            if (!seekPrevUnlocked) {
+                TvHardwareCapability.isEffectiveEnabled(a, a.prefs, Prefs.TV_SEEK_PREVIEW, true);
+                uiItems.add(
+                        TvPlayerMoreSheet.Item.disabledToggle(
+                                tvSeekPrevIdx,
+                                "快进画面预览",
+                                seekPrevGate.disabledReason,
+                                seekPrevGate.shortTag));
+            } else {
+                boolean seekPrevDef = seekPrevGate.supported;
+                boolean seekPrevOn = a.prefs.getBoolean(Prefs.TV_SEEK_PREVIEW, seekPrevDef);
+                uiItems.add(
+                        TvPlayerMoreSheet.Item.toggle(
+                                tvSeekPrevIdx,
+                                "快进画面预览",
+                                seekPrevGate.supported
+                                        ? "长按方向键快进时实时提取缩略图预览"
+                                        : "[进阶解锁] 长按方向键快进时实时提取缩略图预览",
+                                seekPrevOn,
+                                () -> {
+                                    boolean nextPrev =
+                                            !a.prefs.getBoolean(Prefs.TV_SEEK_PREVIEW, seekPrevDef);
+                                    a.prefs
+                                            .edit()
+                                            .putBoolean(Prefs.TV_SEEK_PREVIEW, nextPrev)
+                                            .apply();
+                                    a.toast(nextPrev ? "已开启快进画面预览" : "已关闭快进画面预览");
+                                }));
+            }
+            if (moreHwReport.hasMarginalFeatures()) {
+                final int tvBorderlineIdx = tIdx++;
+                boolean borderlineOn = TvHardwareCapability.isBorderlineOverrideEnabled(a.prefs);
+                String marginalNames = moreHwReport.formatMarginalNames();
+                uiItems.add(
+                        TvPlayerMoreSheet.Item.nav(
+                                tvBorderlineIdx,
+                                "进阶解锁（自担风险）",
+                                borderlineOn
+                                        ? ("已解锁 " + marginalNames + "（点击恢复保护）")
+                                        : ("可按需放开 "
+                                                + moreHwReport.marginalFeatureCount()
+                                                + " 项默认保护功能（"
+                                                + marginalNames
+                                                + "）"),
+                                borderlineOn ? "已解锁" : "进阶解锁",
+                                () ->
+                                        TvHardwareCapability.showBorderlineOverrideDialog(
+                                                a,
+                                                () -> more(tvBorderlineIdx),
+                                                () -> more(tvBorderlineIdx))));
+            }
+            final int tvToolbarIdx = tIdx++;
+            uiItems.add(
+                    TvPlayerMoreSheet.Item.nav(
+                            tvToolbarIdx,
+                            "播放工具栏排列",
+                            "自定义底部播控图标顺序",
+                            "",
+                            () ->
+                                    new SettingsScreen(a)
+                                            .showTvToolbarOrderDialogForPlayer(
+                                                    this::rebuildTvToolbarFromPrefs,
+                                                    () -> more(tvToolbarIdx))));
+            final int tvBackIdx = tIdx++;
+            uiItems.add(
+                    TvPlayerMoreSheet.Item.destructive(
+                            tvBackIdx,
+                            "返回详情",
+                            "退出播放并返回影片详情页",
+                            () -> {
+                                clearSleepTimerOnLeave();
+                                a.leavePlayback();
+                            }));
+
+            List<TvPlayerMoreSheet.Section> tvSections = new ArrayList<>();
+            tvSections.add(new TvPlayerMoreSheet.Section("episode", "剧集与时间", epItems));
+            tvSections.add(new TvPlayerMoreSheet.Section("av", "画面与声音", avItems));
+            tvSections.add(new TvPlayerMoreSheet.Section("diag", "内核与诊断", diagItems));
+            tvSections.add(new TvPlayerMoreSheet.Section("ui", "界面与外观", uiItems));
+
+            String sheetSub = "";
+            if (video != null && video.title != null && !video.title.trim().isEmpty()) {
+                sheetSub = video.title.trim();
+                if (resolved != null && resolved.name != null && !resolved.name.trim().isEmpty()) {
+                    sheetSub = sheetSub + " · " + resolved.name.trim();
+                }
+            }
+            showAppleTvMoreSheet("播放设置", sheetSub, tvSections, initialFocusActionIndex);
+            return;
+        }
 
         List<PlayerBubble.Row> rows = new ArrayList<>();
         final List<Runnable> actions = new ArrayList<>();
@@ -6833,14 +7535,8 @@ final class PlaybackControls {
         actions.add(() -> output(() -> more(outIdx)));
 
         final int infoIdx = idx++;
-        rows.add(PlayerBubble.Row.item(infoIdx, "播放信息", false));
-        actions.add(
-                () ->
-                        message(
-                                a.player == null
-                                        ? "播放器尚未准备好。"
-                                        : a.player.playbackInfo() + "\n" + surface.outputName(),
-                                () -> more(infoIdx)));
+        rows.add(PlayerBubble.Row.item(infoIdx, "播放详情", false));
+        actions.add(() -> showPlaybackDetails(() -> more(infoIdx)));
 
         // 4. 界面显示
         rows.add(PlayerBubble.Row.header("界面显示"));
@@ -6921,9 +7617,75 @@ final class PlaybackControls {
     }
 
     void moreLiveSettings(int selected, Runnable onCancelBack) {
+        if (a.isTvDevice()) {
+            final String[] aspectLabels = {"适应画面", "铺满屏幕", "16:9", "4:3", "裁切填充"};
+            int aspectIdx =
+                    Math.max(0, Math.min(aspectLabels.length - 1, a.prefs.getInt(Prefs.ASPECT, 0)));
+            int decMode = a.prefs.getInt(Prefs.DECODER_MODE, 0);
+            String decLabel = decMode == 1 ? "硬件解码" : (decMode == 2 ? "软件优先" : "自动");
+            List<TvPlayerMoreSheet.Item> av = new ArrayList<>();
+            av.add(
+                    TvPlayerMoreSheet.Item.nav(
+                            0,
+                            "画面比例",
+                            "缩放与黑边裁切模式",
+                            aspectLabels[aspectIdx],
+                            () -> aspect(() -> moreLiveSettings(0, onCancelBack))));
+            av.add(
+                    TvPlayerMoreSheet.Item.nav(
+                            1,
+                            "画面色彩",
+                            "亮度、对比度与饱和度",
+                            "",
+                            () -> pictureEffect(() -> moreLiveSettings(1, onCancelBack))));
+            av.add(
+                    TvPlayerMoreSheet.Item.nav(
+                            3,
+                            "音轨切换",
+                            "选择当前直播音轨",
+                            "",
+                            () -> liveTrackMenu(1, () -> moreLiveSettings(3, onCancelBack))));
+            av.add(
+                    TvPlayerMoreSheet.Item.nav(
+                            4,
+                            "字幕选择",
+                            "选择或关闭直播字幕",
+                            "",
+                            () -> liveTrackMenu(3, () -> moreLiveSettings(4, onCancelBack))));
+
+            List<TvPlayerMoreSheet.Item> diag = new ArrayList<>();
+            diag.add(
+                    TvPlayerMoreSheet.Item.nav(
+                            5,
+                            "播放详情",
+                            "实时分辨率、帧率、音轨与网络缓冲",
+                            "信号核验",
+                            () -> showPlaybackDetails(() -> moreLiveSettings(5, onCancelBack))));
+            diag.add(
+                    TvPlayerMoreSheet.Item.nav(
+                            2,
+                            "解码方式",
+                            "硬件 / 软件解码策略（以后播放沿用）",
+                            decLabel,
+                            () -> decoder(() -> moreLiveSettings(2, onCancelBack))));
+            diag.add(
+                    TvPlayerMoreSheet.Item.nav(
+                            6,
+                            "媒体徽章样式",
+                            "内置 6 套影院级媒体徽章，实时预览切换",
+                            TvMediaBadgePacks.activePackDisplayName(a),
+                            () -> showBadgeStylePicker(() -> moreLiveSettings(6, onCancelBack))));
+
+            List<TvPlayerMoreSheet.Section> sections = new ArrayList<>();
+            sections.add(new TvPlayerMoreSheet.Section("live_av", "画面与音轨", av));
+            sections.add(new TvPlayerMoreSheet.Section("live_diag", "解码与外观", diag));
+            String liveSub = video != null && video.title != null ? video.title : "电视直播";
+            showAppleTvMoreSheet("更多播放设置", liveSub, sections, selected, onCancelBack);
+            return;
+        }
         choose(
                 "更多播放设置",
-                new String[] {"画面比例", "画面色彩", "解码方式", "音轨", "字幕"},
+                new String[] {"画面比例", "画面色彩", "解码方式", "音轨", "字幕", "播放详情"},
                 selected,
                 index -> {
                     Runnable again = () -> moreLiveSettings(index, onCancelBack);
@@ -6942,6 +7704,9 @@ final class PlaybackControls {
                             break;
                         case 4:
                             liveTrackMenu(3, again);
+                            break;
+                        case 5:
+                            showPlaybackDetails(again);
                             break;
                         default:
                             break;
@@ -7177,9 +7942,7 @@ final class PlaybackControls {
             String primary = LocalProxy.rewrite(resolved.media.optString("danmaku", "").trim());
             if (primary != null && !primary.isEmpty()) out.add(primary);
         }
-        if (site != null
-                && site.danmakuUrl != null
-                && looksLikeDirectDanmakuUrl(site.danmakuUrl)) {
+        if (site != null && site.danmakuUrl != null && looksLikeDirectDanmakuUrl(site.danmakuUrl)) {
             String expanded = LocalProxy.rewrite(expandDanmakuTemplate(site.danmakuUrl));
             if (expanded != null && !expanded.isEmpty()) out.add(expanded);
         }
@@ -7521,6 +8284,7 @@ final class PlaybackControls {
 
     void prepared() {
         resetEpisodeTransientState();
+        if (a.player == null) return;
         if (a.isTvDevice() && !a.isLive() && !a.isCast()) {
             markerObservedPlayer = a.player;
             final MoviePlayer owner = markerObservedPlayer;
@@ -7533,7 +8297,6 @@ final class PlaybackControls {
                             markerTail.observe(actualPosition);
                     });
         }
-        if (a.player == null) return;
         if (resolved.media.optString("danmaku").isEmpty()) {
             String recentDm = CspEngine.consumeRecentPluginDanmaku(danmuOwner, 120000L);
             if (!recentDm.isEmpty()) {

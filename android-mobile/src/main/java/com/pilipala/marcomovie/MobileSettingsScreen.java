@@ -61,6 +61,49 @@ final class MobileSettingsScreen {
 
     private MobileSettingsScreen() {}
 
+    /** Pure-JVM descriptor of the deduplicated 3-cluster / 7-entry root overview layout. */
+    static final class RootClusterSpec {
+        final String title;
+        final int[] subPages;
+        final boolean rightColumnOnWide;
+
+        RootClusterSpec(String title, int[] subPages, boolean rightColumnOnWide) {
+            this.title = title;
+            this.subPages = subPages;
+            this.rightColumnOnWide = rightColumnOnWide;
+        }
+    }
+
+    private static final List<RootClusterSpec> ROOT_CLUSTERS =
+            java.util.Collections.unmodifiableList(
+                    Arrays.asList(
+                            new RootClusterSpec(
+                                    "观影与片源",
+                                    new int[] {
+                                        MobileSettingsIndex.SUB_SOURCES,
+                                        MobileSettingsIndex.SUB_PLAYBACK,
+                                        MobileSettingsIndex.SUB_SUBTITLE
+                                    },
+                                    false),
+                            new RootClusterSpec(
+                                    "外观与扩展",
+                                    new int[] {
+                                        MobileSettingsIndex.SUB_APPEARANCE,
+                                        MobileSettingsIndex.SUB_SERVICES
+                                    },
+                                    true),
+                            new RootClusterSpec(
+                                    "互联与系统",
+                                    new int[] {
+                                        MobileSettingsIndex.SUB_SYNC,
+                                        MobileSettingsIndex.SUB_STORAGE
+                                    },
+                                    true)));
+
+    static List<RootClusterSpec> rootOverviewClusters() {
+        return ROOT_CLUSTERS;
+    }
+
     /** Pure-JVM directional push/pop resolver for settings root <-> sub-page navigation. */
     static int computeTransitionDirection(int prevSubPage, int nextSubPage) {
         if (prevSubPage == nextSubPage) return 0;
@@ -99,11 +142,15 @@ final class MobileSettingsScreen {
             int extraSide = Math.max(0, (stageW - maxW) / 2);
             padH = Math.max(padH, extraSide);
         }
-        body.setPadding(
-                padH,
-                a.statusBarHeight() + a.dp(12),
-                padH,
-                a.navigationBarHeight() + a.dp(116));
+        int topPad =
+                shell.isClassicChromeStyle()
+                        ? (shell.getTopDockClearancePx() + a.dp(12))
+                        : (a.statusBarHeight() + a.dp(12));
+        int bottomPad =
+                shell.isClassicChromeStyle()
+                        ? (shell.getBottomDockClearancePx() + a.dp(24))
+                        : (a.navigationBarHeight() + a.dp(116));
+        body.setPadding(padH, topPad, padH, bottomPad);
         sv.addView(body, new ScrollView.LayoutParams(-1, -2));
         container.addView(sv, new FrameLayout.LayoutParams(-1, -1));
 
@@ -119,7 +166,29 @@ final class MobileSettingsScreen {
     }
 
     private static void reloadPreservingScroll(MobileRootShell shell, ScrollView sv) {
+        if (shell == null
+                || shell.a == null
+                || shell.a.isFinishing()
+                || (android.os.Build.VERSION.SDK_INT >= 17 && shell.a.isDestroyed())
+                || shell.a.mobileShell != shell
+                || shell.a.root != shell.shellRoot
+                || MobileRootShell.activeTab != MobileRootShell.TAB_SETTINGS) {
+            return;
+        }
         if (sv != null) {
+            if (!UiCompat.isAttached(sv)) {
+                return;
+            }
+            if (sv.getChildCount() > 0 && sv.getChildAt(0) instanceof LinearLayout) {
+                // Repopulate the existing settings ScrollView in-place instead of tearing down and
+                // rebuilding the whole tab container, eliminating the 1-frame scrollY=0 flash and
+                // page-swap twitch when dismissing settings bottom sheets.
+                final int savedY = Math.max(0, sv.getScrollY());
+                final LinearLayout body = (LinearLayout) sv.getChildAt(0);
+                shell.a.pendingSettingsScrollY = savedY;
+                populate(shell, body, sv);
+                return;
+            }
             shell.a.pendingSettingsScrollY = sv.getScrollY();
         }
         shell.switchTab(MobileRootShell.TAB_SETTINGS);
@@ -159,7 +228,7 @@ final class MobileSettingsScreen {
 
         // Sub-page top bar with vector back button & spring press feedback
         String[] subTitles = {
-            "", "片源与直播", "外观与导航", "播放与触控手势", "字幕与弹幕", "网盘、追剧与 AI 助手", "云同步与隐私互联", "存储、备份与关于"
+            "", "片源与直播", "外观与导航", "播放与触控手势", "字幕与弹幕", "媒体库、刮削与 AI", "云同步与隐私互联", "存储、备份与关于"
         };
         LinearLayout navRow = a.row();
         navRow.setGravity(Gravity.CENTER_VERTICAL);
@@ -233,10 +302,45 @@ final class MobileSettingsScreen {
 
     private static void restorePendingScrollIfNeeded(
             MainActivity a, LinearLayout body, final ScrollView sv) {
-        if (a.pendingSettingsScrollY < 0) return;
-        final int targetY = a.pendingSettingsScrollY;
+        if (a.pendingSettingsScrollY < 0 || sv == null) return;
+        final int targetY = Math.max(0, a.pendingSettingsScrollY);
         a.pendingSettingsScrollY = -1;
-        body.post(() -> sv.scrollTo(0, targetY));
+        final android.view.ViewTreeObserver vto = sv.getViewTreeObserver();
+        if (vto != null && vto.isAlive()) {
+            vto.addOnPreDrawListener(
+                    new android.view.ViewTreeObserver.OnPreDrawListener() {
+                        @Override
+                        public boolean onPreDraw() {
+                            if (vto.isAlive()) {
+                                vto.removeOnPreDrawListener(this);
+                            }
+                            android.view.ViewTreeObserver cur = sv.getViewTreeObserver();
+                            if (cur != null && cur != vto && cur.isAlive()) {
+                                cur.removeOnPreDrawListener(this);
+                            }
+                            if (!UiCompat.isAttached(sv)) {
+                                return true;
+                            }
+                            int maxScroll =
+                                    sv.getChildCount() > 0
+                                            ? Math.max(
+                                                    0,
+                                                    sv.getChildAt(0).getHeight()
+                                                            - sv.getHeight())
+                                            : targetY;
+                            int clamped = Math.min(targetY, maxScroll);
+                            if (sv.getScrollY() != clamped) {
+                                sv.scrollTo(0, clamped);
+                            }
+                            return true;
+                        }
+                    });
+        } else {
+            body.post(
+                    () -> {
+                        if (UiCompat.isAttached(sv)) sv.scrollTo(0, targetY);
+                    });
+        }
     }
 
     // =========================================================================
@@ -250,19 +354,22 @@ final class MobileSettingsScreen {
 
         LinearLayout headerRow = a.row();
         headerRow.setGravity(Gravity.CENTER_VERTICAL);
-        FrameLayout backBtn = new FrameLayout(a);
-        backBtn.setTag("settings-back-btn");
-        backBtn.setContentDescription("返回");
-        backBtn.setBackground(MobileTheme.unifiedChromeBg(a, false, 999f));
-        MobileIcons.IconView backIc =
-                MobileIcons.create(a, MobileIcons.IC_BACK, 17f, p.textPrimary);
-        backIc.setStrokeWidthUnits(2.1f);
-        backBtn.addView(backIc, new FrameLayout.LayoutParams(a.dp(17), a.dp(17), Gravity.CENTER));
-        MobileMotion.bindPress(backBtn, 0.90f);
-        backBtn.setOnClickListener(v -> shell.returnFromOverlayTab());
-        LinearLayout.LayoutParams bkLp = new LinearLayout.LayoutParams(a.dp(36), a.dp(36));
-        bkLp.rightMargin = a.dp(12);
-        headerRow.addView(backBtn, bkLp);
+        if (!shell.isClassicChromeStyle()) {
+            FrameLayout backBtn = new FrameLayout(a);
+            backBtn.setTag("settings-back-btn");
+            backBtn.setContentDescription("返回");
+            backBtn.setBackground(MobileTheme.unifiedChromeBg(a, false, 999f));
+            MobileIcons.IconView backIc =
+                    MobileIcons.create(a, MobileIcons.IC_BACK, 17f, p.textPrimary);
+            backIc.setStrokeWidthUnits(2.1f);
+            backBtn.addView(
+                    backIc, new FrameLayout.LayoutParams(a.dp(17), a.dp(17), Gravity.CENTER));
+            MobileMotion.bindPress(backBtn, 0.90f);
+            backBtn.setOnClickListener(v -> shell.returnFromOverlayTab());
+            LinearLayout.LayoutParams bkLp = new LinearLayout.LayoutParams(a.dp(36), a.dp(36));
+            bkLp.rightMargin = a.dp(12);
+            headerRow.addView(backBtn, bkLp);
+        }
 
         TextView heading = a.text("设置", 24f, p.textPrimary);
         heading.setTypeface(null, Typeface.BOLD);
@@ -383,138 +490,172 @@ final class MobileSettingsScreen {
             groupsBox.addView(splitRow, new LinearLayout.LayoutParams(-1, -2));
         }
 
-        // Cluster 1 — 个性化
-        String themeLabel = MobileTheme.themeModeLabel(MobileTheme.themeMode(a));
-        addSection(
-                a,
-                rightCol,
-                "个性化",
-                null,
-                Arrays.<View>asList(
-                        tagged(
-                                MobileSectionGroup.navRow(
-                                        a,
-                                        MobileIcons.IC_PALETTE,
-                                        p.accent,
-                                        "外观与导航",
-                                        themeLabel,
-                                        () ->
-                                                openSubPage(
-                                                        shell,
-                                                        MobileSettingsIndex.SUB_APPEARANCE,
-                                                        "")),
-                                "ms-grp-2")));
+        // Single-entry 3-cluster / 7-sub-page root overview (zero duplicated leaf shortcuts).
+        for (RootClusterSpec cluster : ROOT_CLUSTERS) {
+            List<View> clusterRows = new ArrayList<>(cluster.subPages.length);
+            for (int subId : cluster.subPages) {
+                clusterRows.add(buildRootSubPageEntryRow(shell, p, subId));
+            }
+            addSection(
+                    a,
+                    cluster.rightColumnOnWide ? rightCol : leftCol,
+                    cluster.title,
+                    null,
+                    clusterRows);
+        }
+    }
 
-        // Cluster 2 — 内容与观影
-        String siteVal = a.config == null ? "未导入" : (a.config.sites.size() + " 个片源");
-        String engineVal = shortEngineName(a.prefs.getInt(Prefs.PLAYER_ENGINE, 0));
-        boolean aiUnlocked = AiBetaGate.isUnlocked(a);
-        boolean bilingualOn = a.mobilePrefs().getBoolean(Prefs.SUBTITLE_BILINGUAL, true);
-        boolean danmuOn = a.prefs.getBoolean(Prefs.DANMAKU_DEFAULT, true);
-        String subDanmuVal = buildSubtitleDanmuSummary(aiUnlocked, bilingualOn, danmuOn);
-        String serviceVal = buildServiceSummary(a);
-        addSection(
-                a,
-                leftCol,
-                "内容与观影",
-                null,
-                Arrays.<View>asList(
-                        tagged(
-                                MobileSectionGroup.navRow(
-                                        a,
-                                        MobileIcons.IC_SWITCH_SOURCE,
-                                        TINT_GREEN,
-                                        "片源与直播",
-                                        siteVal,
-                                        () ->
-                                                openSubPage(
-                                                        shell,
-                                                        MobileSettingsIndex.SUB_SOURCES,
-                                                        "")),
-                                "ms-grp-1"),
-                        tagged(
-                                MobileSectionGroup.navRow(
-                                        a,
-                                        MobileIcons.IC_PLAY,
-                                        TINT_BLUE,
-                                        "播放与触控手势",
-                                        engineVal,
-                                        () ->
-                                                openSubPage(
-                                                        shell,
-                                                        MobileSettingsIndex.SUB_PLAYBACK,
-                                                        "")),
-                                "ms-grp-3"),
-                        tagged(
-                                MobileSectionGroup.navRow(
-                                        a,
-                                        MobileIcons.IC_SUBTITLE,
-                                        TINT_VIOLET,
-                                        "字幕与弹幕",
-                                        subDanmuVal,
-                                        () ->
-                                                openSubPage(
-                                                        shell,
-                                                        MobileSettingsIndex.SUB_SUBTITLE,
-                                                        "")),
-                                "ms-grp-4"),
-                        tagged(
-                                MobileSectionGroup.navRow(
-                                        a,
-                                        MobileIcons.IC_SPARKLE,
-                                        TINT_AMBER,
-                                        "网盘、追剧与 AI 助手",
-                                        serviceVal,
-                                        () ->
-                                                openSubPage(
-                                                        shell,
-                                                        MobileSettingsIndex.SUB_SERVICES,
-                                                        "")),
-                                "ms-grp-5"),
-                        tmdbPersonalApiRow(shell, sv),
-                        detailRatingsRow(shell, sv),
-                        mediaBadgesRow(shell, sv)));
+    private static View buildRootSubPageEntryRow(
+            final MobileRootShell shell, MobileTheme.Palette p, final int subPage) {
+        final MainActivity a = shell.a;
+        switch (subPage) {
+            case MobileSettingsIndex.SUB_SOURCES:
+                {
+                    String siteVal =
+                            a.config == null ? "未导入" : (a.config.sites.size() + " 个片源");
+                    return tagged(
+                            MobileSectionGroup.navRow(
+                                    a,
+                                    MobileIcons.IC_SWITCH_SOURCE,
+                                    TINT_GREEN,
+                                    "片源与直播",
+                                    siteVal,
+                                    () ->
+                                            openSubPage(
+                                                    shell, MobileSettingsIndex.SUB_SOURCES, "")),
+                            "ms-grp-1");
+                }
+            case MobileSettingsIndex.SUB_APPEARANCE:
+                {
+                    String themeLabel = MobileTheme.themeModeLabel(MobileTheme.themeMode(a));
+                    String styleLabel =
+                            MobileRootShell.shellChromeStyleLabel(
+                                    MobileRootShell.resolveShellChromeStyle(a));
+                    return tagged(
+                            MobileSectionGroup.navRow(
+                                    a,
+                                    MobileIcons.IC_PALETTE,
+                                    p.accent,
+                                    "外观与导航",
+                                    themeLabel + " · " + styleLabel,
+                                    () ->
+                                            openSubPage(
+                                                    shell, MobileSettingsIndex.SUB_APPEARANCE, "")),
+                            "ms-grp-2");
+                }
+            case MobileSettingsIndex.SUB_PLAYBACK:
+                {
+                    String engineVal = shortEngineName(a.prefs.getInt(Prefs.PLAYER_ENGINE, 0));
+                    return tagged(
+                            MobileSectionGroup.navRow(
+                                    a,
+                                    MobileIcons.IC_PLAY,
+                                    TINT_BLUE,
+                                    "播放与触控手势",
+                                    engineVal,
+                                    () ->
+                                            openSubPage(
+                                                    shell, MobileSettingsIndex.SUB_PLAYBACK, "")),
+                            "ms-grp-3");
+                }
+            case MobileSettingsIndex.SUB_SUBTITLE:
+                {
+                    boolean aiUnlocked = AiBetaGate.isUnlocked(a);
+                    boolean bilingualOn =
+                            a.mobilePrefs().getBoolean(Prefs.SUBTITLE_BILINGUAL, true);
+                    boolean danmuOn = a.prefs.getBoolean(Prefs.DANMAKU_DEFAULT, true);
+                    String subDanmuVal =
+                            buildSubtitleDanmuSummary(aiUnlocked, bilingualOn, danmuOn);
+                    return tagged(
+                            MobileSectionGroup.navRow(
+                                    a,
+                                    MobileIcons.IC_SUBTITLE,
+                                    TINT_VIOLET,
+                                    "字幕与弹幕",
+                                    subDanmuVal,
+                                    () ->
+                                            openSubPage(
+                                                    shell, MobileSettingsIndex.SUB_SUBTITLE, "")),
+                            "ms-grp-4");
+                }
+            case MobileSettingsIndex.SUB_SERVICES:
+                {
+                    String serviceVal = buildServiceSummary(a);
+                    return tagged(
+                            MobileSectionGroup.navRow(
+                                    a,
+                                    MobileIcons.IC_SPARKLE,
+                                    TINT_AMBER,
+                                    "媒体库、刮削与 AI",
+                                    serviceVal,
+                                    () ->
+                                            openSubPage(
+                                                    shell, MobileSettingsIndex.SUB_SERVICES, "")),
+                            "ms-grp-5");
+                }
+            case MobileSettingsIndex.SUB_SYNC:
+                {
+                    String syncVal = CloudSyncDialog.compactSettingsBadge(a);
+                    return tagged(
+                            MobileSectionGroup.navRow(
+                                    a,
+                                    MobileIcons.IC_CLOUD_SYNC,
+                                    TINT_TEAL,
+                                    "云同步与隐私互联",
+                                    syncVal,
+                                    () -> openSubPage(shell, MobileSettingsIndex.SUB_SYNC, "")),
+                            "ms-grp-6");
+                }
+            case MobileSettingsIndex.SUB_STORAGE:
+            default:
+                {
+                    String verVal = formatUpdateBadge(a);
+                    return tagged(
+                            MobileSectionGroup.navRow(
+                                    a,
+                                    MobileIcons.IC_STORAGE,
+                                    TINT_SLATE,
+                                    "存储、备份与关于",
+                                    verVal,
+                                    () -> openSubPage(shell, MobileSettingsIndex.SUB_STORAGE, "")),
+                            "ms-grp-7");
+                }
+        }
+    }
 
-        // Cluster 3 — 互联与系统
-        String syncVal = CloudSyncDialog.compactSettingsBadge(a);
-        String verVal = "v" + AppVersion.installedVersion(a);
-        addSection(
-                a,
-                rightCol,
-                "互联与系统",
-                null,
-                Arrays.<View>asList(
-                        tagged(
-                                MobileSectionGroup.navRow(
-                                        a,
-                                        MobileIcons.IC_CLOUD_SYNC,
-                                        TINT_TEAL,
-                                        "云同步与隐私互联",
-                                        syncVal,
-                                        () -> openSubPage(shell, MobileSettingsIndex.SUB_SYNC, "")),
-                                "ms-grp-6"),
-                        tagged(
-                                MobileSectionGroup.navRow(
-                                        a,
-                                        MobileIcons.IC_STORAGE,
-                                        TINT_SLATE,
-                                        "存储、备份与关于",
-                                        verVal,
-                                        () ->
-                                                openSubPage(
-                                                        shell,
-                                                        MobileSettingsIndex.SUB_STORAGE,
-                                                        "")),
-                                "ms-grp-7"),
-                        tagged(
-                                MobileSectionGroup.navRow(
-                                        a,
-                                        MobileIcons.IC_SPARKLE,
-                                        TINT_BLUE,
-                                        "联系与反馈作者",
-                                        MobileAuthorNotice.AUTHOR_SOCIAL_NAME,
-                                        () -> MobileAuthorNotice.showContactSheet(a)),
-                                "ms-grp-contact")));
+    static String formatUpdateBadge(MainActivity a) {
+        return "v" + AppVersion.installedVersion(a);
+    }
+
+    static void refreshUpdateBadges(MainActivity a) {
+        if (a == null
+                || a.isTvDevice()
+                || MobileRootShell.activeTab != MobileRootShell.TAB_SETTINGS) {
+            return;
+        }
+        String badge = formatUpdateBadge(a);
+        refreshUpdateBadgesInRoot(a.root, badge);
+        if (a.mobileShell != null
+                && a.mobileShell.shellRoot != null
+                && a.mobileShell.shellRoot != a.root) {
+            refreshUpdateBadgesInRoot(a.mobileShell.shellRoot, badge);
+        }
+    }
+
+    private static void refreshUpdateBadgesInRoot(View root, String badge) {
+        if (root == null) return;
+        for (String rowTag : new String[] {"ms-grp-7"}) {
+            View row = root.findViewWithTag(rowTag);
+            if (row != null) {
+                View valView = row.findViewWithTag("nav-row-value");
+                if (valView instanceof TextView) {
+                    TextView tv = (TextView) valView;
+                    if (!badge.equals(String.valueOf(tv.getText()))) {
+                        tv.setText(badge);
+                    }
+                }
+            }
+        }
     }
 
     // =========================================================================
@@ -639,6 +780,28 @@ final class MobileSettingsScreen {
 
         // Section ②: 首页与布局
         List<View> homeNavRows = new ArrayList<>();
+        int curChromeStyle = MobileRootShell.resolveShellChromeStyle(a);
+        LinearLayout chromeStyleRow = a.vertical();
+        chromeStyleRow.setTag("ms-shell-chrome-style");
+        chromeStyleRow.setPadding(a.dp(14), a.dp(12), a.dp(14), a.dp(12));
+        chromeStyleRow.addView(
+                buildInlineControlHeader(
+                        a,
+                        p,
+                        MobileIcons.IC_SLIDERS,
+                        TINT_BLUE,
+                        "首页顶栏与底部导航样式",
+                        MobileRootShell.shellChromeStyleLabel(curChromeStyle)),
+                new LinearLayout.LayoutParams(-1, -2));
+        a.gap(chromeStyleRow, 10);
+        LinearLayout chromeStyleSeg =
+                MobileSectionGroup.segmentedControl(
+                        a,
+                        new String[] {"灵动胶囊", "经典悬浮"},
+                        curChromeStyle,
+                        idx -> shell.applyShellChromeStyle(idx, sv));
+        chromeStyleRow.addView(chromeStyleSeg, new LinearLayout.LayoutParams(-1, -2));
+        homeNavRows.add(chromeStyleRow);
         homeNavRows.add(
                 tagged(
                         MobileSectionGroup.navRow(
@@ -682,7 +845,12 @@ final class MobileSettingsScreen {
                         new int[] {0, 1, 2},
                         0,
                         false));
-        addSection(a, body, "首页与布局", null, homeNavRows);
+        addSection(
+                a,
+                body,
+                "首页与布局",
+                "灵动胶囊：顶部常驻标签栏 + 底部灵动胶囊；经典悬浮：首页顶部三键（多仓 / 换源 / 配置）+ 经典悬浮底栏。长按底部「设置」图标也可随时快捷切换。",
+                homeNavRows);
     }
 
     // =========================================================================
@@ -701,8 +869,7 @@ final class MobileSettingsScreen {
                 (a.config != null && a.config.depots != null) ? a.config.depots.length() : 0;
         int removedDepots = a.config != null ? SourcePicker.countRemovedDepots(a, a.config) : 0;
         boolean hasMultiDepots = activeDepots > 1 || (activeDepots > 0 && removedDepots > 0);
-        int activeSites =
-                (a.config != null && a.config.sites != null) ? a.config.sites.size() : 0;
+        int activeSites = (a.config != null && a.config.sites != null) ? a.config.sites.size() : 0;
         int removedSites = a.config != null ? SourcePicker.countRemovedSites(a, a.config) : 0;
         String routesSummary =
                 a.config == null
@@ -818,10 +985,41 @@ final class MobileSettingsScreen {
                         Prefs.LIVE_MERGE_SOURCES,
                         true,
                         LiveController::clearCatalogCache));
+        int liveStallSec =
+                LiveQualityPolicy.normalizeStallSwitchSeconds(
+                        a.mobilePrefs()
+                                .getInt(
+                                        Prefs.LIVE_STALL_SWITCH_SECONDS,
+                                        LiveQualityPolicy.DEFAULT_STALL_SWITCH_SECONDS));
+        liveRows.add(
+                tagged(
+                        MobileSectionGroup.navRow(
+                                a,
+                                MobileIcons.IC_TIMER,
+                                TINT_AMBER,
+                                "卡顿自动换源超时",
+                                LiveQualityPolicy.formatStallSwitchLabel(liveStallSec),
+                                () ->
+                                        showLiveStallTimeoutPicker(
+                                                a, () -> reloadPreservingScroll(shell, sv))),
+                        "ms-live-stall-timeout"));
         addSection(a, body, "电视直播", null, liveRows);
 
         // Section ③: 聚合搜索
         List<View> searchRows = new ArrayList<>();
+        int searchGroupCount = MobileSearchPage.activeSearchGroupCount(a);
+        searchRows.add(
+                tagged(
+                        MobileSectionGroup.navRow(
+                                a,
+                                MobileIcons.IC_FOLDER,
+                                TINT_AMBER,
+                                "搜索片源分组",
+                                searchGroupCount > 0 ? (searchGroupCount + " 个分组") : "自定义",
+                                () ->
+                                        MobileSearchPage.showSearchGroupManagerSheet(
+                                                a, () -> reloadPreservingScroll(shell, sv))),
+                        "ms-search-groups"));
         searchRows.add(
                 mobileToggleRow(
                         a,
@@ -973,6 +1171,16 @@ final class MobileSettingsScreen {
         startRows.add(
                 mobileToggleRow(
                         a,
+                        "ms-history-cross-source",
+                        MobileIcons.IC_HISTORY,
+                        TINT_TEAL,
+                        "历史记录跨源合并",
+                        Prefs.HISTORY_CROSS_SOURCE_MERGE,
+                        true,
+                        () -> WatchHistory.bumpRevision()));
+        startRows.add(
+                mobileToggleRow(
+                        a,
                         "ms-skip-intro",
                         MobileIcons.IC_SKIP,
                         TINT_BLUE,
@@ -980,7 +1188,12 @@ final class MobileSettingsScreen {
                         Prefs.THEINTRODB_AUTO_SKIP,
                         true,
                         null));
-        addSection(a, body, "起播与连播", null, startRows);
+        addSection(
+                a,
+                body,
+                "起播与连播",
+                "开启「历史记录跨源合并」后，同一影片在不同片源或网盘线路下的进度会依据 TMDB / 豆瓣自动打通并续播。",
+                startRows);
 
         // Primary Section ②: 播放内核与解码
         // NOTE: Engine mapping MUST preserve exact `new int[] {0, 1, 2, 3}` (Media3=0, System=1,
@@ -1079,7 +1292,12 @@ final class MobileSettingsScreen {
         int hudOffY =
                 MobilePlayerOverlay.clampOffsetYDp(
                         a.mobilePrefs().getInt(Prefs.PLAYER_CORNER_HUD_OFFSET_Y, 0));
+        boolean hudFollowHide =
+                a.mobilePrefs().getBoolean(Prefs.PLAYER_CORNER_HUD_FOLLOW_CONTROLS, false);
         String hudSummary = describeHudMaskCompact(hudMask);
+        if ((hudMask & MobilePlayerOverlay.REAL_CORNER_HUD_MASK) != 0 && hudFollowHide) {
+            hudSummary = hudSummary + " · 仅随HUD";
+        }
         if (MobilePlayerOverlay.hasCustomCornerHudPosition(hudAnchor, hudOffX, hudOffY)) {
             hudSummary =
                     hudSummary
@@ -1148,7 +1366,7 @@ final class MobileSettingsScreen {
                         TINT_GREEN,
                         "播放时返回桌面自动画中画",
                         Prefs.AUTO_PIP,
-                        false,
+                        true,
                         () -> a.syncAutoPip()));
         addSection(a, body, "触控手势与状态栏", null, hudGestureRows);
 
@@ -1198,6 +1416,18 @@ final class MobileSettingsScreen {
                         "手势、集名整理与后台",
                         nonDefaultExtra ? "已自定义" : "双指换集",
                         () -> showPlaybackExtraSheet(shell, sv, null)));
+        tuneRows.add(
+                coreToggleRow(
+                        a,
+                        "ms-hls-ad",
+                        MobileIcons.IC_FILTER,
+                        TINT_CORAL,
+                        "自动跳过广告",
+                        Prefs.HLS_AD_STRIP,
+                        false,
+                        () ->
+                                MediaDiskCache.hlsAdStripEnabled =
+                                        a.prefs.getBoolean(Prefs.HLS_AD_STRIP, false)));
         addSection(a, body, "进阶观影调校", null, tuneRows);
 
         // Collapsible Section ⑤: 高级内核调试 (progressive disclosure)
@@ -1206,9 +1436,7 @@ final class MobileSettingsScreen {
         boolean preferAac = a.prefs.getBoolean(Prefs.PREFER_AAC, false);
         int videoOut = a.prefs.getInt(Prefs.VIDEO_OUTPUT, 0);
         boolean hlsProxy = a.prefs.getBoolean(Prefs.HLS_PROXY_ENABLED, true);
-        boolean hlsAd = a.prefs.getBoolean(Prefs.HLS_AD_STRIP, false);
-        boolean nonDefault =
-                tunneled || swAudio || preferAac || videoOut != 0 || !hlsProxy || hlsAd;
+        boolean nonDefault = tunneled || swAudio || preferAac || videoOut != 0 || !hlsProxy;
         boolean expandAdv =
                 shouldAutoExpandAdvanced(
                         EXPANDED_ADVANCED.contains(MobileSettingsIndex.SUB_PLAYBACK),
@@ -1218,8 +1446,7 @@ final class MobileSettingsScreen {
                         "ms-sw-audio",
                         "ms-prefer-aac",
                         "ms-video-output",
-                        "ms-hls-proxy",
-                        "ms-hls-ad");
+                        "ms-hls-proxy");
 
         List<View> advRows = new ArrayList<>();
         advRows.add(
@@ -1275,16 +1502,6 @@ final class MobileSettingsScreen {
                         "防盗链视频流修复",
                         Prefs.HLS_PROXY_ENABLED,
                         true,
-                        null));
-        advRows.add(
-                coreToggleRow(
-                        a,
-                        "ms-hls-ad",
-                        MobileIcons.IC_FILTER,
-                        TINT_CORAL,
-                        "HLS 切片插播去广告",
-                        Prefs.HLS_AD_STRIP,
-                        false,
                         null));
         addCollapsibleAdvancedSection(
                 a,
@@ -1957,9 +2174,9 @@ final class MobileSettingsScreen {
                                 embyCount > 0 ? (embyCount + " 台") : "未连接",
                                 () -> EmbyEngine.openManager(a)),
                         "ms-emby"));
-        addSection(a, body, "云盘与媒体库", null, driveRows);
+        addSection(a, body, "云盘与私有媒体库", null, driveRows);
 
-        // Section ②: 追剧日历
+        // Section ②: 影片资料、评分与追剧 (single canonical home for metadata, ratings & badges)
         String bgmUser = a.secretsPrefs().getString(Prefs.SECRET_BANGUMI_USERNAME, "").trim();
         boolean traktBound =
                 !a.secretsPrefs().getString(Prefs.SECRET_TRAKT_TOKEN, "").trim().isEmpty()
@@ -1970,16 +2187,6 @@ final class MobileSettingsScreen {
         int boundTrackers = (bgmUser.isEmpty() ? 0 : 1) + (traktBound ? 1 : 0);
 
         List<View> trackerRows = new ArrayList<>();
-        trackerRows.add(
-                tagged(
-                        MobileSectionGroup.navRow(
-                                a,
-                                MobileIcons.IC_REPEAT,
-                                TINT_GREEN,
-                                "Bangumi / Trakt 追剧",
-                                boundTrackers > 0 ? ("已绑定 " + boundTrackers + " 项") : "未绑定",
-                                () -> showTrackingAccountsDialog(shell, sv)),
-                        "ms-bgm-trakt"));
         trackerRows.add(
                 mobileToggleRow(
                         a,
@@ -1994,7 +2201,17 @@ final class MobileSettingsScreen {
         trackerRows.add(detailRatingsRow(shell, sv));
         trackerRows.add(mdblistApiRow(shell, sv));
         trackerRows.add(mediaBadgesRow(shell, sv));
-        addSection(a, body, "追剧日历与影片资料", null, trackerRows);
+        trackerRows.add(
+                tagged(
+                        MobileSectionGroup.navRow(
+                                a,
+                                MobileIcons.IC_REPEAT,
+                                TINT_GREEN,
+                                "Bangumi / Trakt 追剧",
+                                boundTrackers > 0 ? ("已绑定 " + boundTrackers + " 项") : "未绑定",
+                                () -> showTrackingAccountsDialog(shell, sv)),
+                        "ms-bgm-trakt"));
+        addSection(a, body, "影片资料、评分与追剧", null, trackerRows);
 
         // Section ③: AI 观影实验室
         final AiBetaGate.VerifyResult aiBetaStatus = AiBetaGate.currentStatus(a);
@@ -2244,10 +2461,8 @@ final class MobileSettingsScreen {
                                         MobileIcons.IC_DOWNLOAD,
                                         TINT_BLUE,
                                         "导出配置备份",
-                                        "JSON",
-                                        () ->
-                                                BackupManager.pickDocument(
-                                                        a, 45, "application/json", true)),
+                                        "本地 / 网盘 / WebDAV",
+                                        () -> BackupManager.showBackupDestinationSheet(a)),
                                 "ms-backup-export"),
                         tagged(
                                 MobileSectionGroup.navRow(
@@ -2255,10 +2470,8 @@ final class MobileSettingsScreen {
                                         MobileIcons.IC_REFRESH,
                                         TINT_GREEN,
                                         "从备份恢复配置",
-                                        "导入还原",
-                                        () ->
-                                                BackupManager.pickDocument(
-                                                        a, 46, "application/json", false)),
+                                        "本地 / 网盘 / WebDAV",
+                                        () -> BackupManager.showRestoreSourceSheet(a)),
                                 "ms-backup-restore"),
                         tagged(
                                 MobileSectionGroup.actionRow(
@@ -2277,6 +2490,7 @@ final class MobileSettingsScreen {
                                                         true,
                                                         () -> {
                                                             a.mobilePrefs().edit().clear().apply();
+                                                            MobileSearchPage.resetScopeMemory();
                                                             a.recreate();
                                                         })),
                                 "ms-reset-mobile")));
@@ -3607,10 +3821,7 @@ final class MobileSettingsScreen {
         };
         final int[] tints = {TINT_BLUE, TINT_VIOLET, TINT_GREEN, TINT_TEAL};
         final String[] names = {
-            "电视同款时间 (HH:mm)",
-            "播放时间进度 (00:00 / 00:00)",
-            "实时电池电量 (%)",
-            "实时网速 (KB/s · MB/s)"
+            "电视同款时间 (HH:mm)", "播放时间进度 (00:00 / 00:00)", "实时电池电量 (%)", "实时网速 (KB/s · MB/s)"
         };
 
         final UiWidgets.IosSwitchView[] masterSwRef = new UiWidgets.IosSwitchView[1];
@@ -3620,6 +3831,7 @@ final class MobileSettingsScreen {
         final View[] previewSep0Ref = new View[1];
         final TextView[] previewSpeedRef = new TextView[1];
         final View[] previewSep1Ref = new View[1];
+        final View[] previewBatSlotRef = new View[1];
         final MobileIcons.IconView[] previewBatIcRef = new MobileIcons.IconView[1];
         final TextView[] previewBatTvRef = new TextView[1];
         final View[] previewSep2Ref = new View[1];
@@ -3636,29 +3848,33 @@ final class MobileSettingsScreen {
                     boolean any = showProg || showNet || showBat || showClk;
                     previewEmptyRef[0].setVisibility(any ? View.GONE : View.VISIBLE);
                     previewProgressRef[0].setVisibility(showProg ? View.VISIBLE : View.GONE);
-                    previewSep0Ref[0].setVisibility(showProg && showNet ? View.VISIBLE : View.GONE);
+                    previewSep0Ref[0].setVisibility(
+                            showProg && (showNet || showBat || showClk) ? View.VISIBLE : View.GONE);
                     previewSpeedRef[0].setVisibility(showNet ? View.VISIBLE : View.GONE);
                     previewSep1Ref[0].setVisibility(
-                            (showProg || showNet) && showBat ? View.VISIBLE : View.GONE);
+                            showNet && (showBat || showClk) ? View.VISIBLE : View.GONE);
+                    if (previewBatSlotRef[0] != null) {
+                        previewBatSlotRef[0].setVisibility(showBat ? View.VISIBLE : View.GONE);
+                    }
                     previewBatIcRef[0].setVisibility(showBat ? View.VISIBLE : View.GONE);
                     previewBatTvRef[0].setVisibility(showBat ? View.VISIBLE : View.GONE);
-                    previewSep2Ref[0].setVisibility(
-                            (showProg || showNet || showBat) && showClk
-                                    ? View.VISIBLE
-                                    : View.GONE);
+                    previewSep2Ref[0].setVisibility(showBat && showClk ? View.VISIBLE : View.GONE);
                     previewClockRef[0].setVisibility(showClk ? View.VISIBLE : View.GONE);
                 };
 
         final Runnable persistMaskAndSync =
                 () -> {
                     int m = mask[0] & MobilePlayerOverlay.REAL_CORNER_HUD_MASK;
+                    boolean followHide =
+                            a.mobilePrefs()
+                                    .getBoolean(Prefs.PLAYER_CORNER_HUD_FOLLOW_CONTROLS, false);
                     android.content.SharedPreferences.Editor ed =
                             a.mobilePrefs().edit().putInt(Prefs.PLAYER_CORNER_HUD, m);
                     if (m != 0) {
                         ed.putInt(Prefs.PLAYER_CORNER_HUD_SAVED_MASK, m);
                     }
                     ed.apply();
-                    boolean clockOn = (m & Prefs.HUD_CLOCK) != 0;
+                    boolean clockOn = !followHide && (m & Prefs.HUD_CLOCK) != 0;
                     a.prefs.edit().putBoolean(Prefs.PLAYER_ALWAYS_SHOW_CLOCK, clockOn).apply();
                     boolean animate = !MobileMotion.isReduced(a);
                     if (masterSwRef[0] != null && masterSwRef[0].isChecked() != (m != 0)) {
@@ -3705,6 +3921,24 @@ final class MobileSettingsScreen {
         masterSwRef[0] = MobileSectionGroup.findSwitch(masterRow);
         rows.add(masterRow);
 
+        boolean keepAfterHudHide =
+                MobilePlayerOverlay.isKeepVisibleAfterHudHide(
+                        a.mobilePrefs().getBoolean(Prefs.PLAYER_CORNER_HUD_FOLLOW_CONTROLS, false));
+        rows.add(
+                MobileSectionGroup.toggleRow(
+                        a,
+                        MobileIcons.IC_SLIDERS,
+                        TINT_BLUE,
+                        "HUD 隐藏后保持显示",
+                        keepAfterHudHide,
+                        checked -> {
+                            a.mobilePrefs()
+                                    .edit()
+                                    .putBoolean(Prefs.PLAYER_CORNER_HUD_FOLLOW_CONTROLS, !checked)
+                                    .apply();
+                            persistMaskAndSync.run();
+                        }));
+
         for (int i = 0; i < flags.length; i++) {
             final int bit = flags[i];
             boolean on = (mask[0] & bit) != 0;
@@ -3726,7 +3960,11 @@ final class MobileSettingsScreen {
 
         final MobileBottomSheet.SheetHandle[] handleRef = new MobileBottomSheet.SheetHandle[1];
         LinearLayout content = a.vertical();
-        TextView desc = a.text("开启总开关可一键切换全部状态项（含电量），下方可自定义显示角落与坐标偏移。", 12.5f, p.textSecondary);
+        TextView desc =
+                a.text(
+                        "悬浮信息随播放栏 (HUD) 一起显示，各项采用独立固定空间位置，网速或参数波动不影响其他项；关闭「HUD 隐藏后保持显示」即可随播放控件显示或隐藏。",
+                        12.5f,
+                        p.textSecondary);
         desc.setPadding(a.dp(4), 0, a.dp(4), a.dp(10));
         content.addView(desc);
         content.addView(MobileSectionGroup.create(a, null, null, rows));
@@ -3750,7 +3988,8 @@ final class MobileSettingsScreen {
         posHeader.setPadding(a.dp(4), 0, a.dp(4), a.dp(8));
         content.addView(posHeader);
 
-        // Live scaled 16:9 mini preview stage with frameless TV-style typography (zero floating box)
+        // Live scaled 16:9 mini preview stage with frameless TV-style typography (zero floating
+        // box)
         final FrameLayout previewStage = new FrameLayout(a);
         previewStage.setBackground(a.bg(0xFF0C1018, 12));
         final LinearLayout previewPill = a.row();
@@ -3759,24 +3998,28 @@ final class MobileSettingsScreen {
         previewPill.setPadding(0, 0, 0, 0);
 
         TextView pvProg = a.text("", 10.5f, MobilePlayerOverlay.HUD_PROGRESS_COLOR_IDLE);
+        pvProg.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
         pvProg.setTypeface(Typeface.create(PlayerChrome.HUD_PROGRESS_FONT_FAMILY, Typeface.NORMAL));
         pvProg.setFontFeatureSettings("tnum");
         pvProg.setShadowLayer(a.dp(1.8f), 0, a.dp(0.8f), 0x92000000);
         pvProg.setText(PlayerChrome.formatMobileHudProgress("12:34", "45:00"));
-        previewPill.addView(pvProg);
+        previewPill.addView(pvProg, new LinearLayout.LayoutParams(-2, -2));
 
         View pvSep0 = PlayerChrome.createHudHairlineDivider(a, 10f);
         previewPill.addView(pvSep0);
 
         TextView pvNet = a.text("12.4 MB/s", 10.5f, MobilePlayerOverlay.HUD_META_COLOR_IDLE);
+        pvNet.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
         pvNet.setTypeface(Typeface.create(PlayerChrome.HUD_PROGRESS_FONT_FAMILY, Typeface.NORMAL));
         pvNet.setFontFeatureSettings("tnum");
         pvNet.setShadowLayer(a.dp(1.8f), 0, a.dp(0.8f), 0x92000000);
-        previewPill.addView(pvNet);
+        previewPill.addView(pvNet, new LinearLayout.LayoutParams(-2, -2));
 
         View pvSep1 = PlayerChrome.createHudHairlineDivider(a, 10f);
         previewPill.addView(pvSep1);
 
+        LinearLayout pvBatSlot = a.row();
+        pvBatSlot.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
         MobileIcons.IconView pvBatIc =
                 MobileIcons.create(
                         a, MobileIcons.IC_BATTERY, 13f, MobilePlayerOverlay.HUD_META_COLOR_IDLE);
@@ -3784,25 +4027,30 @@ final class MobileSettingsScreen {
         pvBatIc.setLevel(86, false);
         LinearLayout.LayoutParams pvBatLp = new LinearLayout.LayoutParams(a.dp(13f), a.dp(13f));
         pvBatLp.rightMargin = a.dp(3);
-        previewPill.addView(pvBatIc, pvBatLp);
+        pvBatSlot.addView(pvBatIc, pvBatLp);
 
         TextView pvBatTv = a.text("86%", 10.5f, MobilePlayerOverlay.HUD_META_COLOR_IDLE);
+        pvBatTv.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
         pvBatTv.setTypeface(
                 Typeface.create(PlayerChrome.HUD_PROGRESS_FONT_FAMILY, Typeface.NORMAL));
         pvBatTv.setFontFeatureSettings("tnum");
         pvBatTv.setShadowLayer(a.dp(1.8f), 0, a.dp(0.8f), 0x92000000);
-        previewPill.addView(pvBatTv);
+        pvBatSlot.addView(pvBatTv, new LinearLayout.LayoutParams(-2, -2));
+        previewPill.addView(pvBatSlot, new LinearLayout.LayoutParams(-2, -2));
 
         View pvSep2 = PlayerChrome.createHudHairlineDivider(a, 10f);
         previewPill.addView(pvSep2);
 
         TextView pvClock = a.text("", 15f, MobilePlayerOverlay.HUD_CLOCK_COLOR_IDLE);
+        pvClock.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
         pvClock.setTypeface(Typeface.create(PlayerChrome.HUD_CLOCK_FONT_FAMILY, Typeface.BOLD));
         pvClock.setFontFeatureSettings("tnum");
         if (Build.VERSION.SDK_INT >= 21) pvClock.setLetterSpacing(0.04f);
         pvClock.setShadowLayer(a.dp(2.2f), 0, a.dp(0.9f), 0x9A000000);
         pvClock.setText(PlayerChrome.styledWallTime("20:30"));
-        previewPill.addView(pvClock);
+        previewPill.addView(pvClock, new LinearLayout.LayoutParams(-2, -2));
+        MobilePlayerOverlay.applyFixedTelemetrySlotWidths(
+                a, pvProg, pvNet, null, pvBatSlot, pvBatIc, pvBatTv, pvClock, false);
 
         TextView pvEmpty = a.text("状态信息已关闭", 11f, 0x88FFFFFF);
         pvEmpty.setVisibility(View.GONE);
@@ -3813,6 +4061,7 @@ final class MobileSettingsScreen {
         previewSep0Ref[0] = pvSep0;
         previewSpeedRef[0] = pvNet;
         previewSep1Ref[0] = pvSep1;
+        previewBatSlotRef[0] = pvBatSlot;
         previewBatIcRef[0] = pvBatIc;
         previewBatTvRef[0] = pvBatTv;
         previewSep2Ref[0] = pvSep2;
@@ -4158,7 +4407,7 @@ final class MobileSettingsScreen {
                         MobileRatingBadges.settingsSummary(a),
                         () ->
                                 MobileRatingBadges.showRatingSettingsSheet(
-                                        a, () -> reloadPreservingScroll(shell, sv))),
+                                        a, () -> reloadPreservingScroll(shell, sv), false)),
                 "ms-detail-ratings");
     }
 
@@ -4209,29 +4458,34 @@ final class MobileSettingsScreen {
     static void openTmdbPersonalApiFromDetail(MainActivity a, Runnable onChanged) {
         if (a == null || a.isFinishing()) return;
         boolean saved = !a.secretsPrefs().getString(Prefs.SECRET_TMDB_API_KEY, "").trim().isEmpty();
-        showTmdbPersonalApiSheet(a, saved, onChanged);
+        showTmdbPersonalApiSheet(a, saved, true, onChanged);
     }
 
     private static void showTmdbPersonalApi(MobileRootShell shell, ScrollView sv, boolean saved) {
-        showTmdbPersonalApiSheet(shell.a, saved, () -> reloadPreservingScroll(shell, sv));
+        showTmdbPersonalApiSheet(shell.a, saved, false, () -> reloadPreservingScroll(shell, sv));
     }
 
     private static void showTmdbPersonalApiSheet(
-            final MainActivity a, final boolean saved, final Runnable onChanged) {
+            final MainActivity a,
+            final boolean saved,
+            final boolean showEnableToggle,
+            final Runnable onChanged) {
         final MobileTheme.Palette p = MobileTheme.of(a);
         LinearLayout box = a.vertical();
         box.setPadding(a.dp(2), a.dp(4), a.dp(2), a.dp(4));
-        box.addView(
-                mobileToggleRow(
-                        a,
-                        "tmdb-api-use",
-                        MobileIcons.IC_STAR,
-                        TINT_GREEN,
-                        "使用 TMDB 影片资料",
-                        Prefs.TMDB_ENABLED,
-                        true,
-                        onChanged));
-        a.gap(box, 10);
+        if (showEnableToggle) {
+            box.addView(
+                    mobileToggleRow(
+                            a,
+                            "tmdb-api-use",
+                            MobileIcons.IC_STAR,
+                            TINT_GREEN,
+                            "使用 TMDB 影片资料",
+                            Prefs.TMDB_ENABLED,
+                            true,
+                            onChanged));
+            a.gap(box, 10);
+        }
         final EditText input =
                 formField(
                         a,
@@ -5055,5 +5309,152 @@ final class MobileSettingsScreen {
             }
             child.delete();
         }
+    }
+
+    static void showLiveStallTimeoutPicker(final MainActivity a, final Runnable onSaved) {
+        if (a == null || a.isFinishing()) return;
+        final int currentSec =
+                LiveQualityPolicy.normalizeStallSwitchSeconds(
+                        a.mobilePrefs()
+                                .getInt(
+                                        Prefs.LIVE_STALL_SWITCH_SECONDS,
+                                        LiveQualityPolicy.DEFAULT_STALL_SWITCH_SECONDS));
+        final int[] presetVals = {0, 3, 5, 8, 10, 15, -1};
+        String customItem =
+                (currentSec > 0
+                                && currentSec != 3
+                                && currentSec != 5
+                                && currentSec != 8
+                                && currentSec != 10
+                                && currentSec != 15)
+                        ? ("自定义秒数（当前 " + currentSec + " 秒）…")
+                        : "自定义秒数…";
+        String[] labels = {
+            "关闭（仅手动换线）",
+            "3 秒 · 极速换源",
+            "5 秒 · 推荐",
+            "8 秒 · 均衡",
+            "10 秒",
+            "15 秒 · 弱网容错",
+            customItem
+        };
+        int selected = presetVals.length - 1;
+        for (int i = 0; i < presetVals.length - 1; i++) {
+            if (presetVals[i] == currentSec) {
+                selected = i;
+                break;
+            }
+        }
+        MobileBottomSheet.showPicker(
+                a,
+                "直播卡顿自动换源超时",
+                "同一频道存在多条线路时，连接或缓冲卡住超过设定时间将自动切到下一条线路",
+                labels,
+                selected,
+                idx -> {
+                    if (idx < 0 || idx >= presetVals.length) return;
+                    int chosen = presetVals[idx];
+                    if (chosen < 0) {
+                        showCustomLiveStallTimeoutSheet(a, currentSec, onSaved);
+                        return;
+                    }
+                    a.mobilePrefs()
+                            .edit()
+                            .putInt(Prefs.LIVE_STALL_SWITCH_SECONDS, chosen)
+                            .apply();
+                    a.toast(
+                            chosen <= 0
+                                    ? "已关闭直播卡顿自动换源"
+                                    : ("已设为卡顿 " + chosen + " 秒后自动换源"));
+                    if (onSaved != null) onSaved.run();
+                });
+    }
+
+    private static void showCustomLiveStallTimeoutSheet(
+            final MainActivity a, final int currentSec, final Runnable onSaved) {
+        if (a == null || a.isFinishing()) return;
+        final MobileTheme.Palette p = MobileTheme.of(a);
+        LinearLayout form = a.vertical();
+        form.setPadding(0, a.dp(4), 0, a.dp(6));
+        String initial =
+                currentSec > 0
+                        ? String.valueOf(currentSec)
+                        : String.valueOf(LiveQualityPolicy.DEFAULT_STALL_SWITCH_SECONDS);
+        final EditText input =
+                formField(
+                        a,
+                        form,
+                        "超时秒数（2–60 秒，填 0 关闭自动换源）",
+                        "例如 4 或 6",
+                        initial,
+                        false);
+        input.setInputType(InputType.TYPE_CLASS_NUMBER);
+        input.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_DONE);
+
+        final MobileBottomSheet.SheetHandle[] handleRef = {null};
+        Runnable saveAction =
+                () -> {
+                    String raw = input.getText() == null ? "" : input.getText().toString().trim();
+                    int parsed;
+                    try {
+                        parsed = Integer.parseInt(raw);
+                    } catch (NumberFormatException ignored) {
+                        MobileMotion.shakeInvalid(input);
+                        a.toast("请输入 0 或 2–60 之间的整数秒数");
+                        return;
+                    }
+                    if (parsed < 0
+                            || (parsed > 0 && parsed < LiveQualityPolicy.MIN_STALL_SWITCH_SECONDS)
+                            || parsed > LiveQualityPolicy.MAX_STALL_SWITCH_SECONDS) {
+                        MobileMotion.shakeInvalid(input);
+                        a.toast(
+                                "请输入 0（关闭）或 "
+                                        + LiveQualityPolicy.MIN_STALL_SWITCH_SECONDS
+                                        + "–"
+                                        + LiveQualityPolicy.MAX_STALL_SWITCH_SECONDS
+                                        + " 秒");
+                        return;
+                    }
+                    int normalized = LiveQualityPolicy.normalizeStallSwitchSeconds(parsed);
+                    a.mobilePrefs()
+                            .edit()
+                            .putInt(Prefs.LIVE_STALL_SWITCH_SECONDS, normalized)
+                            .apply();
+                    if (handleRef[0] != null) handleRef[0].dismiss();
+                    a.toast(
+                            normalized <= 0
+                                    ? "已关闭直播卡顿自动换源"
+                                    : ("已设为卡顿 " + normalized + " 秒后自动换源"));
+                    if (onSaved != null) onSaved.run();
+                };
+        input.setOnEditorActionListener(
+                (tv, actionId, event) -> {
+                    if (actionId == android.view.inputmethod.EditorInfo.IME_ACTION_DONE) {
+                        saveAction.run();
+                        return true;
+                    }
+                    return false;
+                });
+
+        TextView confirmBtn = a.text("保存设置", 14.5f, p.accentOnFill);
+        confirmBtn.setTypeface(null, Typeface.BOLD);
+        confirmBtn.setGravity(Gravity.CENTER);
+        confirmBtn.setPadding(a.dp(18), a.dp(12), a.dp(18), a.dp(12));
+        confirmBtn.setBackground(MobileTheme.accentPillBg(a, 999));
+        MobileMotion.bindPress(confirmBtn, 0.96f);
+        confirmBtn.setOnClickListener(v -> saveAction.run());
+        LinearLayout.LayoutParams btnLp = new LinearLayout.LayoutParams(-1, -2);
+        btnLp.topMargin = a.dp(6);
+        form.addView(confirmBtn, btnLp);
+
+        handleRef[0] =
+                MobileBottomSheet.showHandle(
+                        a,
+                        "自定义直播换源超时",
+                        "连接直播流或播放缓冲卡顿超过该时长后自动切到下一线路",
+                        null,
+                        null,
+                        form,
+                        true);
     }
 }

@@ -626,6 +626,7 @@ public final class CompatChecks {
                                         + "final class NetdiskCookieSync {\n"
                                         + "    static final String VAULT_PREF_NAME = \"marco_netdisk_vault\";\n"
                                         + "    static Map<String, String> approvedCredentials(Context c, Cms.Config cfg, Cms.Site s) { return Collections.emptyMap(); }\n"
+                                        + "    static boolean hasVaultCredential(Context c, String k) { return false; }\n"
                                         + "    static Object approvedExt(Context c, Cms.Config cfg, Cms.Site s) { return s == null ? null : s.ext; }\n"
                                         + "    static Object panFileExt(Context c, Object o, Map<String, String> a) { return o; }\n"
                                         + "    static Map<String, String> tvFolderCredentials(Context c) { return Collections.emptyMap(); }\n"
@@ -634,6 +635,7 @@ public final class CompatChecks {
                                         + "    static boolean recordObservedPluginPref(String name) { return false; }\n"
                                         + "    static boolean recordObservedPluginPrefKey(String name, String key) { return false; }\n"
                                         + "    static boolean isExcludedAppPrefName(String name) { return true; }\n"
+                                        + "    static long credentialMutationEpoch() { return 0L; }\n"
                                         + "}\n")
                                 .getBytes(StandardCharsets.UTF_8));
                 List<Path> cpEntries = new ArrayList<>();

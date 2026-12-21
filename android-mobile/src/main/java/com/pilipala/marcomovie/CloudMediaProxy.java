@@ -85,12 +85,18 @@ final class CloudMediaProxy implements Closeable {
 
     static final class RangeWindow {
         final long generation;
+        final boolean independent;
         final AtomicBoolean cancelled = new AtomicBoolean(false);
         final ConcurrentHashMap<HttpURLConnection, Boolean> activeConnections =
                 new ConcurrentHashMap<>();
 
         RangeWindow(long generation) {
+            this(generation, false);
+        }
+
+        RangeWindow(long generation, boolean independent) {
             this.generation = generation;
+            this.independent = independent;
         }
 
         void cancel() {
@@ -118,6 +124,8 @@ final class CloudMediaProxy implements Closeable {
         final LeaseMetrics metrics = new LeaseMetrics();
         final AtomicLong activeGeneration = new AtomicLong(0L);
         final AtomicReference<RangeWindow> currentWindow = new AtomicReference<>();
+        final java.util.Set<RangeWindow> independentWindows =
+                Collections.newSetFromMap(new ConcurrentHashMap<RangeWindow, Boolean>());
         final Object bufferLock = new Object();
         volatile long knownTotalSize = -1L;
         volatile String knownContentType = "application/octet-stream";
@@ -157,8 +165,31 @@ final class CloudMediaProxy implements Closeable {
                 prev.cancel();
                 metrics.cancelledWindows.incrementAndGet();
             }
+            for (RangeWindow ind : independentWindows) {
+                if (ind != null) {
+                    ind.cancel();
+                    metrics.cancelledWindows.incrementAndGet();
+                }
+            }
+            independentWindows.clear();
             synchronized (bufferLock) {
                 bufferLock.notifyAll();
+            }
+        }
+
+        RangeWindow openIndependentWindow() {
+            RangeWindow w = new RangeWindow(activeGeneration.get(), true);
+            independentWindows.add(w);
+            if (revoked) {
+                w.cancel();
+                independentWindows.remove(w);
+            }
+            return w;
+        }
+
+        void releaseIndependentWindow(RangeWindow w) {
+            if (w != null) {
+                independentWindows.remove(w);
             }
         }
 
@@ -180,7 +211,7 @@ final class CloudMediaProxy implements Closeable {
         boolean isWindowCurrent(RangeWindow window) {
             return window != null
                     && !window.cancelled.get()
-                    && activeGeneration.get() == window.generation
+                    && (window.independent || activeGeneration.get() == window.generation)
                     && isAuthorized();
         }
     }
@@ -208,27 +239,59 @@ final class CloudMediaProxy implements Closeable {
                         t.setDaemon(true);
                         return t;
                     });
-    private final ExecutorService chunkPool =
-            Executors.newCachedThreadPool(
-                    r -> {
-                        Thread t = new Thread(r, "marco-cloud-proxy-chunk");
-                        t.setDaemon(true);
-                        return t;
-                    });
+    private final ExecutorService chunkPool = createChunkPool();
+
+    private static ExecutorService createChunkPool() {
+        ThreadPoolExecutor exec =
+                new ThreadPoolExecutor(
+                        24,
+                        24,
+                        30L,
+                        TimeUnit.SECONDS,
+                        new java.util.concurrent.LinkedBlockingQueue<Runnable>(),
+                        r -> {
+                            Thread t = new Thread(r, "marco-cloud-proxy-chunk");
+                            t.setDaemon(true);
+                            return t;
+                        });
+        exec.allowCoreThreadTimeOut(true);
+        return exec;
+    }
+
     private volatile boolean closed;
 
     CloudMediaProxy() throws IOException {
-        this.server = new ServerSocket();
-        this.server.setReuseAddress(true);
-        this.server.bind(new InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0));
+        ServerSocket bound = new ServerSocket();
+        try {
+            bound.setReuseAddress(true);
+            bound.bind(new InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0));
+        } catch (Throwable bindErr) {
+            try {
+                bound.close();
+            } catch (Throwable ignored) {
+            }
+            if (bindErr instanceof IOException) throw (IOException) bindErr;
+            if (bindErr instanceof RuntimeException) throw (RuntimeException) bindErr;
+            throw new IOException("CloudMediaProxy bind failed", bindErr);
+        }
+        this.server = bound;
         Thread accept =
                 new Thread(
                         () -> {
                             while (!closed) {
+                                Socket sock = null;
                                 try {
-                                    Socket sock = server.accept();
-                                    connectionPool.execute(() -> serve(sock));
+                                    sock = server.accept();
+                                    final Socket accepted = sock;
+                                    connectionPool.execute(() -> serve(accepted));
+                                    sock = null;
                                 } catch (Throwable e) {
+                                    if (sock != null) {
+                                        try {
+                                            sock.close();
+                                        } catch (Throwable ignored) {
+                                        }
+                                    }
                                     if (!closed) {
                                         try {
                                             Thread.sleep(20);
@@ -290,6 +353,16 @@ final class CloudMediaProxy implements Closeable {
         if (lease == null) return;
         lease.revoke();
         leases.remove(lease.id);
+    }
+
+    static void releaseLeaseByIdIfRunning(String leaseId) {
+        if (leaseId == null || leaseId.trim().isEmpty()) return;
+        CloudMediaProxy inst = sharedInstance;
+        if (inst == null || inst.closed) return;
+        Lease removed = inst.leases.remove(leaseId.trim());
+        if (removed != null) {
+            removed.revoke();
+        }
     }
 
     void revokeAll() {
@@ -360,24 +433,33 @@ final class CloudMediaProxy implements Closeable {
                 reqRange = new RangeSpec(0L, -1L, false);
             }
 
+            boolean smallProbeGet =
+                    "GET".equals(method)
+                            && ((reqRange.isSuffix
+                                            && reqRange.suffixLength > 0L
+                                            && reqRange.suffixLength <= 256L * 1024L)
+                                    || (!reqRange.isSuffix
+                                            && reqRange.end >= reqRange.start
+                                            && (reqRange.end - reqRange.start + 1L)
+                                                    <= 256L * 1024L));
             RangeWindow window =
                     "GET".equals(method)
-                            ? lease.openNextWindow()
-                            : new RangeWindow(lease.activeGeneration.get());
+                            ? (smallProbeGet
+                                    ? lease.openIndependentWindow()
+                                    : lease.openNextWindow())
+                            : lease.openIndependentWindow();
 
             try {
                 handleRangeRequest(lease, window, method, reqRange, out);
             } finally {
-                if ("GET".equals(method)) {
-                    window.cancel();
+                window.cancel();
+                if (window.independent) {
+                    lease.releaseIndependentWindow(window);
                 }
             }
         } catch (Throwable err) {
             if (!closed && !(err instanceof java.net.SocketException)) {
-                AppLog.w(
-                        "CloudMediaProxy",
-                        "serve error: " + err.getClass().getSimpleName(),
-                        null);
+                AppLog.w("CloudMediaProxy", "serve error: " + err.getClass().getSimpleName(), null);
             }
         }
     }
@@ -482,7 +564,7 @@ final class CloudMediaProxy implements Closeable {
         }
 
         long contentLength = (finalEnd - start) + 1L;
-        boolean partial = reqRange.hasRangeHeader || first.statusCode == 206;
+        boolean partial = totalSize > 0 && (reqRange.hasRangeHeader || first.statusCode == 206);
         StringBuilder head = new StringBuilder();
         head.append("HTTP/1.1 ")
                 .append(partial ? "206 Partial Content" : "200 OK")
@@ -491,7 +573,7 @@ final class CloudMediaProxy implements Closeable {
                 .append("\r\nContent-Length: ")
                 .append(contentLength)
                 .append("\r\n");
-        if (partial && totalSize > 0) {
+        if (partial) {
             String cr = "bytes " + start + "-" + finalEnd + "/" + totalSize;
             head.append("Content-Range: ").append(cr).append("\r\n");
             lease.metrics.lastServedRange.set(cr);
@@ -706,6 +788,54 @@ final class CloudMediaProxy implements Closeable {
                 && effectivePort(a) == effectivePort(b);
     }
 
+    private static boolean isHttpsStandardPortSubdomain(java.net.URI uri, String dottedSuffix) {
+        if (uri == null || dottedSuffix == null) return false;
+        if (!"https".equalsIgnoreCase(uri.getScheme())) return false;
+        if (uri.getUserInfo() != null) return false;
+        int port = uri.getPort();
+        if (port != -1 && port != 443) return false;
+        String host = uri.getHost();
+        if (host == null) return false;
+        String lower = host.toLowerCase(Locale.ROOT);
+        return lower.length() > dottedSuffix.length() && lower.endsWith(dottedSuffix);
+    }
+
+    /**
+     * Allows provider-scoped session cookies to survive same-vendor HTTPS CDN redirects (e.g.
+     * {@code dl-pc-*.quark.cn} -> {@code pds-dl.quark.cn}) without leaking cookies or auth headers
+     * to third-party origins.
+     */
+    static boolean isSameVendorCloudRedirect(java.net.URI originUri, java.net.URI hopUri) {
+        return (isHttpsStandardPortSubdomain(originUri, ".quark.cn")
+                        && isHttpsStandardPortSubdomain(hopUri, ".quark.cn"))
+                || (isHttpsStandardPortSubdomain(originUri, ".uc.cn")
+                        && isHttpsStandardPortSubdomain(hopUri, ".uc.cn"));
+    }
+
+    static String filterVendorRedirectCookie(java.net.URI hopUri, String rawCookie) {
+        if (hopUri == null || rawCookie == null || rawCookie.trim().isEmpty()) return "";
+        boolean isQuark = isHttpsStandardPortSubdomain(hopUri, ".quark.cn");
+        boolean isUc = !isQuark && isHttpsStandardPortSubdomain(hopUri, ".uc.cn");
+        if (!isQuark && !isUc) return "";
+        StringBuilder out = new StringBuilder();
+        for (String pair : rawCookie.split(";")) {
+            String trimmed = pair.trim();
+            int eq = trimmed.indexOf('=');
+            if (eq <= 0) continue;
+            String name = trimmed.substring(0, eq).trim();
+            String value = trimmed.substring(eq + 1).trim();
+            if (value.isEmpty()) continue;
+            boolean allowed =
+                    "__pus".equalsIgnoreCase(name)
+                            || "__puus".equalsIgnoreCase(name)
+                            || (isUc && "__pugs".equalsIgnoreCase(name));
+            if (!allowed) continue;
+            if (out.length() > 0) out.append("; ");
+            out.append(name).append('=').append(value);
+        }
+        return out.toString();
+    }
+
     static boolean isSensitiveHeader(String name) {
         if (name == null) return false;
         String lower = name.trim().toLowerCase(Locale.ROOT);
@@ -720,6 +850,52 @@ final class CloudMediaProxy implements Closeable {
 
     private ChunkFetchResult fetchValidatedChunk(
             Lease lease, RangeWindow window, long start, long end) throws IOException {
+        IOException lastIo = null;
+        ChunkFetchResult lastResult = null;
+        for (int attempt = 0; attempt < 3; attempt++) {
+            if (!lease.isWindowCurrent(window)) return null;
+            if (attempt > 0) {
+                try {
+                    Thread.sleep(attempt == 1 ? 200L : 600L);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    return null;
+                }
+                if (!lease.isWindowCurrent(window)) return null;
+            }
+            try {
+                ChunkFetchResult res = fetchValidatedChunkOnce(lease, window, start, end);
+                if (res != null
+                        && (res.statusCode == 206
+                                || res.statusCode == 200
+                                || res.statusCode == 416
+                                || res.statusCode == 401
+                                || res.statusCode == 403
+                                || res.statusCode == 404)) {
+                    return res;
+                }
+                lastResult = res;
+                // Retry transient EOF (res == null while window is still current) or 429/5xx.
+                boolean retryable =
+                        res == null
+                                || res.statusCode == 429
+                                || res.statusCode == 500
+                                || res.statusCode == 502
+                                || res.statusCode == 503
+                                || res.statusCode == 504;
+                if (!retryable) return res;
+            } catch (IOException io) {
+                lastIo = io;
+                if (!lease.isWindowCurrent(window)) return null;
+            }
+        }
+        if (lastResult != null) return lastResult;
+        if (lastIo != null) throw lastIo;
+        return null;
+    }
+
+    private ChunkFetchResult fetchValidatedChunkOnce(
+            Lease lease, RangeWindow window, long start, long end) throws IOException {
         if (!lease.isWindowCurrent(window)) return null;
         String currentUrl = lease.upstreamUrl;
         java.net.URI originUri;
@@ -729,6 +905,7 @@ final class CloudMediaProxy implements Closeable {
             return new ChunkFetchResult(502, start, end, -1L, "", new byte[0]);
         }
         boolean crossedOrigin = false;
+        boolean leftVendorCloud = false;
         for (int redirect = 0; redirect < 6; redirect++) {
             if (!lease.isWindowCurrent(window)) return null;
             URL hopUrl = new URL(currentUrl);
@@ -745,9 +922,24 @@ final class CloudMediaProxy implements Closeable {
             if (!isSameOrigin(originUri, hopUri)) {
                 crossedOrigin = true;
             }
+            if (!isSameVendorCloudRedirect(originUri, hopUri)) {
+                leftVendorCloud = true;
+            }
             boolean allowSensitive = !crossedOrigin && isSameOrigin(originUri, hopUri);
+            boolean allowVendorCookie =
+                    !allowSensitive
+                            && !leftVendorCloud
+                            && isSameVendorCloudRedirect(originUri, hopUri);
             HttpURLConnection conn = ProxyAddress.openHttpConnection(hopUrl);
             window.activeConnections.put(conn, Boolean.TRUE);
+            if (!lease.isWindowCurrent(window)) {
+                window.activeConnections.remove(conn);
+                try {
+                    conn.disconnect();
+                } catch (Throwable ignored) {
+                }
+                return null;
+            }
             try {
                 conn.setRequestMethod("GET");
                 conn.setInstanceFollowRedirects(false);
@@ -755,7 +947,15 @@ final class CloudMediaProxy implements Closeable {
                 conn.setReadTimeout(20_000);
                 for (Map.Entry<String, String> h : lease.upstreamHeaders.entrySet()) {
                     if ("Range".equalsIgnoreCase(h.getKey())) continue;
-                    if (!allowSensitive && isSensitiveHeader(h.getKey())) continue;
+                    if (!allowSensitive && isSensitiveHeader(h.getKey())) {
+                        if (allowVendorCookie && "cookie".equalsIgnoreCase(h.getKey())) {
+                            String scoped = filterVendorRedirectCookie(hopUri, h.getValue());
+                            if (!scoped.isEmpty()) {
+                                conn.setRequestProperty(h.getKey(), scoped);
+                            }
+                        }
+                        continue;
+                    }
                     conn.setRequestProperty(h.getKey(), h.getValue());
                 }
                 conn.setRequestProperty("Range", "bytes=" + start + "-" + end);
@@ -867,7 +1067,9 @@ final class CloudMediaProxy implements Closeable {
             byte[] out = new byte[expectedBytes];
             int off = 0;
             while (off < expectedBytes) {
-                if (!lease.isWindowCurrent(window)) return null;
+                if (Thread.currentThread().isInterrupted() || !lease.isWindowCurrent(window)) {
+                    return null;
+                }
                 int n = stream.read(out, off, expectedBytes - off);
                 if (n < 0) return null;
                 off += n;

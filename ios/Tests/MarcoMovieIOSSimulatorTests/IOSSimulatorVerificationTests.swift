@@ -874,6 +874,26 @@ final class IOSSimulatorVerificationTests: XCTestCase {
         XCTAssertNotNil(playerVC.view.window, "CinemaPlayerViewController must be attached to active window")
         try await captureWindow(window, filename: "\(prefix)_07_player.png", settleSeconds: 0.55)
 
+        XCTAssertGreaterThan(
+            playerVC.progressSliderForTesting.bounds.width,
+            120.0,
+            "[\(prefix)] 07_player progressSlider must span full scrubber width (got \(playerVC.progressSliderForTesting.bounds.width))"
+        )
+        XCTAssertFalse(
+            playerVC.scrubberBaseTrackViewForTesting.isHidden,
+            "[\(prefix)] 07_player custom cinema progress track must remain visible"
+        )
+        XCTAssertGreaterThan(
+            playerVC.scrubberBaseTrackViewForTesting.bounds.width,
+            110.0,
+            "[\(prefix)] 07_player scrubberBaseTrackView must span full track width"
+        )
+        XCTAssertEqual(
+            playerVC.longPressPillForTesting.layer.borderWidth,
+            0.0,
+            "[\(prefix)] 07_player longPressPill outer host layer must never draw a rectangular border"
+        )
+
         let aiHud = playerVC.inspectAiFloatingHudForTesting()
         XCTAssertFalse(aiHud.aiButtonHidden, "[\(prefix)] 07_player floating AI button must be visible")
         XCTAssertLessThanOrEqual(
@@ -2991,6 +3011,18 @@ final class IOSSimulatorVerificationTests: XCTestCase {
         let mineVC = try XCTUnwrap(findDescendant(ofType: LibraryViewController.self, in: coordinator))
         XCTAssertEqual(mineVC.tableViewForTesting.style, .insetGrouped)
         XCTAssertEqual(mineVC.profileNicknameForTesting, "V6 真机影迷")
+        let greetingLabel = try XCTUnwrap(
+            findView(accessibilityIdentifier: "marco.mine.greeting_label", in: mineVC.view) as? UILabel,
+            "Mine profile card must render time-of-day greeting label"
+        )
+        XCTAssertEqual(greetingLabel.text, mineVC.profileGreetingForTesting)
+        XCTAssertFalse((greetingLabel.text ?? "").isEmpty)
+        for presetId in UserProfile.presetAvatarIds {
+            XCTAssertNotNil(
+                UIImage(named: presetId),
+                "Built-in Android-parity Punk Monster avatar asset \(presetId) must be compiled into Assets.xcassets"
+            )
+        }
         try await captureWindow(window, filename: "\(prefix)_19_v6_mine_center.png", settleSeconds: 0.3)
 
         // 6. Settings 5 Clean Groups
@@ -6323,6 +6355,112 @@ final class IOSSimulatorVerificationTests: XCTestCase {
             "Duo Inner Landscape -> Inner Portrait must preserve exact same UITabBarController instance"
         )
 
+        // 4c-ii. Duo Inner Portrait + Dynamic Pill (`灵动丸` mode):
+        // Editorial Top Bar (`发现 · 直播 · 我的` + Brand Logo) MUST align to status Row-1 (`centerY == 48pt`, trailing avoidance >= 148pt)
+        // with ZERO ghost `电视直播` title overlap on Live and ZERO double safe-area top gap on Library.
+        duoCoordinator.setBottomDockStyleOverrideForTesting(.dynamicPill)
+        UIView.performWithoutAnimation {
+            window.setNeedsLayout()
+            window.layoutIfNeeded()
+        }
+        await settle(seconds: 0.25)
+        do {
+            let duoEditorialBar = try XCTUnwrap(
+                duoCoordinator.editorialTopBarViewForTesting,
+                "Duo Inner Portrait Dynamic Pill must mount MarcoEditorialTopBarView"
+            )
+            XCTAssertFalse(duoEditorialBar.isHidden, "Duo Inner Portrait Editorial Top Bar must be visible in Dynamic Pill mode")
+            XCTAssertTrue(
+                duoEditorialBar.isDuoHeaderLayoutActiveForTesting,
+                "Duo Inner Portrait Editorial Top Bar must activate status-row Duo header layout"
+            )
+            let firstTabBtn = try XCTUnwrap(duoEditorialBar.tabButtonsForTesting.first)
+            let firstTabFrame = firstTabBtn.convert(firstTabBtn.bounds, to: window)
+            let brandFrame = duoEditorialBar.brandHubContainerForTesting.convert(
+                duoEditorialBar.brandHubContainerForTesting.bounds,
+                to: window
+            )
+            XCTAssertEqual(
+                firstTabFrame.midY,
+                48.0,
+                accuracy: 2.5,
+                "Duo Inner Portrait Editorial Top Bar tabs must align vertically with Row-1 clock/Wi-Fi cluster (48pt, got \(firstTabFrame.midY))"
+            )
+            XCTAssertEqual(
+                brandFrame.midY,
+                48.0,
+                accuracy: 2.5,
+                "Duo Inner Portrait Editorial Top Bar logo must align vertically with Row-1 clock/Wi-Fi cluster (48pt, got \(brandFrame.midY))"
+            )
+            XCTAssertLessThanOrEqual(
+                brandFrame.maxX,
+                window.bounds.width - 147.0,
+                "Duo Inner Portrait Editorial Top Bar logo (\(brandFrame.maxX)) must clear right 148pt clock/Wi-Fi/battery ring cluster"
+            )
+
+            // Switch to Live tab in Duo Inner Portrait + Dynamic Pill: inline "电视直播" header MUST stay hidden and search bar must sit below Row-1
+            duoCoordinator.selectSection(.live)
+            UIView.performWithoutAnimation {
+                window.setNeedsLayout()
+                window.layoutIfNeeded()
+            }
+            await settle(seconds: 0.20)
+            let duoLiveVC = try XCTUnwrap(
+                findDescendant(ofType: LiveTvViewController.self, in: duoCoordinator),
+                "Expected LiveTvViewController in Duo Inner Portrait"
+            )
+            duoLiveVC.view.setNeedsLayout()
+            duoLiveVC.view.layoutIfNeeded()
+            XCTAssertTrue(
+                duoLiveVC.isInlineHeaderHiddenForTesting,
+                "Duo Inner Portrait Live tab in Dynamic Pill mode must hide inline '电视直播' header so it never collides with Editorial Top Bar"
+            )
+            let searchFrame = duoLiveVC.inlineSearchBarForTesting.convert(
+                duoLiveVC.inlineSearchBarForTesting.bounds,
+                to: window
+            )
+            XCTAssertGreaterThanOrEqual(
+                searchFrame.minY,
+                74.0,
+                "Duo Inner Portrait Live search bar (\(searchFrame.minY)) must sit cleanly below Row-1 Editorial Top Bar"
+            )
+            XCTAssertLessThanOrEqual(
+                searchFrame.minY,
+                110.0,
+                "Duo Inner Portrait Live search bar (\(searchFrame.minY)) must not suffer double safe-area top inset"
+            )
+
+            // Switch to Library tab in Duo Inner Portrait + Dynamic Pill: verify effective safeAreaInsets.top is single-counted (~78pt, never >= 130pt)
+            duoCoordinator.selectSection(.library)
+            UIView.performWithoutAnimation {
+                window.setNeedsLayout()
+                window.layoutIfNeeded()
+            }
+            await settle(seconds: 0.20)
+            if let duoLibVC = findDescendant(ofType: LibraryViewController.self, in: duoCoordinator) {
+                duoLibVC.view.setNeedsLayout()
+                duoLibVC.view.layoutIfNeeded()
+                XCTAssertGreaterThanOrEqual(
+                    duoLibVC.view.safeAreaInsets.top,
+                    74.0,
+                    "Duo Inner Portrait Library safeAreaInsets.top must clear Row-1 Editorial Top Bar"
+                )
+                XCTAssertLessThanOrEqual(
+                    duoLibVC.view.safeAreaInsets.top,
+                    104.0,
+                    "Duo Inner Portrait Library safeAreaInsets.top (\(duoLibVC.view.safeAreaInsets.top)) must NEVER double-count hardware + additional top inset"
+                )
+            }
+        }
+        // Restore Home + default bottom dock style before proceeding to 4d (Duo Book)
+        duoCoordinator.selectSection(.home)
+        duoCoordinator.setBottomDockStyleOverrideForTesting(nil)
+        UIView.performWithoutAnimation {
+            window.setNeedsLayout()
+            window.layoutIfNeeded()
+        }
+        await settle(seconds: 0.15)
+
         // 4d. Duo Book Folded (820 × 678) — V22 Left Hero + 40pt vertical crease + Right scrollable list + Retained right 84pt vertical dock
         NSLog("[SIM16] 4d-duoBook")
         MarcoFormFactorPostureCoordinator.shared.setSimulatedOverride(.duoBookFolded)
@@ -7445,5 +7583,467 @@ final class IOSSimulatorVerificationTests: XCTestCase {
             "Textless key-art cache keys must strictly isolate anime, motion-comic, and standard entries"
         )
     }
+
+    func testSim20_DynamicPillLiquidGlassDock() async throws {
+        let env = simEnvironment()
+        guard !env.isPad else { return }
+
+        let scene = try activeWindowScene()
+        let window = activeSimulatorWindow(in: scene)
+        let originalRoot = window.rootViewController
+        let coordinator = RootNavigationCoordinator()
+        _ = await mountInWindow(
+            coordinator,
+            window: window,
+            scene: scene,
+            isPad: false,
+            wantLandscape: env.wantLandscape
+        )
+        defer {
+            coordinator.setBottomDockStyleOverrideForTesting(nil)
+            window.overrideUserInterfaceStyle = .unspecified
+            window.rootViewController = originalRoot
+        }
+
+        coordinator.setBottomDockStyleOverrideForTesting(.dynamicPill)
+        window.setNeedsLayout()
+        window.layoutIfNeeded()
+        await settle(seconds: 0.35)
+
+        let pill = try XCTUnwrap(
+            coordinator.dynamicPillDockViewForTesting,
+            "RootNavigationCoordinator must mount MarcoDynamicPillDockView"
+        )
+        let classicDock = try XCTUnwrap(
+            coordinator.floatingDockViewForTesting,
+            "RootNavigationCoordinator must retain MarcoFloatingDockView for classic mode"
+        )
+
+        XCTAssertFalse(pill.isHidden, "Dynamic Pill must be visible when .dynamicPill style is active")
+        XCTAssertGreaterThan(pill.alpha, 0.9, "Dynamic Pill alpha must be visible on iPhone Home")
+        XCTAssertTrue(pill.isUserInteractionEnabled, "Dynamic Pill must accept user interaction")
+        XCTAssertTrue(classicDock.isHidden || classicDock.alpha < 0.05, "Classic Dock must stay hidden when Dynamic Pill is active")
+
+        // Verify Android-aligned Persistent Editorial Top Bar mounts with `发现 · 直播 · 我的` + borderless Brand Wordmark
+        let editorialTopBar = try XCTUnwrap(
+            coordinator.editorialTopBarViewForTesting,
+            "RootNavigationCoordinator must mount MarcoEditorialTopBarView for Dynamic Pill mode"
+        )
+        XCTAssertFalse(editorialTopBar.isHidden, "Editorial Top Bar must be visible in Dynamic Pill mode on Home")
+        XCTAssertGreaterThan(editorialTopBar.alpha, 0.9)
+        XCTAssertEqual(editorialTopBar.tabButtonsForTesting.count, 3, "Editorial Top Bar must render 发现 · 直播 · 我的 tabs")
+        XCTAssertTrue(editorialTopBar.usesBorderlessBrandWordmarkForTesting, "Editorial Top Bar on Home must render borderless official Brand Wordmark")
+
+        // Verify >= 44pt HIG hit targets & accurate hitTest routing
+        for button in [
+            pill.deckActionButtonForTesting,
+            pill.searchActionButtonForTesting,
+            pill.settingsActionButtonForTesting,
+        ] {
+            XCTAssertGreaterThanOrEqual(button.bounds.width, 44.0, "Dynamic Pill control width must be >= 44pt")
+            XCTAssertGreaterThanOrEqual(button.bounds.height, 44.0, "Dynamic Pill control height must be >= 44pt")
+            let centerInPill = button.convert(CGPoint(x: button.bounds.midX, y: button.bounds.midY), to: pill)
+            XCTAssertTrue(pill.hitTest(centerInPill, with: nil) === button, "Dynamic Pill hitTest must route directly to \(button.accessibilityIdentifier ?? "button")")
+        }
+
+        // Capture Dark Mode Home with Brand Tactile Dynamic Pill & Editorial Top Bar
+        window.overrideUserInterfaceStyle = .dark
+        window.setNeedsLayout()
+        window.layoutIfNeeded()
+        _ = try await captureWindow(window, filename: "\(env.prefix)_25_dynamic_pill_dark.png", settleSeconds: 0.35)
+
+        // Verify multi-button long-press settings popup menu is mounted (including inline dock toggle)
+        XCTAssertNotNil(
+            pill.settingsActionButtonForTesting.menu,
+            "Dynamic Pill settings button must expose multi-button long-press UIMenu"
+        )
+        XCTAssertFalse(
+            pill.settingsActionButtonForTesting.showsMenuAsPrimaryAction,
+            "Tap on settings must open Settings directly while long-press shows multi-button menu"
+        )
+
+        // Verify upward curved tactile card fan showcase opens cleanly with the OTHER 5 cards (excluding held bottom card)
+        pill.presentArcFanForTesting(animated: false)
+        XCTAssertTrue(pill.isArcFanPresentedForTesting, "Long-press upward card fan overlay must present")
+        XCTAssertEqual(
+            pill.arcFanItemCountForTesting,
+            DynamicPillCardKind.allCases.count - 1,
+            "Upward card fan must show only the other 5 cards and never duplicate the currently held bottom card"
+        )
+        XCTAssertFalse(
+            pill.arcFanPresentedKindsForTesting.contains(pill.frontCard),
+            "Upward card fan must exclude the currently held front card"
+        )
+        XCTAssertEqual(
+            pill.arcFanCardSizeForTesting.width,
+            pill.deckCardSizeForTesting.width,
+            accuracy: 2.0,
+            "Upward fanned cards must match the Dynamic Pill card control width 1:1"
+        )
+        XCTAssertEqual(
+            pill.arcFanCardSizeForTesting.height,
+            pill.deckCardSizeForTesting.height,
+            accuracy: 2.0,
+            "Upward fanned cards must match the Dynamic Pill card control height 1:1"
+        )
+        _ = try await captureWindow(window, filename: "\(env.prefix)_25b_dynamic_pill_arc_fan.png", settleSeconds: 0.25)
+        pill.dismissArcFanForTesting(animated: false)
+        XCTAssertFalse(pill.isArcFanPresentedForTesting, "Upward card fan overlay must dismiss cleanly")
+
+        // Verify scroll-down hides Dynamic Pill into a subtle bottom-edge blur mist + borderless floating official Brand Wordmark,
+        // and scroll-stop blooms upward smoothly back into the full Dynamic Pill
+        let fullWidth = pill.outerCapsuleViewForTesting.bounds.width
+        pill.setScrollMinimized(true, animated: false)
+        window.layoutIfNeeded()
+        XCTAssertTrue(pill.isScrollMinimized)
+        XCTAssertLessThan(pill.outerCapsuleViewForTesting.bounds.width, fullWidth - 40.0, "Scrolled shell footprint must contract toward floating logo anchor")
+        XCTAssertLessThan(pill.outerCapsuleViewForTesting.alpha, 0.05, "Outer Dynamic Pill capsule must fade out into bottom mist while scrolling")
+        XCTAssertFalse(pill.bottomMistBlurViewForTesting.isHidden, "Bottom-edge blur mist band must appear while scrolling")
+        XCTAssertGreaterThan(pill.bottomMistBlurViewForTesting.alpha, 0.8)
+        XCTAssertFalse(pill.slimBrandButtonForTesting.isHidden, "Borderless official Brand Wordmark must float over bottom mist while scrolling")
+        XCTAssertGreaterThan(pill.slimBrandButtonForTesting.alpha, 0.9)
+        _ = try await captureWindow(window, filename: "\(env.prefix)_25c_dynamic_pill_bottom_mist.png", settleSeconds: 0.20)
+        pill.setScrollMinimized(false, animated: false)
+        window.layoutIfNeeded()
+        XCTAssertFalse(pill.isScrollMinimized)
+        XCTAssertGreaterThan(pill.outerCapsuleViewForTesting.alpha, 0.95)
+        XCTAssertTrue(pill.bottomMistBlurViewForTesting.isHidden, "Bottom mist band must hide when full Dynamic Pill expands")
+        XCTAssertEqual(pill.outerCapsuleViewForTesting.bounds.width, fullWidth, accuracy: 2.0)
+
+        // Verify full 6-card cyclic advance + playback-return Resume activation + Light Mode adaptive vs ceramic captures
+        XCTAssertEqual(pill.frontCard, .brand)
+        for expected in [DynamicPillCardKind.resume, .source, .live, .cloud, .favorites, .brand] {
+            pill.advanceCardForTesting(animated: false)
+            XCTAssertEqual(pill.frontCard, expected)
+        }
+        pill.setHasWatchHistory(true)
+        pill.updateCard(
+            .resume,
+            content: MarcoDynamicPillCardContent(
+                title: "沙丘2",
+                subtitle: "正片 · 18:42 / 2:46:00",
+                badge: "续播",
+                progress: 0.34
+            )
+        )
+        pill.markPlaybackReturned(animated: false)
+        XCTAssertEqual(pill.frontCard, .resume, "Playback return with watch history must activate .resume card")
+
+        window.overrideUserInterfaceStyle = .light
+        pill.setOverDarkBackdrop(true, tintColor: UIColor(red: 0.22, green: 0.16, blue: 0.11, alpha: 1.0), animated: false)
+        window.setNeedsLayout()
+        window.layoutIfNeeded()
+        XCTAssertTrue(pill.effectiveDarkAppearanceForTesting, "Light Mode over dark immersive Hero must adapt Dynamic Pill to harmonized smoked dark palette")
+        _ = try await captureWindow(window, filename: "\(env.prefix)_26_dynamic_pill_resume_light.png", settleSeconds: 0.30)
+
+        // Switch to a real Light-canvas tab (.live) so Home Hero async callbacks cannot race the Light Ceramic check
+        coordinator.selectSection(.live)
+        window.setNeedsLayout()
+        window.layoutIfNeeded()
+        await settle(seconds: 0.20)
+        XCTAssertFalse(pill.effectiveDarkAppearanceForTesting, "Light Mode on Light-canvas tabs must render crisp Light Ceramic pill with high-contrast icons")
+        _ = try await captureWindow(window, filename: "\(env.prefix)_26b_dynamic_pill_light_ceramic.png", settleSeconds: 0.25)
+        coordinator.selectSection(.home)
+        window.setNeedsLayout()
+        window.layoutIfNeeded()
+
+        // Verify toggling back to Classic 4-Dock cleanly hides Editorial Top Bar and restores Classic Dock
+        coordinator.setBottomDockStyleOverrideForTesting(.classicDock)
+        window.setNeedsLayout()
+        window.layoutIfNeeded()
+        XCTAssertTrue(editorialTopBar.isHidden || editorialTopBar.alpha < 0.05, "Editorial Top Bar must hide in Classic 4-Dock mode")
+        XCTAssertFalse(classicDock.isHidden, "Classic 4-Dock must reappear when switched back")
+
+        // Verify AppearanceSettingsViewController exposes the bottom dock style selector cleanly
+        let appearanceVC = AppearanceSettingsViewController(store: AppStateStore.shared)
+        appearanceVC.loadViewIfNeeded()
+        appearanceVC.tableView.frame = CGRect(x: 0, y: 0, width: 390, height: 844)
+        appearanceVC.tableView.reloadData()
+        let dockRow = appearanceVC.tableView(appearanceVC.tableView, cellForRowAt: IndexPath(row: 5, section: 1))
+        XCTAssertEqual(dockRow.accessibilityIdentifier, "marco.settings.appearance.bottom_dock_style")
+    }
+
+    func testSim22_FloatingSearchSourceGroupsAndOnlineSubtitles() async throws {
+        let env = simEnvironment()
+        guard !env.isPad else { return }
+
+        let scene = try activeWindowScene()
+        let window = activeSimulatorWindow(in: scene)
+        let originalRoot = window.rootViewController
+        let coordinator = RootNavigationCoordinator()
+        _ = await mountInWindow(
+            coordinator,
+            window: window,
+            scene: scene,
+            isPad: false,
+            wantLandscape: env.wantLandscape
+        )
+        defer {
+            window.rootViewController = originalRoot
+        }
+
+        // 1. Single-tap search presents floating search overlay with grab handle and expands cleanly to SearchViewController
+        coordinator.presentFloatingSearchForTesting(initialQuery: "沙丘", animated: false)
+        await settle(seconds: 0.20)
+        XCTAssertTrue(coordinator.isFloatingSearchPresentedForTesting, "Floating search overlay must be presented")
+        let overlay = try XCTUnwrap(coordinator.floatingSearchOverlayForTesting)
+        XCTAssertEqual(overlay.inputTextFieldForTesting.text, "沙丘")
+        XCTAssertEqual(overlay.grabHandleViewForTesting.accessibilityIdentifier, "marco.floating_search.grab_handle")
+
+        overlay.triggerExpandToFullSearchForTesting()
+        await settle(seconds: 0.35)
+        XCTAssertFalse(coordinator.isFloatingSearchPresentedForTesting, "Floating search overlay must dismiss on expansion")
+        let searchVC = try XCTUnwrap(
+            findDescendant(ofType: SearchViewController.self, in: coordinator),
+            "Expanding floating search overlay must push full SearchViewController"
+        )
+        searchVC.applySearchScope(.adHoc(siteKeys: [SimulatorDemoFixtures.demoSite.key]), triggerSearchIfQueryPresent: false)
+        XCTAssertEqual(
+            searchVC.activeSourceScopeForTesting,
+            .adHoc(siteKeys: [SimulatorDemoFixtures.demoSite.key]),
+            "SearchViewController must support one-time ad-hoc single/multi source scope"
+        )
+
+        // 2. DanmuSettingsViewController exposes the Online Subtitle API Configuration section
+        let danmuSettingsVC = DanmuSettingsViewController(store: AppStateStore.shared)
+        danmuSettingsVC.loadViewIfNeeded()
+        danmuSettingsVC.tableView.frame = CGRect(x: 0, y: 0, width: 390, height: 844)
+        danmuSettingsVC.tableView.reloadData()
+        XCTAssertEqual(danmuSettingsVC.numberOfSections(in: danmuSettingsVC.tableView), 6)
+        let apiRow = danmuSettingsVC.tableView(danmuSettingsVC.tableView, cellForRowAt: IndexPath(row: 0, section: 4))
+        XCTAssertEqual(apiRow.accessibilityIdentifier, "marco.settings.danmu.online_subtitle_api")
+
+        // 3. OnlineSubtitleApiConfigViewController & OnlineSubtitleSearchSheetViewController load cleanly without AutoLayout errors
+        let apiConfigVC = OnlineSubtitleApiConfigViewController(store: AppStateStore.shared, isPrivateSpace: false)
+        apiConfigVC.loadViewIfNeeded()
+        apiConfigVC.tableView.frame = CGRect(x: 0, y: 0, width: 390, height: 844)
+        apiConfigVC.tableView.reloadData()
+        XCTAssertEqual(apiConfigVC.numberOfSections(in: apiConfigVC.tableView), 4)
+
+        let subtitleSheet = OnlineSubtitleSearchSheetViewController(
+            store: AppStateStore.shared,
+            rawTitle: "Inception (2010)",
+            year: "2010",
+            isPrivateSpace: false
+        ) { _ in }
+        subtitleSheet.loadViewIfNeeded()
+        subtitleSheet.view.frame = CGRect(x: 0, y: 0, width: 390, height: 640)
+        subtitleSheet.view.layoutIfNeeded()
+        XCTAssertEqual(subtitleSheet.view.accessibilityIdentifier, "marco.online_subtitle.sheet")
+        XCTAssertEqual(subtitleSheet.navigationItem.rightBarButtonItem?.accessibilityIdentifier, "marco.online_subtitle.api_config_button")
+    }
+
+    func testSim23_LandscapeCardPrefersAuthenticHorizontalArtworkOverPortraitPoster() async throws {
+        func makeSyntheticImage(color: UIColor, size: CGSize) -> UIImage {
+            let fmt = UIGraphicsImageRendererFormat.default()
+            fmt.scale = 1.0
+            fmt.opaque = true
+            return UIGraphicsImageRenderer(size: size, format: fmt).image { ctx in
+                color.setFill()
+                ctx.fill(CGRect(origin: .zero, size: size))
+            }
+        }
+
+        AppStateStore.shared.isSimulatorDemoMode = true
+
+        let portraitImg = makeSyntheticImage(color: .systemOrange, size: CGSize(width: 240, height: 360))
+        let squareImg = makeSyntheticImage(color: .systemTeal, size: CGSize(width: 500, height: 500))
+        let tinyWideImg = makeSyntheticImage(color: .systemGray, size: CGSize(width: 480, height: 270))
+        let landscapeImg = makeSyntheticImage(color: .systemBlue, size: CGSize(width: 960, height: 540))
+
+        XCTAssertFalse(PosterImageLoader.isLandscapeCardImage(portraitImg))
+        XCTAssertFalse(PosterImageLoader.isLandscapeCardImage(squareImg))
+        XCTAssertTrue(PosterImageLoader.isLandscapeCardImage(landscapeImg))
+
+        XCTAssertFalse(PosterImageLoader.isAcceptableLandscapeCardImage(portraitImg))
+        XCTAssertFalse(PosterImageLoader.isAcceptableLandscapeCardImage(tinyWideImg))
+        XCTAssertTrue(PosterImageLoader.isAcceptableLandscapeCardImage(landscapeImg))
+        XCTAssertTrue(PosterImageLoader.isAcceptableLandscapeCardDimensions(width: 640, height: 360))
+        XCTAssertFalse(PosterImageLoader.isAcceptableLandscapeCardDimensions(width: 639, height: 360))
+        XCTAssertFalse(PosterImageLoader.isAcceptableLandscapeCardDimensions(width: 720, height: 720))
+
+        XCTAssertFalse(
+            PosterImageLoader.isLikelyDirectLandscapeOrLocalUrl(
+                "https://img3.doubanio.com/view/photo/l_ratio_poster/public/p2910000001.jpg"
+            )
+        )
+        XCTAssertTrue(
+            PosterImageLoader.isLikelyDirectLandscapeOrLocalUrl(
+                "https://emby.marco.test/Items/42/Images/Backdrop/0"
+            )
+        )
+        XCTAssertTrue(
+            PosterImageLoader.isLikelyDirectLandscapeOrLocalUrl(
+                "https://vcover.marco.test/vcover_hz_pic/0/sample.jpg"
+            )
+        )
+
+        XCTAssertEqual(
+            PosterImageLoader.extractDoubanSubjectId(fromVideoId: "curated:weekly_trending:36123456"),
+            "36123456"
+        )
+        XCTAssertNil(PosterImageLoader.extractDoubanSubjectId(fromVideoId: "curated:tmdb:550"))
+        XCTAssertNil(PosterImageLoader.extractDoubanSubjectId(fromVideoId: "curated:bili:28228367"))
+
+        let uniqueTitle = "光影横版回归片_\(UUID().uuidString.prefix(6))"
+        let portraitUrl = "https://img3.doubanio.com/view/photo/l_ratio_poster/public/p_\(UUID().uuidString).jpg"
+        PosterImageLoader.shared.storeMemoryImageForTesting(
+            portraitImg,
+            urlString: portraitUrl,
+            isPrivate: false,
+            preferHighRes: false,
+            maxPixelDimension: 780
+        )
+
+        let cardModel = PosterCardModel(
+            id: "radar|curated:weekly_trending:36123456",
+            title: uniqueTitle,
+            subtitle: "2024 · 悬疑",
+            badge: "★ 8.5",
+            posterURL: portraitUrl,
+            isPrivate: false,
+            year: "2024",
+            videoId: "curated:weekly_trending:36123456"
+        )
+
+        // 1. Before landscape artwork resolves, cached portrait renders immediately with hasLoadedLandscapeArtwork == false
+        let cell = LandscapeCardCell(frame: CGRect(x: 0, y: 0, width: 256, height: 184))
+        cell.layoutIfNeeded()
+        cell.configure(with: cardModel, showPlayGlyph: false)
+        XCTAssertTrue(cell.hasLoadedRealArtworkForTesting)
+        XCTAssertFalse(cell.hasLoadedLandscapeArtworkForTesting)
+        XCTAssertTrue(cell.displayedPosterImageForTesting === portraitImg)
+
+        // 2. Once landscape artwork mirrors into cache, reloadArtworkIfNeeded upgrades the card immediately
+        PosterImageLoader.shared.mirrorScrapedLandscapeArtwork(
+            landscapeImg,
+            resolvedUrl: "https://image.tmdb.org/t/p/w1280/sim23_landscape.jpg",
+            title: uniqueTitle,
+            year: "2024",
+            isPrivate: false
+        )
+        XCTAssertTrue(
+            PosterImageLoader.shared.cachedLandscapeCardArtwork(
+                urlString: portraitUrl,
+                isPrivate: false,
+                title: uniqueTitle,
+                year: "2024"
+            ) === landscapeImg,
+            "cachedLandscapeCardArtwork must prefer mirrored 16:9 landscape artwork over vertical posterURL"
+        )
+        XCTAssertNil(
+            PosterImageLoader.shared.cachedLandscapeCardArtwork(
+                urlString: portraitUrl,
+                isPrivate: true,
+                title: uniqueTitle,
+                year: "2024"
+            ),
+            "Privacy Space cards must never read public mirrored landscape caches"
+        )
+
+        cell.reloadArtworkIfNeeded()
+        XCTAssertTrue(cell.hasLoadedLandscapeArtworkForTesting)
+        XCTAssertTrue(
+            cell.displayedPosterImageForTesting === landscapeImg,
+            "LandscapeCardCell.reloadArtworkIfNeeded must upgrade temporary portrait fallback to verified 16:9 artwork"
+        )
+
+        // 3. A newly configured LandscapeCardCell hits the verified landscape image in 0ms instead of cropping portraitUrl
+        let freshCell = LandscapeCardCell(frame: CGRect(x: 0, y: 0, width: 256, height: 184))
+        freshCell.layoutIfNeeded()
+        freshCell.configure(with: cardModel, showPlayGlyph: true)
+        XCTAssertTrue(freshCell.hasLoadedRealArtworkForTesting)
+        XCTAssertTrue(freshCell.hasLoadedLandscapeArtworkForTesting)
+        XCTAssertTrue(
+            freshCell.displayedPosterImageForTesting === landscapeImg,
+            "Fresh LandscapeCardCell must display verified 16:9 landscape artwork synchronously over cached vertical poster"
+        )
+    }
+
+    @MainActor
+    func testSim24_AlwaysClockZeroRootRelayoutAndConfigCenterLazyPush() async throws {
+        // 1. Pushing ConfigCenterViewController from NetdiskAccountsSettingsViewController must NOT eagerly build
+        //    collapsed UITextView detail bodies (0 built detail cards on default open, 11 brand squircles intact).
+        let scene = try activeWindowScene()
+        let window = activeSimulatorWindow(in: scene)
+        let originalRoot = window.rootViewController
+        let origDemo = AppStateStore.shared.isSimulatorDemoMode
+        AppStateStore.shared.isSimulatorDemoMode = true
+        defer {
+            AppStateStore.shared.isSimulatorDemoMode = origDemo
+            if let originalRoot = originalRoot {
+                window.rootViewController = originalRoot
+                window.makeKeyAndVisible()
+            }
+        }
+        let netdiskSettings = NetdiskAccountsSettingsViewController(store: AppStateStore.shared)
+        let nav = UINavigationController(rootViewController: netdiskSettings)
+        _ = await mountInWindow(nav, window: window, scene: scene, isPad: false, wantLandscape: false)
+        await settle(seconds: 0.25)
+
+        let cfgVC = ConfigCenterViewController(store: AppStateStore.shared)
+        nav.pushViewController(cfgVC, animated: false)
+        cfgVC.view.layoutIfNeeded()
+        XCTAssertEqual(
+            cfgVC.builtDetailCardCountForTesting,
+            0,
+            "Collapsed netdisk cards must lazily defer UITextView detail construction on initial Config Center push"
+        )
+        let squircles = findAllSubviews(ofType: MarcoGradientSquircleView.self, in: cfgVC.view)
+        XCTAssertGreaterThanOrEqual(squircles.count, 11)
+
+        let filteredVC = ConfigCenterViewController(store: AppStateStore.shared, initialDriveFilter: .quark)
+        filteredVC.loadViewIfNeeded()
+        XCTAssertEqual(
+            filteredVC.builtDetailCardCountForTesting,
+            1,
+            "Opening Config Center focused on one drive must build only that expanded card's detail body"
+        )
+
+        // 2. CinemaPlayerViewController always-visible top-right progress & clock overlay must NEVER trigger
+        //    root viewDidLayoutSubviews() during steady-state 1Hz playback ticks when HUD is hidden.
+        let origAlwaysClock = AppStateStore.shared.storage.preferences().playerAlwaysShowClock
+        AppStateStore.shared.storage.updatePreferences { $0.playerAlwaysShowClock = true }
+        defer {
+            AppStateStore.shared.storage.updatePreferences { $0.playerAlwaysShowClock = origAlwaysClock }
+        }
+
+        let vodCtx = CinemaPlayerLaunchContext(
+            video: CmsVideo(
+                id: "sim24_clock_perf",
+                title: "时钟防卡顿回归测试",
+                lines: [CmsLine(id: "l1", name: "测试线路", episodes: [CmsEpisode(name: "第1集", url: "https://media.marco.test/demo.m3u8")])]
+            ),
+            isLive: false,
+            demoPreviewMode: true
+        )
+        let player = CinemaPlayerViewController(
+            context: vodCtx,
+            cmsClient: AppStateStore.shared.cmsClient,
+            storage: AppStateStore.shared.storage,
+            danmuService: AppStateStore.shared.danmuService,
+            castService: AppStateStore.shared.castService
+        )
+        _ = await mountInWindow(player, window: window, scene: scene, isPad: false, wantLandscape: true)
+        player.setHudVisibleForTesting(false)
+        player.simulatePlaybackPositionTickForTesting(positionMs: 120_000, durationMs: 2_700_000)
+        player.view.layoutIfNeeded()
+
+        let baselineLayoutCount = player.viewDidLayoutCountForTesting
+        for sec in 121...135 {
+            player.simulatePlaybackPositionTickForTesting(positionMs: Int64(sec) * 1000, durationMs: 2_700_000)
+            player.view.layoutIfNeeded()
+        }
+        XCTAssertEqual(
+            player.viewDidLayoutCountForTesting,
+            baselineLayoutCount,
+            "Steady-state 1Hz always-clock ticks must trigger ZERO CinemaPlayerViewController.viewDidLayoutSubviews() passes"
+        )
+        XCTAssertTrue(
+            player.alwaysClockDisplayTextForTesting.contains("02:15 / 45:00"),
+            "Always-clock overlay must still display up-to-date playback timecode, got \(player.alwaysClockDisplayTextForTesting)"
+        )
+    }
 }
 #endif
+

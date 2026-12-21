@@ -137,6 +137,8 @@ public final class SplitMiniPlayerViewController: UIViewController,
     private var isEscalatingSilently: Bool = false
     private var hasTriedAvPlayerForCurrentLoad: Bool = false
     private var hasTriedMpvForCurrentLoad: Bool = false
+    private var hasRetriedNetdiskTranscodeForCurrentLoad: Bool = false
+    private var hasSeenUnknownFormatForCurrentLoad: Bool = false
     private var hasPlaybackErroredForCurrentLoad: Bool = false
     private var isShowingPlaybackErrorOverlay: Bool = false
     private var lastPlaybackErrorMessage: String = ""
@@ -2555,7 +2557,7 @@ public final class SplitMiniPlayerViewController: UIViewController,
         favoriteButton.accessibilityIdentifier = "marco.stage2.favorite_button"
         favoriteButton.addTarget(self, action: #selector(handleToggleFavorite), for: .touchUpInside)
 
-        let rightActions = UIStackView(arrangedSubviews: [downloadButton, favoriteButton])
+        let rightActions = UIStackView(arrangedSubviews: [favoriteButton])
         rightActions.translatesAutoresizingMaskIntoConstraints = false
         rightActions.axis = .horizontal
         rightActions.spacing = 8
@@ -2591,13 +2593,23 @@ public final class SplitMiniPlayerViewController: UIViewController,
         let hintTap = UITapGestureRecognizer(target: self, action: #selector(toggleSynopsisExpansion))
         synopsisToggleHintLabel.addGestureRecognizer(hintTap)
 
-        let headerOuterStack = UIStackView(arrangedSubviews: [headerRow, synopsisLabel, synopsisToggleHintLabel])
+        let lowerActionsSpacer = UIView()
+        lowerActionsSpacer.translatesAutoresizingMaskIntoConstraints = false
+        lowerActionsSpacer.heightAnchor.constraint(equalToConstant: 1).isActive = true
+        let lowerActionsRow = UIStackView(arrangedSubviews: [downloadButton, lowerActionsSpacer])
+        lowerActionsRow.translatesAutoresizingMaskIntoConstraints = false
+        lowerActionsRow.axis = .horizontal
+        lowerActionsRow.alignment = .center
+        lowerActionsRow.spacing = 8
+
+        let headerOuterStack = UIStackView(arrangedSubviews: [headerRow, synopsisLabel, synopsisToggleHintLabel, lowerActionsRow])
         headerOuterStack.translatesAutoresizingMaskIntoConstraints = false
         headerOuterStack.axis = .vertical
         headerOuterStack.alignment = .fill
         headerOuterStack.spacing = 4
         headerOuterStack.setCustomSpacing(8, after: headerRow)
         headerOuterStack.setCustomSpacing(2, after: synopsisLabel)
+        headerOuterStack.setCustomSpacing(8, after: synopsisToggleHintLabel)
         compactHeaderSection.addSubview(headerOuterStack)
 
         let headerLeading = headerOuterStack.leadingAnchor.constraint(
@@ -2718,20 +2730,36 @@ public final class SplitMiniPlayerViewController: UIViewController,
         episodesCountLabel.font = MarcoTypography.caption
         episodesCountLabel.textColor = MarcoColors.tertiaryText
 
-        sortOrderButton.titleLabel?.font = MarcoTypography.caption
+        sortOrderButton.titleLabel?.font = UIFont.systemFont(ofSize: 12.0, weight: .semibold)
         sortOrderButton.setTitleColor(MarcoColors.primaryText, for: .normal)
+        sortOrderButton.setImage(
+            MarcoSymbols.image("arrow.up.arrow.down", pointSize: 10.5, weight: .semibold)?
+                .withRenderingMode(.alwaysTemplate),
+            for: .normal
+        )
+        sortOrderButton.tintColor = MarcoColors.secondaryText
         sortOrderButton.backgroundColor = MarcoColors.subtleFill
-        sortOrderButton.applyContinuousCorners(11)
-        sortOrderButton.contentEdgeInsets = UIEdgeInsets(top: 5, left: 10, bottom: 5, right: 10)
+        sortOrderButton.applyHairlineBorder()
+        sortOrderButton.applyContinuousCorners(14, clipsToBounds: true)
+        sortOrderButton.contentEdgeInsets = UIEdgeInsets(top: 6, left: 11, bottom: 6, right: 12)
+        sortOrderButton.imageEdgeInsets = UIEdgeInsets(top: 0, left: -2, bottom: 0, right: 2)
+        sortOrderButton.titleEdgeInsets = UIEdgeInsets(top: 0, left: 2, bottom: 0, right: -2)
         sortOrderButton.addTarget(self, action: #selector(handleToggleEpisodeSort), for: .touchUpInside)
 
         scrapeTriggerButton.setTitle("手动刮削", for: .normal)
-        scrapeTriggerButton.setImage(MarcoSymbols.image("sparkles", pointSize: 11, weight: .semibold), for: .normal)
-        scrapeTriggerButton.titleLabel?.font = MarcoTypography.caption
+        scrapeTriggerButton.setImage(
+            MarcoSymbols.image("sparkles", pointSize: 11, weight: .semibold)?.withRenderingMode(.alwaysTemplate),
+            for: .normal
+        )
+        scrapeTriggerButton.titleLabel?.font = UIFont.systemFont(ofSize: 12.0, weight: .semibold)
         scrapeTriggerButton.tintColor = MarcoColors.accentTint
-        scrapeTriggerButton.backgroundColor = MarcoColors.accentTint.withAlphaComponent(0.12)
-        scrapeTriggerButton.applyContinuousCorners(11)
-        scrapeTriggerButton.contentEdgeInsets = UIEdgeInsets(top: 5, left: 9, bottom: 5, right: 9)
+        scrapeTriggerButton.setTitleColor(MarcoColors.accentTint, for: .normal)
+        scrapeTriggerButton.backgroundColor = MarcoColors.accentTint.withAlphaComponent(0.14)
+        scrapeTriggerButton.applyHairlineBorder(color: MarcoColors.accentTint.withAlphaComponent(0.30))
+        scrapeTriggerButton.applyContinuousCorners(14, clipsToBounds: true)
+        scrapeTriggerButton.contentEdgeInsets = UIEdgeInsets(top: 6, left: 11, bottom: 6, right: 12)
+        scrapeTriggerButton.imageEdgeInsets = UIEdgeInsets(top: 0, left: -2, bottom: 0, right: 2)
+        scrapeTriggerButton.titleEdgeInsets = UIEdgeInsets(top: 0, left: 2, bottom: 0, right: -2)
         scrapeTriggerButton.addTarget(self, action: #selector(handleOpenScrapeSheet), for: .touchUpInside)
 
         let titleGroup = UIStackView(arrangedSubviews: [episodesHeaderLabel, episodesCountLabel])
@@ -3243,14 +3271,27 @@ public final class SplitMiniPlayerViewController: UIViewController,
 
     private func findNextPlayableFailoverLineIndex(
         excluding: Set<Int>,
+        excludingDriveKey: String? = nil,
         forEpisodeIndex: Int
     ) -> Int? {
         guard !video.lines.isEmpty else { return nil }
+        let blockedDrive = excludingDriveKey?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased() ?? ""
         let loggedIn = Set(store.storage.loggedInNetdiskDrives().map { $0.lowercased() })
         let sourceLine = currentActiveLine
         var candidates: [(index: Int, tier: Int)] = []
         for (idx, line) in video.lines.enumerated() {
             guard !excluding.contains(idx), !line.episodes.isEmpty else { continue }
+            if !blockedDrive.isEmpty {
+                let candDrive = (line.netdiskDriveKey
+                    ?? line.episodes.first.flatMap { NetdiskShareResolver.detectDriveKey(for: $0.url, lineName: line.name) })?
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                    .lowercased() ?? ""
+                if candDrive == blockedDrive {
+                    continue
+                }
+            }
             let tier = CmsClient.netdiskLinePlayabilityTier(line, loggedInDrives: loggedIn)
             guard tier < 3 else { continue }
             guard matchingEpisodeIndex(
@@ -3369,13 +3410,18 @@ public final class SplitMiniPlayerViewController: UIViewController,
                 pendingNetdiskAuthWasExpired = false
                 pendingNetdiskAuthInitialCredential = store.storage.netdiskCredential(for: dk)
             }
+            let friendlyReason = MarcoError.friendlyPlaybackDiagnostic(
+                trimmedReason,
+                site: activeSite,
+                lineName: currentActiveLine?.name ?? ""
+            )
             let displayMsg: String
             if trimmedReason.isEmpty {
                 displayMsg = "所有解码器与可用线路均播放失败，请重试或切换线路"
-            } else if trimmedReason.count > 64 {
-                displayMsg = String(trimmedReason.prefix(64)) + "…"
+            } else if friendlyReason.count > 72 {
+                displayMsg = String(friendlyReason.prefix(72)) + "…"
             } else {
-                displayMsg = trimmedReason
+                displayMsg = friendlyReason
             }
             miniStatusText = "播放失败"
             showMiniPlaybackErrorOverlay(
@@ -3389,11 +3435,44 @@ public final class SplitMiniPlayerViewController: UIViewController,
 
     private func handleExhaustedMiniPlaybackFailure(positionMs: Int64, failureReason: String) {
         let currentEpIdx = sharedPlaybackSession.currentEpisodeIndex
+        let lowerReason = failureReason.lowercased()
+        let isUnknownFormat = hasSeenUnknownFormatForCurrentLoad
+            || lowerReason.contains("unrecognized file format")
+            || lowerReason.contains("unknown format")
+        let isNetdiskContext = sharedPlaybackSession.activeRangeProxyResourceId != nil
+            || currentActiveLine?.isNetdiskLine == true
+            || (focusedEpisode().flatMap { NetdiskShareResolver.detectDriveKey(for: $0.url, lineName: currentActiveLine?.name ?? "") } != nil)
+        if isUnknownFormat,
+           isNetdiskContext,
+           !hasRetriedNetdiskTranscodeForCurrentLoad,
+           let line = currentActiveLine,
+           line.episodes.indices.contains(currentEpIdx)
+        {
+            hasRetriedNetdiskTranscodeForCurrentLoad = true
+            let ep = line.episodes[currentEpIdx]
+            startMiniPlaybackForEpisode(
+                line: line,
+                lineIndex: selectedLineIndex,
+                episode: ep,
+                episodeIndex: currentEpIdx,
+                startPositionMs: max(sharedPlaybackSession.currentPositionMs, positionMs),
+                bypassPrewarmer: true,
+                qualityPreferenceOverride: "transcode"
+            )
+            return
+        }
+        let inferredAuthDrive: String? = MarcoError.inferNetdiskAuthIssue(from: failureReason).map { issue in
+            if !issue.driveKey.isEmpty { return issue.driveKey }
+            return currentActiveLine?.netdiskDriveKey
+                ?? focusedEpisode().flatMap { NetdiskShareResolver.detectDriveKey(for: $0.url, lineName: currentActiveLine?.name ?? "") }
+                ?? ""
+        }
         if PlaybackLineSelectionResolver.shouldAutoFailoverOnPlaybackError(
             userExplicitlySelectedLine: hasUserExplicitlySelectedLine
         ),
            let nextLineIdx = findNextPlayableFailoverLineIndex(
                excluding: attemptedLineIndicesForCurrentEpisode,
+               excludingDriveKey: inferredAuthDrive,
                forEpisodeIndex: currentEpIdx
            )
         {
@@ -3554,14 +3633,15 @@ public final class SplitMiniPlayerViewController: UIViewController,
             return "网盘空间不足 · 已尝试清理临时目录，请清理空间或切换线路"
         }
 
-        guard !cleaned.isEmpty else {
+        let friendly = MarcoError.friendlyPlaybackDiagnostic(cleaned)
+        guard !friendly.isEmpty else {
             return "解析失败 · 可尝试切换线路"
         }
-        let maxChars = 48
-        if cleaned.count > maxChars {
-            return String(cleaned.prefix(maxChars)) + "…"
+        let maxChars = 64
+        if friendly.count > maxChars {
+            return String(friendly.prefix(maxChars)) + "…"
         }
-        return cleaned
+        return friendly
     }
 
     private func completeNetdiskAuthAndRetryPlayback() {
@@ -3727,12 +3807,16 @@ public final class SplitMiniPlayerViewController: UIViewController,
         lineIndex: Int,
         episode: CmsEpisode,
         episodeIndex: Int,
-        startPositionMs: Int64
+        startPositionMs: Int64,
+        bypassPrewarmer: Bool = false,
+        qualityPreferenceOverride: String? = nil
     ) {
         miniResolveTask?.cancel()
         isEscalatingSilently = false
         hasTriedAvPlayerForCurrentLoad = false
         hasTriedMpvForCurrentLoad = false
+        hasRetriedNetdiskTranscodeForCurrentLoad = (qualityPreferenceOverride?.lowercased() == "transcode")
+        hasSeenUnknownFormatForCurrentLoad = false
         hasPlaybackErroredForCurrentLoad = false
         attemptedLineIndicesForCurrentEpisode.insert(lineIndex)
         hideNetdiskAuthOverlay()
@@ -3841,14 +3925,20 @@ public final class SplitMiniPlayerViewController: UIViewController,
                 }
 
                 let resolved: ResolvedPlayback
-                if let prewarmed = await PlaybackStreamPrewarmer.shared.takeOrAwaitPrewarmed(
-                    siteKey: targetSite.key,
-                    lineId: line.id,
-                    episodeUrl: episode.url,
-                    timeoutSeconds: 3.0,
-                    headerProxy: prewarmHeaderProxy,
-                    rangeProxy: prewarmRangeProxy
-                ) {
+                let prewarmed: ResolvedPlayback?
+                if bypassPrewarmer || qualityPreferenceOverride != nil {
+                    prewarmed = nil
+                } else {
+                    prewarmed = await PlaybackStreamPrewarmer.shared.takeOrAwaitPrewarmed(
+                        siteKey: targetSite.key,
+                        lineId: line.id,
+                        episodeUrl: episode.url,
+                        timeoutSeconds: 3.0,
+                        headerProxy: prewarmHeaderProxy,
+                        rangeProxy: prewarmRangeProxy
+                    )
+                }
+                if let prewarmed = prewarmed {
                     resolved = prewarmed
                 } else {
                     let parses = self.store.config.parses
@@ -3859,7 +3949,8 @@ public final class SplitMiniPlayerViewController: UIViewController,
                         parses: parses,
                         storage: storage,
                         headerProxy: headerProxy,
-                        rangeProxy: rangeProxy
+                        rangeProxy: rangeProxy,
+                        qualityPreferenceOverride: qualityPreferenceOverride
                     )
                 }
                 newlyOwnedHeaderSid = resolved.headerProxySessionId
@@ -3941,8 +4032,13 @@ public final class SplitMiniPlayerViewController: UIViewController,
                     mpvAvailable: MarcoMpvMetalView.isRuntimeAvailable
                 )
 
-                // Tier 2 (Proxy Wash): automatically wrap through LocalHeaderProxyServer if not already proxied.
-                if decision.effectiveExecutionTier == .avPlayerProxyWash,
+                // Wrap through LocalHeaderProxyServer when Tier 2 (Proxy Wash) is chosen OR when probing
+                // reveals an unwrapped HLS / disguised-TS stream so fake PNG/JPEG segment headers are stripped.
+                let probedNeedsHlsWash = probeResult?.magicKind == .m3u8Playlist
+                    || probeResult?.magicKind == .m3u8WithDisguisedSegments
+                    || probeResult?.magicKind == .disguisedImageTs
+                    || (!liveMode && streamProfile.isHls)
+                if (decision.effectiveExecutionTier == .avPlayerProxyWash || probedNeedsHlsWash),
                    headerProxySid == nil,
                    newlyOwnedOfflineLease == nil,
                    resolved.rangeProxyResourceId == nil,
@@ -3967,13 +4063,20 @@ public final class SplitMiniPlayerViewController: UIViewController,
                 } else if (decision.effectiveExecutionTier == .mpvMetalHardware || decision.effectiveExecutionTier == .mpvMultiCoreSoftware),
                           resolved.rangeProxyResourceId == nil,
                           newlyOwnedOfflineLease == nil,
+                          !(isNetdiskSource && headerProxySid != nil),
+                          !(headerProxySid != nil && CmsClient.shouldRetainHeaderProxyForDirectOrMpv(
+                              originalUrlString: originalUrlStr,
+                              containerHint: streamProfile.containerHint,
+                              allowInvalidCert: mergedAllowInvalidCert,
+                              headers: resolvedHeaders
+                          )),
                           !originalUrlStr.isEmpty,
                           let directOrigUrl = URL(string: originalUrlStr),
                           let directScheme = directOrigUrl.scheme?.lowercased(),
                           (directScheme == "http" || directScheme == "https")
                 {
-                    // Direct libmpv start: avoid unnecessary LocalHeaderProxy wrapper when no range proxy is needed.
-                    // Never unwrap or revoke rangeProxyResourceId!
+                    // Direct libmpv start ONLY for explicit direct byte-range containers (.mp4/.mkv/.mov/etc.)
+                    // that do not require LocalHeaderProxyServer HLS disguised-segment washing or cert bypass.
                     if let sid = headerProxySid {
                         if sid != previousHeaderSid {
                             headerProxy.revokeSession(sid)
@@ -3988,6 +4091,10 @@ public final class SplitMiniPlayerViewController: UIViewController,
                 let adoptedPlayableUrl = finalPlayableUrl
                 let adoptedHeaderProxySid = headerProxySid
                 let adoptedOfflineLease = newlyOwnedOfflineLease
+                var adoptedResolved = resolved
+                if probedNeedsHlsWash && adoptedResolved.containerHint.isEmpty {
+                    adoptedResolved.containerHint = "m3u8"
+                }
 
                 let adopted: Bool = await MainActor.run { [weak self] in
                     guard let self = self, !self.isSessionHandedOffToFullscreen else { return false }
@@ -3997,7 +4104,7 @@ public final class SplitMiniPlayerViewController: UIViewController,
                     let activePrevOfflineLease = session.activeOfflineHlsLease ?? previousOfflineLease
 
                     session.activeHeaderProxySessionId = adoptedHeaderProxySid
-                    session.activeRangeProxyResourceId = resolved.rangeProxyResourceId
+                    session.activeRangeProxyResourceId = adoptedResolved.rangeProxyResourceId
                     session.activeOfflineHlsLease = adoptedOfflineLease
 
                     // Revoke ONLY previous leases whose IDs differ from newly adopted leases.
@@ -4007,7 +4114,7 @@ public final class SplitMiniPlayerViewController: UIViewController,
                     if let oldSid = activePrevHeaderSid, !oldSid.isEmpty, oldSid != adoptedHeaderProxySid {
                         session.headerProxy.revokeSession(oldSid)
                     }
-                    if let oldRid = activePrevRangeRid, !oldRid.isEmpty, oldRid != resolved.rangeProxyResourceId {
+                    if let oldRid = activePrevRangeRid, !oldRid.isEmpty, oldRid != adoptedResolved.rangeProxyResourceId {
                         let rp = session.rangeProxy
                         Task {
                             await rp.revokeResource(oldRid)
@@ -4017,7 +4124,7 @@ public final class SplitMiniPlayerViewController: UIViewController,
                     session.currentLineIndex = lineIndex
                     session.currentEpisodeIndex = episodeIndex
                     session.currentPositionMs = startPositionMs
-                    session.currentResolvedPlayback = resolved
+                    session.currentResolvedPlayback = adoptedResolved
                     session.currentResolvedURL = adoptedPlayableUrl
                     session.currentOriginalStreamURL = originalUrlStr
                     session.currentResolvedHeaders = resolvedHeaders
@@ -4109,11 +4216,20 @@ public final class SplitMiniPlayerViewController: UIViewController,
                     self.sharedPlaybackSession.isBuffering = false
                     self.miniLoadingSpinner.stopAnimating()
 
+                    let authIssue = error.marcoNetdiskAuthIssue
+                    let failedAuthDriveKey: String? = authIssue.map { issue in
+                        if !issue.driveKey.isEmpty { return issue.driveKey }
+                        return NetdiskShareResolver.detectDriveKey(for: episode.url, lineName: line.name)
+                            ?? line.netdiskDriveKey
+                            ?? ""
+                    }
+
                     if PlaybackLineSelectionResolver.shouldAutoFailoverOnPlaybackError(
                         userExplicitlySelectedLine: self.hasUserExplicitlySelectedLine
                     ),
                        let nextLineIdx = self.findNextPlayableFailoverLineIndex(
                            excluding: self.attemptedLineIndicesForCurrentEpisode,
+                           excludingDriveKey: failedAuthDriveKey,
                            forEpisodeIndex: episodeIndex
                        )
                     {
@@ -4132,7 +4248,7 @@ public final class SplitMiniPlayerViewController: UIViewController,
                     self.sharedPlaybackSession.isPlaying = false
                     self.isMiniPlaying = false
 
-                    if let authIssue = error.marcoNetdiskAuthIssue {
+                    if let authIssue = authIssue {
                         let resolvedDriveKey: String = {
                             if !authIssue.driveKey.isEmpty { return authIssue.driveKey }
                             return NetdiskShareResolver.detectDriveKey(for: episode.url, lineName: line.name)
@@ -4259,6 +4375,10 @@ public final class SplitMiniPlayerViewController: UIViewController,
     /// playable line, or surfaces the stage error recovery overlay if all routes are exhausted.
     private func escalateMiniPlayerSilently(positionMs: Int64, failureReason: String = "") {
         guard !isSessionHandedOffToFullscreen, !isEscalatingSilently else { return }
+        let lowerEscReason = failureReason.lowercased()
+        if lowerEscReason.contains("unrecognized file format") || lowerEscReason.contains("unknown format") {
+            hasSeenUnknownFormatForCurrentLoad = true
+        }
         let session = sharedPlaybackSession
         let rawUrlStr = session.currentOriginalStreamURL.isEmpty
             ? (session.currentResolvedURL?.absoluteString ?? "")
@@ -4448,10 +4568,33 @@ public final class SplitMiniPlayerViewController: UIViewController,
         }
 
         // Proxy Unwrap for Tiers 3 & 4 (libmpv Metal Hardware / Multi-Core Software):
-        // Strip LocalHeaderProxyServer wrapper unless netdisk range proxy or offline HLS lease is active.
+        // Preserve LocalHeaderProxyServer wrapper for netdisk sessions, HLS/disguised-TS sessions,
+        // and cert-bypass sessions; only unwrap explicit direct byte-range container files.
         let playUrl: URL
         if targetTier == .mpvMetalHardware || targetTier == .mpvMultiCoreSoftware {
-            if session.activeRangeProxyResourceId != nil || session.activeOfflineHlsLease != nil {
+            let activeLine = self.currentActiveLine
+            let activeIsNetdiskHeaderProxy = session.activeHeaderProxySessionId != nil && (
+                activeLine?.isNetdiskLine == true
+                    || NetdiskShareResolver.detectDriveKey(
+                        for: session.currentOriginalStreamURL,
+                        lineName: activeLine?.name ?? ""
+                    ) != nil
+                    || (self.focusedEpisode().map {
+                        NetdiskShareResolver.detectDriveKey(for: $0.url, lineName: activeLine?.name ?? "") != nil
+                    } ?? false)
+            )
+            let activeShouldRetainHlsOrProxy = session.activeHeaderProxySessionId != nil
+                && CmsClient.shouldRetainHeaderProxyForDirectOrMpv(
+                    originalUrlString: session.currentOriginalStreamURL,
+                    containerHint: session.currentResolvedPlayback?.containerHint ?? "",
+                    allowInvalidCert: session.currentResolvedPlayback?.allowInvalidCert ?? false,
+                    headers: headers
+                )
+            if session.activeRangeProxyResourceId != nil
+                || session.activeOfflineHlsLease != nil
+                || activeIsNetdiskHeaderProxy
+                || activeShouldRetainHlsOrProxy
+            {
                 playUrl = session.currentResolvedURL ?? baseUrl
             } else if !session.currentOriginalStreamURL.isEmpty,
                       let unwrapped = URL(string: session.currentOriginalStreamURL),
@@ -5768,14 +5911,23 @@ public final class SplitMiniPlayerViewController: UIViewController,
     }
 
     private func makeSeasonChip(title: String, isSelected: Bool, action: @escaping () -> Void) -> UIButton {
-        let btn = UIButton(type: .system)
+        let btn = DetailCapsulePillButton(type: .custom)
         btn.setTitle(title, for: .normal)
-        btn.titleLabel?.font = UIFont.systemFont(ofSize: 12.5, weight: isSelected ? .bold : .medium)
-        btn.setTitleColor(isSelected ? .white : MarcoColors.primaryText, for: .normal)
-        btn.backgroundColor = isSelected ? MarcoColors.accentTint : MarcoColors.cardSurface
-        btn.applyContinuousCorners(15)
-        if !isSelected { btn.applyHairlineBorder() }
-        btn.contentEdgeInsets = UIEdgeInsets(top: 6, left: 12, bottom: 6, right: 12)
+        btn.titleLabel?.font = UIFont.systemFont(ofSize: 12.5, weight: isSelected ? .semibold : .medium)
+        btn.clipsToBounds = true
+        let dark = (traitCollection.userInterfaceStyle == .dark)
+        if isSelected {
+            btn.setTitleColor(.white, for: .normal)
+            btn.backgroundColor = MarcoColors.accentTint
+            btn.applyHairlineBorder(color: UIColor.white.withAlphaComponent(0.26))
+        } else {
+            btn.setTitleColor(MarcoColors.primaryText, for: .normal)
+            btn.backgroundColor = dark
+                ? UIColor.white.withAlphaComponent(0.09)
+                : UIColor.secondarySystemGroupedBackground
+            btn.applyHairlineBorder(color: (dark ? UIColor.white : UIColor.black).withAlphaComponent(dark ? 0.16 : 0.08))
+        }
+        btn.contentEdgeInsets = UIEdgeInsets(top: 6, left: 13, bottom: 6, right: 13)
         btn.addAction(UIAction { _ in action() }, for: .touchUpInside)
         return btn
     }
@@ -5784,7 +5936,7 @@ public final class SplitMiniPlayerViewController: UIViewController,
         let totalCount = orderedEpisodeIndices.count
         episodesSection.isHidden = (currentActiveLine == nil || totalCount == 0)
         episodesCountLabel.text = "共 \(totalCount) 集"
-        sortOrderButton.setTitle(isDescending ? "倒序 ↓" : "正序 ↑", for: .normal)
+        sortOrderButton.setTitle(isDescending ? "倒序" : "正序", for: .normal)
 
         for sub in paginationStack.arrangedSubviews {
             paginationStack.removeArrangedSubview(sub)
@@ -5794,17 +5946,27 @@ public final class SplitMiniPlayerViewController: UIViewController,
             paginationScroll.isHidden = false
             let pageSize = effectivePageSize
             let pageCount = (totalCount + pageSize - 1) / pageSize
+            let dark = (traitCollection.userInterfaceStyle == .dark)
             for p in 0..<pageCount {
                 let startNum = p * pageSize + 1
                 let endNum = min((p + 1) * pageSize, totalCount)
                 let isSelected = p == selectedPage
-                let chip = UIButton(type: .system)
-                chip.setTitle("\(startNum)·\(endNum)", for: .normal)
-                chip.titleLabel?.font = MarcoTypography.monospacedDigits(size: 12, weight: isSelected ? .bold : .medium)
-                chip.setTitleColor(isSelected ? .white : MarcoColors.secondaryText, for: .normal)
-                chip.backgroundColor = isSelected ? MarcoColors.accentTint : MarcoColors.subtleFill
-                chip.applyContinuousCorners(13)
-                chip.contentEdgeInsets = UIEdgeInsets(top: 4, left: 10, bottom: 4, right: 10)
+                let chip = DetailCapsulePillButton(type: .custom)
+                chip.setTitle("\(startNum)–\(endNum)", for: .normal)
+                chip.titleLabel?.font = MarcoTypography.monospacedDigits(size: 12, weight: isSelected ? .semibold : .medium)
+                chip.clipsToBounds = true
+                if isSelected {
+                    chip.setTitleColor(.white, for: .normal)
+                    chip.backgroundColor = MarcoColors.accentTint
+                    chip.applyHairlineBorder(color: UIColor.white.withAlphaComponent(0.26))
+                } else {
+                    chip.setTitleColor(MarcoColors.secondaryText, for: .normal)
+                    chip.backgroundColor = dark
+                        ? UIColor.white.withAlphaComponent(0.08)
+                        : UIColor.secondarySystemGroupedBackground
+                    chip.applyHairlineBorder(color: (dark ? UIColor.white : UIColor.black).withAlphaComponent(dark ? 0.14 : 0.08))
+                }
+                chip.contentEdgeInsets = UIEdgeInsets(top: 5, left: 12, bottom: 5, right: 12)
                 chip.addAction(UIAction { [weak self] _ in
                     guard let self = self else { return }
                     MarcoHaptics.selection()

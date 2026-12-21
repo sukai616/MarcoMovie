@@ -770,6 +770,86 @@ final class CloudSync {
         }
     }
 
+    /**
+     * Checks whether two watch-history entries sharing a canonical cross-device group key actually
+     * represent the same show before merging/tombstoning. Prevents unrelated titles that happen to
+     * share a common site key + sequential numeric {@code vod_id} across separate depots from
+     * deleting each other during WebDAV sync (#296).
+     */
+    static boolean areCrossDeviceHistoryEntriesCompatible(
+            WatchHistory.Entry a, WatchHistory.Entry b) {
+        if (a == null || b == null) return false;
+        if (a.key().equals(b.key())) return true;
+        String tmdbA = WatchHistory.sanitizeTmdbKey(a.tmdbKey);
+        String tmdbB = WatchHistory.sanitizeTmdbKey(b.tmdbKey);
+        if (!tmdbA.isEmpty() && !tmdbB.isEmpty()) {
+            return tmdbA.equals(tmdbB);
+        }
+        String doubanA = WatchHistory.sanitizeDoubanId(a.doubanId);
+        String doubanB = WatchHistory.sanitizeDoubanId(b.doubanId);
+        if (!doubanA.isEmpty() && !doubanB.isEmpty()) {
+            return doubanA.equals(doubanB);
+        }
+        String titleA = normalizeHistoryTitleForSync(a.title);
+        String titleB = normalizeHistoryTitleForSync(b.title);
+        if (titleA.isEmpty() || titleB.isEmpty()) return true;
+        return titleA.equals(titleB);
+    }
+
+    private static String normalizeHistoryTitleForSync(String title) {
+        if (title == null) return "";
+        String t = title.trim().toLowerCase(Locale.ROOT);
+        if (t.isEmpty()) return "";
+        StringBuilder sb = new StringBuilder(t.length());
+        for (int i = 0; i < t.length(); i++) {
+            char c = t.charAt(i);
+            if (Character.isLetterOrDigit(c) || c >= 0x4E00) {
+                sb.append(c);
+            }
+        }
+        return sb.toString();
+    }
+
+    /**
+     * Deterministic, order-independent tie-breaker for compatible cross-device history entries.
+     * Guarantees every device elects the exact same winner and tombstones the exact same loser even
+     * when {@code updated} and {@code position} are equal, preventing mutual tombstoning (#296).
+     */
+    static boolean isPreferredCrossDeviceHistoryWinner(
+            WatchHistory.Entry cand, WatchHistory.Entry cur) {
+        if (cand.updated != cur.updated) return cand.updated > cur.updated;
+        if (cand.position != cur.position) return cand.position > cur.position;
+        if (cand.duration != cur.duration) return cand.duration > cur.duration;
+        return cand.key().compareTo(cur.key()) < 0;
+    }
+
+    private static void backfillSyncedHistoryMetadata(
+            WatchHistory.Entry dst, WatchHistory.Entry sibling) {
+        if (dst == null || sibling == null) return;
+        if ((dst.poster == null || dst.poster.trim().isEmpty())
+                && sibling.poster != null
+                && !sibling.poster.trim().isEmpty()) {
+            dst.poster = sibling.poster;
+        }
+        if ((dst.title == null || dst.title.trim().isEmpty())
+                && sibling.title != null
+                && !sibling.title.trim().isEmpty()) {
+            dst.title = sibling.title;
+        }
+        if (WatchHistory.sanitizeTmdbKey(dst.tmdbKey).isEmpty()) {
+            String st = WatchHistory.sanitizeTmdbKey(sibling.tmdbKey);
+            if (!st.isEmpty()) dst.tmdbKey = st;
+        }
+        if (WatchHistory.sanitizeDoubanId(dst.doubanId).isEmpty()) {
+            String sd = WatchHistory.sanitizeDoubanId(sibling.doubanId);
+            if (!sd.isEmpty()) dst.doubanId = sd;
+        }
+        if (WatchHistory.sanitizeMediaYear(dst.mediaYear).isEmpty()) {
+            String sy = WatchHistory.sanitizeMediaYear(sibling.mediaYear);
+            if (!sy.isEmpty()) dst.mediaYear = sy;
+        }
+    }
+
     static MergeResult merge(
             String localHistoryJson,
             String localFavoritesJson,
@@ -903,62 +983,133 @@ final class CloudSync {
         }
 
         // 1. Merge WatchHistory (Last-Write-Wins on `updated`, respecting `hist:` tombstones)
-        Map<String, WatchHistory.Entry> histMap = new LinkedHashMap<>();
-        for (WatchHistory.Entry e : localHist) {
-            long delAt = tombs.get("hist:" + e.key());
-            if (delAt > 0L && delAt >= e.updated) continue;
-            histMap.put(e.key(), e);
-        }
-        for (WatchHistory.Entry r : remoteHist) {
-            String key = r.key();
-            long delAt = tombs.get("hist:" + key);
-            if (delAt > 0L && delAt >= r.updated) continue;
-            WatchHistory.Entry cur = histMap.get(key);
-            if (cur == null
-                    || r.updated > cur.updated
-                    || (r.updated == cur.updated && r.position > cur.position)) {
-                histMap.put(key, r);
+        List<WatchHistory.Entry> mergedHist = Collections.emptyList();
+        List<Favorites.Entry> mergedFavs = Collections.emptyList();
+        if (syncHistory) {
+            Map<String, WatchHistory.Entry> histMap = new LinkedHashMap<>();
+            for (WatchHistory.Entry e : localHist) {
+                long delAt = tombs.get("hist:" + e.key());
+                if (delAt > 0L && delAt >= e.updated) continue;
+                histMap.put(e.key(), WatchHistory.cloneEntry(e));
             }
-        }
-        List<WatchHistory.Entry> mergedHist = new ArrayList<>(histMap.values());
-        Collections.sort(mergedHist, (a, b) -> Long.compare(b.updated, a.updated));
-        if (mergedHist.size() > WatchHistory.LIMIT) {
-            mergedHist = new ArrayList<>(mergedHist.subList(0, WatchHistory.LIMIT));
-        }
-
-        // 2. Merge Favorites (respecting `fav:` removal vs `add:` addition timestamps)
-        Map<String, Favorites.Entry> favMap = new LinkedHashMap<>();
-        for (Favorites.Entry f : localFavs) {
-            String key = f.key();
-            long addedAt = Math.max(1L, tombs.get("add:" + key));
-            long delAt = tombs.get("fav:" + key);
-            if (delAt > addedAt) continue;
-            tombs.putMax("add:" + key, addedAt);
-            favMap.put(key, f);
-        }
-        for (Favorites.Entry rf : remoteFavs) {
-            String key = rf.key();
-            Long remoteAddedObj = remoteFavAdded.get(key);
-            long remoteAdded = Math.max(1L, remoteAddedObj == null ? 1L : remoteAddedObj);
-            long localAdded = tombs.get("add:" + key);
-            long effectiveAdded = Math.max(remoteAdded, localAdded);
-            long delAt = tombs.get("fav:" + key);
-            if (delAt > effectiveAdded) continue;
-            tombs.putMax("add:" + key, effectiveAdded);
-            if (!favMap.containsKey(key)) {
-                favMap.put(key, rf);
-            } else {
-                Favorites.Entry existing = favMap.get(key);
-                if ((existing.poster == null || existing.poster.isEmpty())
-                        && rf.poster != null
-                        && !rf.poster.isEmpty()) {
-                    existing.poster = rf.poster;
+            for (WatchHistory.Entry r : remoteHist) {
+                String key = r.key();
+                long delAt = tombs.get("hist:" + key);
+                if (delAt > 0L && delAt >= r.updated) continue;
+                WatchHistory.Entry cur = histMap.get(key);
+                if (cur == null) {
+                    histMap.put(key, WatchHistory.cloneEntry(r));
+                } else if (r.updated > cur.updated
+                        || (r.updated == cur.updated
+                                && (r.position > cur.position
+                                        || (r.position == cur.position
+                                                && r.duration > cur.duration)))) {
+                    WatchHistory.Entry winner = WatchHistory.cloneEntry(r);
+                    backfillSyncedHistoryMetadata(winner, cur);
+                    histMap.put(key, winner);
+                } else {
+                    backfillSyncedHistoryMetadata(cur, r);
                 }
             }
-        }
-        List<Favorites.Entry> mergedFavs = new ArrayList<>(favMap.values());
-        if (mergedFavs.size() > Favorites.LIMIT) {
-            mergedFavs = new ArrayList<>(mergedFavs.subList(0, Favorites.LIMIT));
+            // Deduplicate cross-device duplicates for the same base site + show (e.g. TV
+            // `site::8hex` vs Mobile `site` / `depot0::site` / `sub_xxx_site`) during WebDAV merge
+            // (#296, #274, #266). Sort candidates by a deterministic total order before bucketing
+            // so every device processes the exact same sequence (even for non-transitive optional
+            // metadata like empty tmdbKey), require title/identity compatibility, and tombstone
+            // superseded keys at the loser's own timestamp.
+            List<WatchHistory.Entry> orderedCandidates = new ArrayList<>(histMap.values());
+            Collections.sort(
+                    orderedCandidates,
+                    (a, b) -> {
+                        if (a == b) return 0;
+                        if (a == null) return 1;
+                        if (b == null) return -1;
+                        if (a.updated != b.updated) return Long.compare(b.updated, a.updated);
+                        if (a.position != b.position) return Integer.compare(b.position, a.position);
+                        if (a.duration != b.duration) return Integer.compare(b.duration, a.duration);
+                        return a.key().compareTo(b.key());
+                    });
+            Map<String, List<WatchHistory.Entry>> dedupedBuckets = new LinkedHashMap<>();
+            for (WatchHistory.Entry cand : orderedCandidates) {
+                if (cand == null) continue;
+                String groupKey = WatchHistory.crossDeviceDisplayGroupKey(cand, null);
+                if (groupKey == null || groupKey.isEmpty()) {
+                    groupKey = "exact:" + cand.key();
+                }
+                List<WatchHistory.Entry> bucket = dedupedBuckets.get(groupKey);
+                if (bucket == null) {
+                    bucket = new ArrayList<>(1);
+                    dedupedBuckets.put(groupKey, bucket);
+                }
+                int matchIdx = -1;
+                for (int i = 0; i < bucket.size(); i++) {
+                    if (areCrossDeviceHistoryEntriesCompatible(bucket.get(i), cand)) {
+                        matchIdx = i;
+                        break;
+                    }
+                }
+                if (matchIdx < 0) {
+                    bucket.add(WatchHistory.cloneEntry(cand));
+                } else {
+                    WatchHistory.Entry cur = bucket.get(matchIdx);
+                    if (isPreferredCrossDeviceHistoryWinner(cand, cur)) {
+                        WatchHistory.Entry winner = WatchHistory.cloneEntry(cand);
+                        backfillSyncedHistoryMetadata(winner, cur);
+                        if (!winner.key().equals(cur.key())) {
+                            tombs.putMax("hist:" + cur.key(), Math.max(1L, cur.updated));
+                        }
+                        bucket.set(matchIdx, winner);
+                    } else {
+                        backfillSyncedHistoryMetadata(cur, cand);
+                        if (!cur.key().equals(cand.key())) {
+                            tombs.putMax("hist:" + cand.key(), Math.max(1L, cand.updated));
+                        }
+                    }
+                }
+            }
+            mergedHist = new ArrayList<>();
+            for (List<WatchHistory.Entry> bucket : dedupedBuckets.values()) {
+                mergedHist.addAll(bucket);
+            }
+            Collections.sort(mergedHist, (a, b) -> Long.compare(b.updated, a.updated));
+            if (mergedHist.size() > WatchHistory.LIMIT) {
+                mergedHist = new ArrayList<>(mergedHist.subList(0, WatchHistory.LIMIT));
+            }
+
+            // 2. Merge Favorites (respecting `fav:` removal vs `add:` addition timestamps)
+            Map<String, Favorites.Entry> favMap = new LinkedHashMap<>();
+            for (Favorites.Entry f : localFavs) {
+                String key = f.key();
+                long addedAt = Math.max(1L, tombs.get("add:" + key));
+                long delAt = tombs.get("fav:" + key);
+                if (delAt > addedAt) continue;
+                tombs.putMax("add:" + key, addedAt);
+                favMap.put(key, f);
+            }
+            for (Favorites.Entry rf : remoteFavs) {
+                String key = rf.key();
+                Long remoteAddedObj = remoteFavAdded.get(key);
+                long remoteAdded = Math.max(1L, remoteAddedObj == null ? 1L : remoteAddedObj);
+                long localAdded = tombs.get("add:" + key);
+                long effectiveAdded = Math.max(remoteAdded, localAdded);
+                long delAt = tombs.get("fav:" + key);
+                if (delAt > effectiveAdded) continue;
+                tombs.putMax("add:" + key, effectiveAdded);
+                if (!favMap.containsKey(key)) {
+                    favMap.put(key, rf);
+                } else {
+                    Favorites.Entry existing = favMap.get(key);
+                    if ((existing.poster == null || existing.poster.isEmpty())
+                            && rf.poster != null
+                            && !rf.poster.isEmpty()) {
+                        existing.poster = rf.poster;
+                    }
+                }
+            }
+            mergedFavs = new ArrayList<>(favMap.values());
+            if (mergedFavs.size() > Favorites.LIMIT) {
+                mergedFavs = new ArrayList<>(mergedFavs.subList(0, Favorites.LIMIT));
+            }
         }
 
         // 3. Merge Public Subscriptions (when opted in)
@@ -1213,6 +1364,15 @@ final class CloudSync {
             } else {
                 e.shareUrl = "";
             }
+            e.tmdbKey =
+                    WatchHistory.sanitizeTmdbKey(
+                            WatchHistory.optFirstSafeString(o, "tmdbKey", "tmdb_key"));
+            e.doubanId =
+                    WatchHistory.sanitizeDoubanId(
+                            WatchHistory.optFirstSafeString(o, "doubanId", "douban_id"));
+            e.mediaYear =
+                    WatchHistory.sanitizeMediaYear(
+                            WatchHistory.optFirstSafeString(o, "mediaYear", "media_year"));
             long idx = WatchHistory.optNonNegativeLong(o, "index", "episodeIndex");
             long pos = WatchHistory.optNonNegativeLong(o, "position", "positionMs", "position_ms");
             long dur = WatchHistory.optNonNegativeLong(o, "duration", "durationMs", "duration_ms");
@@ -1266,7 +1426,12 @@ final class CloudSync {
                     || !safeTrim(x.lineId).equals(safeTrim(y.lineId))
                     || !safeTrim(x.driveKey).equals(safeTrim(y.driveKey))
                     || !safeTrim(x.episodeKey).equals(safeTrim(y.episodeKey))
-                    || !safeTrim(x.episodeMediaId).equals(safeTrim(y.episodeMediaId))) {
+                    || !safeTrim(x.episodeMediaId).equals(safeTrim(y.episodeMediaId))
+                    || !safeTrim(x.title).equals(safeTrim(y.title))
+                    || !safeTrim(x.poster).equals(safeTrim(y.poster))
+                    || !safeTrim(x.tmdbKey).equals(safeTrim(y.tmdbKey))
+                    || !safeTrim(x.doubanId).equals(safeTrim(y.doubanId))
+                    || !safeTrim(x.mediaYear).equals(safeTrim(y.mediaYear))) {
                 return false;
             }
         }
@@ -1808,11 +1973,12 @@ final class CloudSync {
             String p = u.getRawPath();
             if (p == null) return null;
             int idx = p.lastIndexOf('/');
-            if (idx <= 0) return null;
+            if (idx < 0) return null;
+            String prefix = idx == 0 ? "/" : p.substring(0, idx + 1);
             return (u.getScheme() == null ? "https" : u.getScheme())
                     + "://"
                     + u.getRawAuthority()
-                    + p.substring(0, idx + 1);
+                    + prefix;
         } catch (Exception ignored) {
             return null;
         }
@@ -2335,5 +2501,256 @@ final class CloudSync {
             }
             return new String(bos.toByteArray(), StandardCharsets.UTF_8);
         }
+    }
+
+    // ---- Full Config Snapshot Backup & Restore over WebDAV ----
+
+    static final class RemoteBackupFile {
+        final String name;
+        final String url;
+        final long size;
+        final String modified;
+
+        RemoteBackupFile(String name, String url, long size, String modified) {
+            this.name = name == null ? "" : name;
+            this.url = url == null ? "" : url;
+            this.size = size;
+            this.modified = modified == null ? "" : modified;
+        }
+    }
+
+    static String resolveWebdavBackupDirUrl(String rawUrl) {
+        String syncFile = resolveWebdavFileUrl(rawUrl);
+        if (syncFile == null || syncFile.isEmpty()) return "";
+        String parent = parentCollectionUrl(syncFile);
+        if (parent == null || parent.isEmpty()) return "";
+        if (!parent.endsWith("/")) parent += "/";
+        return parent + "backups/";
+    }
+
+    static String uploadWebdavBackup(
+            String rawUrl, String user, String pass, String fileName, byte[] jsonBytes)
+            throws IOException {
+        if (jsonBytes == null || jsonBytes.length == 0) {
+            throw new IOException("备份内容为空");
+        }
+        String backupDir = resolveWebdavBackupDirUrl(rawUrl);
+        if (backupDir.isEmpty()) throw new IOException("WebDAV 地址格式无效");
+        String safeName =
+                (fileName == null || fileName.trim().isEmpty())
+                        ? "MarcoMovie-mobile-backup.json"
+                        : fileName.trim().replace('/', '_').replace('\\', '_');
+        if (!safeName.toLowerCase(Locale.ROOT).endsWith(".json")) safeName += ".json";
+        String encodedName =
+                java.net.URLEncoder.encode(safeName, "UTF-8").replace("+", "%20");
+        String targetUrl = backupDir + encodedName;
+        String auth = basicAuthHeader(user, pass);
+
+        ensureParentCollections(rawUrl, targetUrl, auth);
+        int code = putBytes(targetUrl, auth, jsonBytes);
+        if (code == 401) throw new IOException("WebDAV 认证失败（401），请检查账号或应用密码");
+        if (code == 403 || code == 404 || code == 405 || code == 409) {
+            // Jianguoyun / sandboxed root fallback (e.g. /dav/我的坚果云/MarcoMovie/backups/...)
+            String discovered = discoverJianguoyunWritableFileUrl(targetUrl, auth);
+            if (discovered != null && !discovered.isEmpty() && !discovered.equals(targetUrl)) {
+                ensureParentCollections(rawUrl, discovered, auth);
+                code = putBytes(discovered, auth, jsonBytes);
+                if (code >= 200 && code < 300) return discovered;
+            }
+        }
+        if (code < 200 || code >= 300) {
+            throw new IOException("WebDAV 备份上传失败（HTTP " + code + "）");
+        }
+        return targetUrl;
+    }
+
+    static List<RemoteBackupFile> listWebdavBackups(String rawUrl, String user, String pass)
+            throws IOException {
+        String backupDir = resolveWebdavBackupDirUrl(rawUrl);
+        if (backupDir.isEmpty()) throw new IOException("WebDAV 地址格式无效");
+        String auth = basicAuthHeader(user, pass);
+        List<RemoteBackupFile> out = queryWebdavBackupDir(backupDir, auth);
+        if (out.isEmpty()) {
+            // Also probe Jianguoyun discovered sandbox dir if root returned empty/404.
+            String discovered =
+                    discoverJianguoyunWritableFileUrl(
+                            backupDir + "MarcoMovie-mobile-backup.json", auth);
+            if (discovered != null && !discovered.isEmpty()) {
+                String discDir = parentCollectionUrl(discovered);
+                if (discDir != null && !discDir.isEmpty() && !discDir.equals(backupDir)) {
+                    out = queryWebdavBackupDir(discDir, auth);
+                }
+            }
+        }
+        if (out.isEmpty()) {
+            // Also check parent directory for manually placed backup .json files.
+            String trimmed =
+                    backupDir.endsWith("/")
+                            ? backupDir.substring(0, backupDir.length() - 1)
+                            : backupDir;
+            String parentDir = parentCollectionUrl(trimmed);
+            if (parentDir != null && !parentDir.isEmpty()) {
+                out = queryWebdavBackupDir(parentDir, auth);
+            }
+        }
+        return out;
+    }
+
+    private static List<RemoteBackupFile> queryWebdavBackupDir(String dirUrl, String auth)
+            throws IOException {
+        String normalized = dirUrl.endsWith("/") ? dirUrl : (dirUrl + "/");
+        Map<String, String> headers = new LinkedHashMap<>();
+        headers.put("Depth", "1");
+        byte[] propBody =
+                ("<?xml version=\"1.0\" encoding=\"utf-8\"?>"
+                                + "<d:propfind xmlns:d=\"DAV:\"><d:prop>"
+                                + "<d:resourcetype/><d:getcontentlength/><d:getlastmodified/>"
+                                + "</d:prop></d:propfind>")
+                        .getBytes(StandardCharsets.UTF_8);
+        WebdavHttpResult res =
+                executeWebdavRequest(
+                        "PROPFIND",
+                        normalized,
+                        auth,
+                        "application/xml; charset=utf-8",
+                        propBody,
+                        headers,
+                        true);
+        if (res.code == 401) throw new IOException("WebDAV 认证失败（401），请检查账号或应用密码");
+        if (res.code == 404 || res.code == 403 || res.code == 405) {
+            return Collections.emptyList();
+        }
+        if (res.code < 200 || res.code >= 300) {
+            throw new IOException("读取 WebDAV 备份列表失败（HTTP " + res.code + "）");
+        }
+        return parseWebdavPropfindBackups(normalized, res.body);
+    }
+
+    static List<RemoteBackupFile> parseWebdavPropfindBackups(String baseDirUrl, String xmlBody) {
+        List<RemoteBackupFile> out = new ArrayList<>();
+        if (xmlBody == null || xmlBody.trim().isEmpty()) return out;
+        URI baseUri;
+        try {
+            baseUri = URI.create(toAsciiRequestUrl(baseDirUrl));
+        } catch (Exception e) {
+            return out;
+        }
+        java.util.regex.Matcher respM =
+                java.util.regex.Pattern.compile(
+                                "(?is)<(?:[a-z0-9_-]+:)?response\\b[^>]*>(.*?)</(?:[a-z0-9_-]+:)?response>")
+                        .matcher(xmlBody);
+        java.util.regex.Pattern hrefPat =
+                java.util.regex.Pattern.compile(
+                        "(?is)<(?:[a-z0-9_-]+:)?href\\b[^>]*>(.*?)</(?:[a-z0-9_-]+:)?href>");
+        java.util.regex.Pattern sizePat =
+                java.util.regex.Pattern.compile(
+                        "(?is)<(?:[a-z0-9_-]+:)?getcontentlength\\b[^>]*>(\\d+)</(?:[a-z0-9_-]+:)?getcontentlength>");
+        java.util.regex.Pattern modPat =
+                java.util.regex.Pattern.compile(
+                        "(?is)<(?:[a-z0-9_-]+:)?getlastmodified\\b[^>]*>(.*?)</(?:[a-z0-9_-]+:)?getlastmodified>");
+        java.util.regex.Pattern resTypeCollectionPat =
+                java.util.regex.Pattern.compile(
+                        "(?is)<(?:[a-z0-9_-]+:)?resourcetype\\b[^>]*>.*?<(?:[a-z0-9_-]+:)?collection\\b");
+        java.util.Set<String> seen = new java.util.LinkedHashSet<>();
+        while (respM.find()) {
+            String block = respM.group(1);
+            if (resTypeCollectionPat.matcher(block).find()) continue;
+            java.util.regex.Matcher hm = hrefPat.matcher(block);
+            if (!hm.find()) continue;
+            String rawHref =
+                    hm.group(1)
+                            .trim()
+                            .replace("&amp;", "&")
+                            .replace("&lt;", "<")
+                            .replace("&gt;", ">")
+                            .replace("&quot;", "\"")
+                            .replace("&apos;", "'");
+            if (rawHref.isEmpty() || rawHref.endsWith("/")) continue;
+            URI resolvedUri;
+            try {
+                String asciiHref =
+                        rawHref.startsWith("http://") || rawHref.startsWith("https://")
+                                ? toAsciiRequestUrl(rawHref)
+                                : encodeRelativeHrefForUri(rawHref);
+                resolvedUri = baseUri.resolve(asciiHref);
+            } catch (Exception ignored) {
+                continue;
+            }
+            // Prevent Basic Auth exfiltration or SSRF via cross-origin <href> in PROPFIND XML.
+            if (!isSameOriginUri(baseUri, resolvedUri)) continue;
+            String resolved = resolvedUri.toString();
+            String fileName = rawHref;
+            int qPos = fileName.indexOf('?');
+            if (qPos >= 0) fileName = fileName.substring(0, qPos);
+            int slash = fileName.lastIndexOf('/');
+            if (slash >= 0) fileName = fileName.substring(slash + 1);
+            fileName = urlDecodeUtf8(fileName);
+            String lower = fileName.toLowerCase(Locale.ROOT);
+            if (!lower.endsWith(".json") || "marco-movie-sync.json".equals(lower)) continue;
+            if (!seen.add(resolved)) continue;
+            long size = -1L;
+            java.util.regex.Matcher sm = sizePat.matcher(block);
+            if (sm.find()) {
+                try {
+                    size = Long.parseLong(sm.group(1));
+                } catch (NumberFormatException ignored) {
+                }
+            }
+            String mod = "";
+            java.util.regex.Matcher mm = modPat.matcher(block);
+            if (mm.find()) mod = mm.group(1).trim();
+            out.add(new RemoteBackupFile(fileName, resolved, size, mod));
+        }
+        Collections.sort(out, (a, b) -> b.name.compareToIgnoreCase(a.name));
+        return out;
+    }
+
+    private static String encodeRelativeHrefForUri(String raw) {
+        StringBuilder sb = new StringBuilder(raw.length() + 16);
+        for (int i = 0; i < raw.length(); i++) {
+            char c = raw.charAt(i);
+            if (c <= 0x20 || c >= 0x7f || c == '"' || c == '<' || c == '>' || c == '^'
+                    || c == '`' || c == '{' || c == '|' || c == '}' || c == '\\') {
+                byte[] utf8 = String.valueOf(c).getBytes(StandardCharsets.UTF_8);
+                for (byte b : utf8) {
+                    sb.append('%')
+                            .append(Character.toUpperCase(Character.forDigit((b >>> 4) & 0xF, 16)))
+                            .append(Character.toUpperCase(Character.forDigit(b & 0xF, 16)));
+                }
+            } else {
+                sb.append(c);
+            }
+        }
+        return sb.toString();
+    }
+
+    private static boolean isSameOriginUri(URI a, URI b) {
+        if (a == null || b == null) return false;
+        if (a.getScheme() == null || b.getScheme() == null) return false;
+        if (a.getHost() == null || b.getHost() == null) return false;
+        int pa =
+                a.getPort() > 0
+                        ? a.getPort()
+                        : ("https".equalsIgnoreCase(a.getScheme()) ? 443 : 80);
+        int pb =
+                b.getPort() > 0
+                        ? b.getPort()
+                        : ("https".equalsIgnoreCase(b.getScheme()) ? 443 : 80);
+        return a.getScheme().equalsIgnoreCase(b.getScheme())
+                && a.getHost().equalsIgnoreCase(b.getHost())
+                && pa == pb;
+    }
+
+    static String downloadWebdavBackup(String fileUrl, String user, String pass)
+            throws IOException {
+        if (fileUrl == null || fileUrl.trim().isEmpty()) throw new IOException("备份地址为空");
+        String auth = basicAuthHeader(user, pass);
+        WebdavHttpResult res =
+                executeWebdavRequest("GET", fileUrl, auth, null, null, null, true);
+        if (res.code == 401) throw new IOException("WebDAV 认证失败（401），请检查账号或应用密码");
+        if (res.code < 200 || res.code >= 300) {
+            throw new IOException("下载 WebDAV 备份失败（HTTP " + res.code + "）");
+        }
+        return res.body;
     }
 }

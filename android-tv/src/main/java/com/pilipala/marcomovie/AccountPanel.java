@@ -52,6 +52,53 @@ final class AccountPanel {
     private static WeakReference<View> savedTvFocusRef;
     private static boolean tvOverlaySuspended;
 
+    static void requestSyncAllSources(MainActivity a) {
+        if (a != null) {
+            NetdiskCookieSync.confirmSyncAllSources(a);
+        }
+    }
+
+    static void setActivePageRefresh(Runnable refresh) {
+        activePageRefresh = refresh;
+    }
+
+    static void clearActivePageRefresh(Runnable refresh) {
+        if (activePageRefresh == refresh) {
+            activePageRefresh = null;
+        }
+    }
+
+    /**
+     * Returns true when a Config Center item represents a source-level netdisk enablement switch
+     * (such as {@code 启用网盘}, {@code 网盘开关}, {@code 云盘开关}, or {@code pankaiguan}), ensuring
+     * it is preserved and directly invokable from the standalone TV Netdisk Center.
+     */
+    static boolean isSourceNetdiskEnableCard(Cms.Video item) {
+        if (item == null || "folder".equalsIgnoreCase(item.tag)) return false;
+        String title = item.title == null ? "" : item.title.trim();
+        String remarks = item.remarks == null ? "" : item.remarks.trim();
+        String act = item.action == null ? "" : item.action.trim();
+        String id = item.id == null ? "" : item.id.trim();
+        String combined = (title + " " + remarks + " " + act + " " + id).toLowerCase(Locale.ROOT);
+        if (combined.contains("pankaiguan")
+                || combined.contains("panswitch")
+                || combined.contains("panenable")
+                || combined.contains("netdiskswitch")) {
+            return true;
+        }
+        boolean hasEnableVerb =
+                combined.contains("启用")
+                        || combined.contains("停用")
+                        || combined.contains("开关")
+                        || combined.contains("开启")
+                        || combined.contains("kaiguan");
+        if (!hasEnableVerb) return false;
+        return combined.contains("网盘")
+                || combined.contains("云盘")
+                || combined.contains("pan")
+                || PluginDialogStyler.detectDriveKeyFromLabel(title + " " + remarks) != null;
+    }
+
     static boolean shouldArmQrBubbleForEmbedItem(Cms.Video item, String detectedDrive) {
         if (item == null || "folder".equalsIgnoreCase(item.tag)) return false;
         String title = item.title == null ? "" : item.title.trim();
@@ -247,14 +294,18 @@ final class AccountPanel {
         String name = site.name == null ? "" : site.name;
         return api.contains("mydrive")
                 || key.contains("mydrive")
+                || api.equals("csp_config")
                 || api.contains("configcenter")
                 || api.contains("localconfig")
                 || api.contains("panconfig")
                 || api.contains("wexconfig")
                 || api.contains("wexokconfig")
+                || api.contains("fishconfig")
+                || api.contains("aaconfig")
                 || key.contains("configcenter")
                 || key.contains("panconfig")
                 || key.contains("wexconfig")
+                || key.contains("fishconfig")
                 || name.contains("我的云盘")
                 || name.contains("我的网盘")
                 || name.contains("我的┃网盘")
@@ -262,7 +313,10 @@ final class AccountPanel {
                 || name.contains("配置中心")
                 || name.contains("配置丨中心")
                 || name.contains("配置┃中心")
-                || (name.contains("配置") && name.contains("中心"));
+                || name.contains("设置中心")
+                || (name.contains("配置") && name.contains("中心"))
+                || (name.contains("设置") && name.contains("中心"))
+                || (name.contains("网盘") && name.contains("配置"));
     }
 
     /**
@@ -617,7 +671,8 @@ final class AccountPanel {
                     "quark_cookie.txt",
                     "quark_cookie",
                     "quarkck.txt",
-                    "quark_token.txt"
+                    "quark_token.txt",
+                    "kk.txt"
                 };
             case "uc":
                 return new String[] {
@@ -647,6 +702,7 @@ final class AccountPanel {
                 return new String[] {
                     "ali.txt",
                     ".ali",
+                    "aliyun.txt",
                     "aliyundrive.txt",
                     "ali_token.txt",
                     "token.txt",
@@ -661,6 +717,7 @@ final class AccountPanel {
                 return new String[] {
                     "pikpak.txt",
                     ".pikpak",
+                    ".guangya",
                     "pikpak_cookie.txt",
                     "pikpak_token.txt",
                     "guangya.txt",
@@ -668,17 +725,29 @@ final class AccountPanel {
                 };
             case "189":
                 return new String[] {
-                    "189.txt", "tianyi.txt", "cloud189.txt", "189_cookie.txt", "ty.txt"
+                    "189.txt", ".189", "tianyi.txt", "cloud189.txt", "189_cookie.txt", "ty.txt"
                 };
             case "139":
                 return new String[] {
-                    "139.txt", "ydyun.txt", "yun139.txt", "139_cookie.txt", "yd.txt"
+                    "139.txt", ".139", "ydyun.txt", "yun139.txt", "139_cookie.txt", "yd.txt"
                 };
             case "123":
-                return new String[] {"123.txt", "pan123.txt", "123_cookie.txt", "123_token.txt"};
+                return new String[] {
+                    "123.txt",
+                    ".123",
+                    "cloud123.txt",
+                    "pan123.txt",
+                    "123_cookie.txt",
+                    "123_token.txt"
+                };
             case "thunder":
                 return new String[] {
-                    "thunder.txt", "thunder_cookie.txt", "xunlei.txt", "xl.txt", "xunlei_cookie.txt"
+                    "thunder.txt",
+                    ".xunlei",
+                    "thunder_cookie.txt",
+                    "xunlei.txt",
+                    "xl.txt",
+                    "xunlei_cookie.txt"
                 };
             default:
                 return new String[0];
@@ -705,29 +774,60 @@ final class AccountPanel {
                     "ali_token", "alitoken", "alipan", "aliyun", "refresh_token", "\"ali\""
                 };
             case "115":
-                return new String[] {"115_cookie", "cookie_115", "pan115", "115pan", "\"115\""};
+                return new String[] {
+                    "115_cookie",
+                    "cookie_115",
+                    "115cookie",
+                    "cookie115",
+                    "pan115",
+                    "115pan",
+                    "\"115\""
+                };
             case "pikpak":
-                return new String[] {"pikpak_cookie", "pikpak_token", "pikpak", "guangya"};
+                return new String[] {
+                    "pikpak_cookie", "pikpak_token", "pikpak_password", "pikpak", "guangya"
+                };
             case "189":
                 return new String[] {
-                    "189_cookie", "tianyi_cookie", "ty_auth", "cloud189", "tianyilogin", "\"189\""
+                    "189_cookie",
+                    "tianyi_cookie",
+                    "ty_auth",
+                    "tyauth",
+                    "cloud189",
+                    "tianyilogin",
+                    "\"189\""
                 };
             case "139":
                 return new String[] {
-                    "139_cookie", "ydyun_cookie", "yd_auth", "yun139", "ydyun", "\"139\""
+                    "139_cookie",
+                    "ydyun_cookie",
+                    "ydcookie",
+                    "yd_cookie",
+                    "yd_auth",
+                    "ydauth",
+                    "yun139",
+                    "ydyun",
+                    "\"139\""
                 };
             case "123":
-                return new String[] {"123_cookie", "pan123_cookie", "pan123", "\"123\""};
+                return new String[] {
+                    "123_cookie", "pan123_cookie", "p123auth", "pan123", "\"123\""
+                };
             case "thunder":
                 return new String[] {
-                    "thunder_cookie", "xunlei_cookie", "panxunlei", "\"thunder\"", "\"xunlei\""
+                    "thunder_cookie",
+                    "thunder_password",
+                    "xunlei_cookie",
+                    "panxunlei",
+                    "\"thunder\"",
+                    "\"xunlei\""
                 };
             default:
                 return new String[0];
         }
     }
 
-    private static File[] credentialSearchDirs(MainActivity a) {
+    static File[] credentialSearchDirs(MainActivity a) {
         java.util.List<File> dirs = new java.util.ArrayList<>();
         File[] roots = {
             a.getCacheDir(),
@@ -735,11 +835,12 @@ final class AccountPanel {
             a.getExternalCacheDir(),
             a.getExternalFilesDir(null),
             new File(Environment.getExternalStorageDirectory(), "TV"),
+            new File(Environment.getExternalStorageDirectory(), "TVBox"),
             new File(Environment.getExternalStorageDirectory(), "TVData/cookie")
         };
         String[] subNames = {
-            "TV", "tv", "DuoDuo", "pg", "AiWex", "wex", "pan", "ok", "cfg", "config", "token",
-            "cookie", "drive", "catvod", "box"
+            "TV", "tv", "TVBox", "DuoDuo", "pg", "AiWex", "wex", "pan", "ok", "cfg", "config",
+            "token", "cookie", "drive", "catvod", "box"
         };
         for (File r : roots) {
             if (r == null || !r.isDirectory()) continue;
@@ -766,8 +867,10 @@ final class AccountPanel {
         }
         String[] unifiedJsonNames = {
             "pan_config.json",
+            "peizhi.json",
             "config.json",
             "token.json",
+            "aliyun.json",
             "cookie.json",
             "drive.json",
             "local_config.json",
@@ -800,8 +903,9 @@ final class AccountPanel {
                     if (pending.isEmpty()) break;
                     File jf = new File(dir, jName);
                     if (!jf.isFile() || jf.length() <= 16 || jf.length() >= 512 * 1024) continue;
-                    String text = readSmallTextFile(jf, 131072);
-                    if (text.isEmpty()) continue;
+                    String text =
+                            NetdiskCookieSync.stripJsonLineComments(readSmallTextFile(jf, 131072));
+                    if (text == null || text.isEmpty()) continue;
                     for (int pi = pending.size() - 1; pi >= 0; pi--) {
                         String dk = pending.get(pi);
                         if (textHasDriveCredentialValue(text, dk, driveKeywordTokens(dk))) {
@@ -1013,7 +1117,7 @@ final class AccountPanel {
     static void show(MainActivity a, View anchor) {
         if (a == null) return;
         if (a.isTvDevice()) {
-            showTvDialog(a, anchor);
+            TvNetdiskCenterScreen.open(a);
             return;
         }
         boolean hasCatPaw = CatPawSettings.available(a);
@@ -1035,6 +1139,13 @@ final class AccountPanel {
     }
 
     private static void showTvDialog(final MainActivity a, final View anchor) {
+        if (a.accountDialog != null) {
+            try {
+                if (a.accountDialog.isShowing()) a.accountDialog.dismiss();
+            } catch (Throwable ignored) {
+            }
+            a.accountDialog = null;
+        }
         final Dialog dialog = new TvRemoteDialog(a);
         a.accountDialog = dialog;
         dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
@@ -1185,17 +1296,26 @@ final class AccountPanel {
                                                         }
                                                     };
                                             if ("uc_tv".equals(drive.key)) {
-                                                NetdiskQrBubble.showNativeUcTvQrBubble(
-                                                        a, driveCard, afterChange);
+                                                if (!NetdiskQrBubble.showNativeUcTvQrBubble(
+                                                        a, driveCard, afterChange)) {
+                                                    a.toast("无法打开 UC TV 原画扫码，请稍后重试");
+                                                    driveCard.post(driveCard::requestFocus);
+                                                }
                                                 return;
                                             }
                                             if (TvNetdiskDirectQr.supports(drive.key)) {
-                                                NetdiskQrBubble.showNativeDirectQrBubble(
+                                                if (!NetdiskQrBubble.showNativeDirectQrBubble(
                                                         a,
                                                         driveCard,
                                                         drive.key,
                                                         drive.providerName,
-                                                        afterChange);
+                                                        afterChange)) {
+                                                    a.toast(
+                                                            "无法打开 "
+                                                                    + drive.providerName
+                                                                    + " 扫码，请稍后重试");
+                                                    driveCard.post(driveCard::requestFocus);
+                                                }
                                                 return;
                                             }
                                             NetdiskQrBubble.arm(
@@ -1337,7 +1457,7 @@ final class AccountPanel {
                         a.ensureStoragePermissionForNetdisk(
                                 () -> {
                                     if ("syncAllSources".equals(action)) {
-                                        NetdiskCookieSync.confirmSyncAllSources(a);
+                                        requestSyncAllSources(a);
                                         return;
                                     }
                                     PluginDialogStyler.clearDirectDriveForward();
@@ -1964,9 +2084,26 @@ final class AccountPanel {
                 (v, l, t, r, b, ol, ot, orr, ob) -> {
                     int desired = Math.min(maxBodyH, Math.max(a.dp(140), b - t));
                     ViewGroup.LayoutParams svLp = scrollViewport.getLayoutParams();
-                    if (svLp != null && svLp.height != desired) {
+                    if (svLp != null && Math.abs(svLp.height - desired) >= a.dp(2)) {
+                        final View activeFocus = dialog.getCurrentFocus();
                         svLp.height = desired;
                         scrollViewport.setLayoutParams(svLp);
+                        if (activeFocus != null
+                                && activeFocus.isAttachedToWindow()
+                                && dialog.isShowing()
+                                && !tvOverlaySuspended
+                                && !NetdiskQrBubble.isBubblePopupShowing()) {
+                            scrollViewport.post(
+                                    () -> {
+                                        if (dialog.isShowing()
+                                                && !tvOverlaySuspended
+                                                && !NetdiskQrBubble.isBubblePopupShowing()
+                                                && dialog.getCurrentFocus() == null
+                                                && activeFocus.isAttachedToWindow()) {
+                                            activeFocus.requestFocus();
+                                        }
+                                    });
+                        }
                     }
                 });
 
@@ -1989,7 +2126,7 @@ final class AccountPanel {
                     tvOverlaySuspended = false;
                     savedTvFocusRef = null;
                     NetdiskQrBubble.dismissActive(false);
-                    a.accountDialog = null;
+                    if (a.accountDialog == dialog) a.accountDialog = null;
                     TvDialogFocusCoordinator.onDismiss(a, dialog, focusToken, false);
                 });
         dialog.show();
@@ -2093,7 +2230,7 @@ final class AccountPanel {
                 });
     }
 
-    private static void styleTvCompatPill(
+    static void styleTvCompatPill(
             MainActivity a, android.widget.Button item, int normalBg, int normalFg) {
         UiCompat.setDefaultFocusHighlightEnabled(item, false);
         item.setMinWidth(0);
@@ -2339,6 +2476,7 @@ final class AccountPanel {
 
     static boolean isRedundantEmbeddedNetdiskCard(Cms.Video item) {
         if (item == null) return true;
+        if (isSourceNetdiskEnableCard(item)) return false;
         String title = item.title == null ? "" : item.title.trim();
         String act = item.action == null ? "" : item.action.trim();
         String id = item.id == null ? "" : item.id.trim();
@@ -2420,7 +2558,7 @@ final class AccountPanel {
         return dynamicFallback;
     }
 
-    private static void showConfigCenterSwitcher(
+    static void showConfigCenterSwitcher(
             final MainActivity a,
             final java.util.List<Cms.Site> centers,
             final Cms.Site activeCenter,
@@ -2512,7 +2650,7 @@ final class AccountPanel {
         dispatchDriveLoginAction(a, configSite, drive, false);
     }
 
-    private static void dispatchDriveLoginAction(
+    static void dispatchDriveLoginAction(
             final MainActivity a,
             final Cms.Site preferredSite,
             final DriveSpec drive,

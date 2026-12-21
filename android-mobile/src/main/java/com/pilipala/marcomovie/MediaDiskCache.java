@@ -77,6 +77,7 @@ public final class MediaDiskCache {
 
     private final File rootDir;
     private volatile long maxBytes;
+    static volatile boolean hlsAdStripEnabled = false;
     private volatile String latestRegisteredKey = "";
     private final ConcurrentHashMap<String, java.util.concurrent.atomic.AtomicInteger>
             activeServingKeys = new ConcurrentHashMap<>();
@@ -139,9 +140,21 @@ public final class MediaDiskCache {
         } catch (Exception ignored) {
             return false;
         }
-        String lower = url.split("[?#]", 2)[0].toLowerCase(Locale.ROOT);
+        String lowerFull = url.toLowerCase(Locale.ROOT);
+        String lower = lowerFull.split("[?#]", 2)[0];
         if (lower.endsWith(".mpd") || lower.endsWith(".m3u8") || lower.endsWith(".m3u")) {
             return false;
+        }
+        int q = lowerFull.indexOf('?');
+        if (q >= 0) {
+            String query = lowerFull.substring(q + 1);
+            if (query.contains("type=mpd")
+                    || query.contains("format=mpd")
+                    || query.contains("type=dash")
+                    || query.contains("format=dash")
+                    || query.contains("application/dash+xml")) {
+                return false;
+            }
         }
         return true;
     }
@@ -190,6 +203,27 @@ public final class MediaDiskCache {
         }
     }
 
+    public static Map<String, String> headersForLocalUrl(String localUrl) {
+        if (localUrl == null || localUrl.trim().isEmpty()) return Collections.emptyMap();
+        MediaDiskCache cache = currentInstance();
+        if (cache == null) return Collections.emptyMap();
+        try {
+            URI u = new URI(localUrl.trim());
+            String path = u.getPath();
+            if (path == null || !path.startsWith("/kcache/")) return Collections.emptyMap();
+            String sid = path.substring("/kcache/".length());
+            int slash = sid.indexOf('/');
+            if (slash >= 0) sid = sid.substring(0, slash);
+            if (sid.isEmpty()) return Collections.emptyMap();
+            Session session = cache.getSession(sid);
+            return session == null || session.headers == null
+                    ? Collections.emptyMap()
+                    : session.headers;
+        } catch (Throwable ignored) {
+            return Collections.emptyMap();
+        }
+    }
+
     static boolean handleRoute(
             String path, String method, Map<String, String> requestHeaders, OutputStream out)
             throws IOException {
@@ -232,30 +266,34 @@ public final class MediaDiskCache {
 
     private void acquireActiveKey(String cacheKey) {
         if (cacheKey == null || cacheKey.isEmpty()) return;
-        java.util.concurrent.atomic.AtomicInteger existing = activeServingKeys.get(cacheKey);
-        if (existing == null) {
-            java.util.concurrent.atomic.AtomicInteger created =
-                    new java.util.concurrent.atomic.AtomicInteger(0);
-            existing = activeServingKeys.putIfAbsent(cacheKey, created);
-            if (existing == null) existing = created;
+        synchronized (activeServingKeys) {
+            java.util.concurrent.atomic.AtomicInteger existing = activeServingKeys.get(cacheKey);
+            if (existing == null) {
+                existing = new java.util.concurrent.atomic.AtomicInteger(0);
+                activeServingKeys.put(cacheKey, existing);
+            }
+            existing.incrementAndGet();
         }
-        existing.incrementAndGet();
     }
 
     private void releaseActiveKey(String cacheKey) {
         if (cacheKey == null || cacheKey.isEmpty()) return;
-        java.util.concurrent.atomic.AtomicInteger ref = activeServingKeys.get(cacheKey);
-        if (ref != null && ref.decrementAndGet() <= 0) {
-            activeServingKeys.remove(cacheKey, ref);
+        synchronized (activeServingKeys) {
+            java.util.concurrent.atomic.AtomicInteger ref = activeServingKeys.get(cacheKey);
+            if (ref != null && ref.decrementAndGet() <= 0) {
+                activeServingKeys.remove(cacheKey);
+            }
         }
     }
 
     private java.util.Set<String> collectProtectedCacheKeys() {
         java.util.Set<String> out = new java.util.HashSet<>();
-        for (Map.Entry<String, java.util.concurrent.atomic.AtomicInteger> entry :
-                activeServingKeys.entrySet()) {
-            if (entry.getValue() != null && entry.getValue().get() > 0) {
-                out.add(entry.getKey());
+        synchronized (activeServingKeys) {
+            for (Map.Entry<String, java.util.concurrent.atomic.AtomicInteger> entry :
+                    activeServingKeys.entrySet()) {
+                if (entry.getValue() != null && entry.getValue().get() > 0) {
+                    out.add(entry.getKey());
+                }
             }
         }
         String latest = latestRegisteredKey;
@@ -294,9 +332,10 @@ public final class MediaDiskCache {
                             ? detectedMeta.finalUrl
                             : session.url,
                     effectiveHeaders(session, detectedMeta),
-                    false,
+                    hlsAdStripEnabled,
                     method,
-                    out);
+                    out,
+                    session.id);
         }
         if (detectedMeta != null
                 && detectedMeta.isDashManifest
@@ -372,7 +411,9 @@ public final class MediaDiskCache {
             long blockIndex = pos / BLOCK_SIZE;
             int offsetInBlock = (int) (pos % BLOCK_SIZE);
             byte[] cached = readCachedBlock(entryDir, blockIndex);
-            if (cached != null) {
+            int expectedBlockLen =
+                    (int) Math.min((long) BLOCK_SIZE, total - blockIndex * (long) BLOCK_SIZE);
+            if (cached != null && cached.length >= expectedBlockLen) {
                 if (offsetInBlock >= cached.length) break;
                 int available = cached.length - offsetInBlock;
                 int toWrite = (int) Math.min((long) available, (end - pos) + 1L);
@@ -458,7 +499,11 @@ public final class MediaDiskCache {
         }
         File blockFile = new File(entryDir, "b_" + blockIndex + ".bin");
         if (blockFile.isFile() && blockFile.length() > 0) {
-            return readFile(blockFile);
+            try {
+                return readFile(blockFile);
+            } catch (java.io.FileNotFoundException prunedConcurrently) {
+                return null;
+            }
         }
         return null;
     }
@@ -506,25 +551,61 @@ public final class MediaDiskCache {
                         ? ("bytes=" + missStart + "-")
                         : ("bytes=" + missStart + "-" + alignEnd);
 
-        try (UpstreamCall up =
-                openUpstreamCall(
-                        effectiveUrl(session, meta), effectiveHeaders(session, meta), rangeSpec)) {
+        String targetUrl = effectiveUrl(session, meta);
+        Map<String, String> targetHeaders = effectiveHeaders(session, meta);
+        UpstreamCall up = null;
+        try {
+            up = openUpstreamCall(targetUrl, targetHeaders, rangeSpec);
             int code = up.response.code();
-            if (code == 416) {
+            boolean staleRedirectedUrl =
+                    meta != null
+                            && meta.finalUrl != null
+                            && !meta.finalUrl.isEmpty()
+                            && !meta.finalUrl.equals(session.url)
+                            && (code == 403 || code == 410 || code == 412 || code >= 500);
+            if (staleRedirectedUrl) {
                 up.close();
+                up = null;
+                meta.finalUrl = "";
+                meta.effectiveHeaders = session.headers;
+                up = openUpstreamCall(session.url, session.headers, rangeSpec);
+            }
+        } catch (IOException openErr) {
+            if (up != null) {
+                try {
+                    up.close();
+                } catch (Throwable ignored) {
+                }
+                up = null;
+            }
+            if (meta != null
+                    && meta.finalUrl != null
+                    && !meta.finalUrl.isEmpty()
+                    && !meta.finalUrl.equals(session.url)) {
+                meta.finalUrl = "";
+                meta.effectiveHeaders = session.headers;
+                up = openUpstreamCall(session.url, session.headers, rangeSpec);
+            } else {
+                throw openErr;
+            }
+        }
+        try (UpstreamCall activeUp = up) {
+            int code = activeUp.response.code();
+            if (code == 416) {
+                activeUp.close();
                 return streamMissWithoutRange(
                         session, entryDir, meta, startPos, endPos, missStart, alignEnd, out);
             }
             if (code != 206 && code != 200) {
                 throw new IOException("Upstream block HTTP " + code);
             }
-            ResponseBody body = up.response.body();
+            ResponseBody body = activeUp.response.body();
             if (body == null) {
                 throw new IOException("Upstream empty body");
             }
             long streamPos;
             if (code == 206) {
-                long[] cr = LocalProxy.parseContentRange(up.response.header("Content-Range"));
+                long[] cr = LocalProxy.parseContentRange(activeUp.response.header("Content-Range"));
                 if (cr != null && cr[0] != missStart) {
                     throw new IOException(
                             "Upstream Content-Range mismatch: expected "
@@ -702,20 +783,51 @@ public final class MediaDiskCache {
 
     byte[] getOrFetchBlock(Session session, File entryDir, Meta meta, long blockIndex)
             throws IOException {
-        byte[] cached = readCachedBlock(entryDir, blockIndex);
-        if (cached != null && cached.length > 0) {
-            return cached;
-        }
         long blockStart = blockIndex * (long) BLOCK_SIZE;
         long blockEnd = Math.min(meta.contentLength - 1L, blockStart + BLOCK_SIZE - 1L);
         if (blockStart > blockEnd) return new byte[0];
+        int expectedLen = (int) (blockEnd - blockStart + 1L);
+        byte[] cached = readCachedBlock(entryDir, blockIndex);
+        if (cached != null && cached.length >= expectedLen) {
+            return cached;
+        }
 
-        try (UpstreamCall up =
-                openUpstreamCall(
-                        effectiveUrl(session, meta),
-                        effectiveHeaders(session, meta),
-                        "bytes=" + blockStart + "-" + blockEnd)) {
+        UpstreamCall up;
+        try {
+            up =
+                    openUpstreamCall(
+                            effectiveUrl(session, meta),
+                            effectiveHeaders(session, meta),
+                            "bytes=" + blockStart + "-" + blockEnd);
+        } catch (IOException firstErr) {
+            if (meta.finalUrl != null
+                    && !meta.finalUrl.isEmpty()
+                    && !meta.finalUrl.equals(session.url)) {
+                meta.finalUrl = "";
+                up =
+                        openUpstreamCall(
+                                session.url,
+                                session.headers,
+                                "bytes=" + blockStart + "-" + blockEnd);
+            } else {
+                throw firstErr;
+            }
+        }
+        try {
             int code = up.response.code();
+            if ((code == 403 || code == 410 || code == 412 || code >= 500)
+                    && meta.finalUrl != null
+                    && !meta.finalUrl.isEmpty()
+                    && !meta.finalUrl.equals(session.url)) {
+                up.close();
+                meta.finalUrl = "";
+                up =
+                        openUpstreamCall(
+                                session.url,
+                                session.headers,
+                                "bytes=" + blockStart + "-" + blockEnd);
+                code = up.response.code();
+            }
             if (code == 416) {
                 up.close();
                 return fetchBlockWithoutRange(session, meta, blockStart, blockEnd);
@@ -744,10 +856,12 @@ public final class MediaDiskCache {
                         readSliceFromFull(
                                 body.byteStream(), blockStart, (int) (blockEnd - blockStart + 1L));
             }
-            if (maxBytes > 0 && data.length > 0) {
+            if (maxBytes > 0 && data.length == expectedLen) {
                 enqueueBlockWrite(entryDir, blockIndex, data);
             }
             return data;
+        } finally {
+            up.close();
         }
     }
 
@@ -797,8 +911,9 @@ public final class MediaDiskCache {
                         meta.rangeSupported = false;
                         return meta;
                     }
-                    if (looksLikeHlsPayload(ct, firstBlock)
-                            && meta.contentLength <= 2 * 1024 * 1024) {
+                    boolean isHls = looksLikeHlsPayload(ct, firstBlock);
+                    boolean isDash = !isHls && looksLikeDashPayload(ct, firstBlock);
+                    if ((isHls || isDash) && meta.contentLength <= 2 * 1024 * 1024) {
                         byte[] rest =
                                 meta.contentLength > firstBlock.length
                                         ? readRemainingManifest(
@@ -820,12 +935,17 @@ public final class MediaDiskCache {
                                 }
                             }
                         }
-                        meta.isHlsManifest = true;
+                        if (isHls) meta.isHlsManifest = true;
+                        else meta.isDashManifest = true;
                         meta.prefetchedPayload = full;
                         meta.rangeSupported = false;
                         return meta;
                     }
-                    if (maxBytes > 0 && firstBlock.length > 0) {
+                    int expectedFirstLen =
+                            (int) Math.min((long) BLOCK_SIZE, meta.contentLength);
+                    if (maxBytes > 0
+                            && expectedFirstLen > 0
+                            && firstBlock.length == expectedFirstLen) {
                         writeAtomically(new File(entryDir, "b_0.bin"), firstBlock);
                     }
                     saveMeta(entryDir, meta);
@@ -836,58 +956,62 @@ public final class MediaDiskCache {
                 meta.contentLength = len;
                 meta.rangeSupported =
                         !gzip && "bytes".equalsIgnoreCase(resp.header("Accept-Ranges"));
-                InputStream in = gzip ? new GZIPInputStream(rawIn) : rawIn;
-                byte[] firstBlock = readExactUpTo(in, BLOCK_SIZE);
-                if (looksLikeHtmlPayload(ct, firstBlock)) {
-                    meta.isHtmlError = true;
-                    meta.rangeSupported = false;
-                    return meta;
-                }
-                if (looksLikeHlsPayload(ct, firstBlock)) {
-                    byte[] full =
-                            firstBlock.length >= BLOCK_SIZE
-                                    ? concatBytes(
-                                            firstBlock,
-                                            readRemainingManifest(
-                                                    in, 2 * 1024 * 1024 - firstBlock.length))
-                                    : firstBlock;
-                    meta.isHlsManifest = true;
-                    meta.prefetchedPayload = full;
-                    meta.rangeSupported = false;
-                    return meta;
-                }
-                if (looksLikeDashPayload(ct, firstBlock)) {
-                    byte[] full =
-                            firstBlock.length >= BLOCK_SIZE
-                                    ? concatBytes(
-                                            firstBlock,
-                                            readRemainingManifest(
-                                                    in, 2 * 1024 * 1024 - firstBlock.length))
-                                    : firstBlock;
-                    meta.isDashManifest = true;
-                    meta.prefetchedPayload = full;
-                    meta.rangeSupported = false;
-                    return meta;
-                }
-                if (!gzip && len > 0 && len <= BLOCK_SIZE && firstBlock.length == len) {
-                    meta.contentLength = firstBlock.length;
-                    meta.rangeSupported = true;
-                    if (maxBytes > 0 && firstBlock.length > 0) {
-                        writeAtomically(new File(entryDir, "b_0.bin"), firstBlock);
+                try (InputStream in = gzip ? new GZIPInputStream(rawIn) : rawIn) {
+                    byte[] firstBlock = readExactUpTo(in, BLOCK_SIZE);
+                    if (looksLikeHtmlPayload(ct, firstBlock)) {
+                        meta.isHtmlError = true;
+                        meta.rangeSupported = false;
+                        return meta;
                     }
-                    saveMeta(entryDir, meta);
-                    return meta;
-                }
-                if (!gzip && len > BLOCK_SIZE && meta.rangeSupported && firstBlock.length > 0) {
-                    if (maxBytes > 0) {
-                        writeAtomically(new File(entryDir, "b_0.bin"), firstBlock);
+                    if (looksLikeHlsPayload(ct, firstBlock)) {
+                        byte[] full =
+                                firstBlock.length >= BLOCK_SIZE
+                                        ? concatBytes(
+                                                firstBlock,
+                                                readRemainingManifest(
+                                                        in, 2 * 1024 * 1024 - firstBlock.length))
+                                        : firstBlock;
+                        meta.isHlsManifest = true;
+                        meta.prefetchedPayload = full;
+                        meta.rangeSupported = false;
+                        return meta;
                     }
-                    saveMeta(entryDir, meta);
-                    return meta;
-                }
-                if (!gzip && firstBlock.length > 0 && len < 0) {
-                    meta.rangeSupported = false;
-                    return meta;
+                    if (looksLikeDashPayload(ct, firstBlock)) {
+                        byte[] full =
+                                firstBlock.length >= BLOCK_SIZE
+                                        ? concatBytes(
+                                                firstBlock,
+                                                readRemainingManifest(
+                                                        in, 2 * 1024 * 1024 - firstBlock.length))
+                                        : firstBlock;
+                        meta.isDashManifest = true;
+                        meta.prefetchedPayload = full;
+                        meta.rangeSupported = false;
+                        return meta;
+                    }
+                    if (!gzip && len > 0 && len <= BLOCK_SIZE && firstBlock.length == len) {
+                        meta.contentLength = firstBlock.length;
+                        meta.rangeSupported = true;
+                        if (maxBytes > 0 && firstBlock.length > 0) {
+                            writeAtomically(new File(entryDir, "b_0.bin"), firstBlock);
+                        }
+                        saveMeta(entryDir, meta);
+                        return meta;
+                    }
+                    if (!gzip
+                            && len > BLOCK_SIZE
+                            && meta.rangeSupported
+                            && firstBlock.length == BLOCK_SIZE) {
+                        if (maxBytes > 0) {
+                            writeAtomically(new File(entryDir, "b_0.bin"), firstBlock);
+                        }
+                        saveMeta(entryDir, meta);
+                        return meta;
+                    }
+                    if (!gzip && firstBlock.length > 0 && len < 0) {
+                        meta.rangeSupported = false;
+                        return meta;
+                    }
                 }
             } else if (code == 416) {
                 meta.rangeSupported = false;
@@ -908,12 +1032,40 @@ public final class MediaDiskCache {
                             effectiveHeaders(session, meta),
                             rangeHeader);
         } catch (IOException e) {
-            AppLog.w("MediaDiskCache", "Upstream media connect failed", e);
-            LocalProxy.simple(out, 502, "Upstream media unavailable");
-            return false;
+            if (meta.finalUrl != null
+                    && !meta.finalUrl.isEmpty()
+                    && !meta.finalUrl.equals(session.url)) {
+                meta.finalUrl = "";
+                try {
+                    up = openUpstreamCall(session.url, session.headers, rangeHeader);
+                } catch (IOException e2) {
+                    AppLog.w("MediaDiskCache", "Upstream media connect failed", e2);
+                    LocalProxy.simple(out, 502, "Upstream media unavailable");
+                    return false;
+                }
+            } else {
+                AppLog.w("MediaDiskCache", "Upstream media connect failed", e);
+                LocalProxy.simple(out, 502, "Upstream media unavailable");
+                return false;
+            }
         }
         try {
             int code = up.response.code();
+            if ((code == 403 || code == 410 || code == 412 || code >= 500)
+                    && meta.finalUrl != null
+                    && !meta.finalUrl.isEmpty()
+                    && !meta.finalUrl.equals(session.url)) {
+                up.close();
+                meta.finalUrl = "";
+                try {
+                    up = openUpstreamCall(session.url, session.headers, rangeHeader);
+                } catch (IOException e2) {
+                    AppLog.w("MediaDiskCache", "Upstream media origin retry failed", e2);
+                    LocalProxy.simple(out, 502, "Upstream media unavailable");
+                    return false;
+                }
+                code = up.response.code();
+            }
             if (code == 416 && rangeHeader != null) {
                 up.close();
                 try {

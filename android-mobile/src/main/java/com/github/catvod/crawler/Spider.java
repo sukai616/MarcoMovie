@@ -64,15 +64,26 @@ public class Spider {
             new ConcurrentHashMap<>();
 
     private static final AtomicInteger DOH_THREAD_ID = new AtomicInteger(1);
-    private static final ExecutorService DOH_EXECUTOR =
-            Executors.newCachedThreadPool(
-                    r -> {
-                        Thread t =
-                                new Thread(
-                                        r, "marco-spider-doh-" + DOH_THREAD_ID.getAndIncrement());
-                        t.setDaemon(true);
-                        return t;
-                    });
+    private static final ExecutorService DOH_EXECUTOR = createBoundedDaemonPool("marco-spider-doh", 8);
+
+    private static ExecutorService createBoundedDaemonPool(final String prefix, int maxThreads) {
+        java.util.concurrent.ThreadPoolExecutor exec =
+                new java.util.concurrent.ThreadPoolExecutor(
+                        maxThreads,
+                        maxThreads,
+                        30L,
+                        TimeUnit.SECONDS,
+                        new java.util.concurrent.LinkedBlockingQueue<Runnable>(),
+                        r -> {
+                            Thread t =
+                                    new Thread(
+                                            r, prefix + "-" + DOH_THREAD_ID.getAndIncrement());
+                            t.setDaemon(true);
+                            return t;
+                        });
+        exec.allowCoreThreadTimeOut(true);
+        return exec;
+    }
 
     private static final Dns SAFE_DNS = Spider::resolveSafeDns;
 
@@ -107,13 +118,7 @@ public class Spider {
 
         private static OkHttpClient buildDohClient() {
             Dispatcher dispatcher =
-                    new Dispatcher(
-                            Executors.newCachedThreadPool(
-                                    r -> {
-                                        Thread t = new Thread(r, "marco-doh-http");
-                                        t.setDaemon(true);
-                                        return t;
-                                    }));
+                    new Dispatcher(createBoundedDaemonPool("marco-doh-http", 16));
             dispatcher.setMaxRequests(32);
             dispatcher.setMaxRequestsPerHost(8);
             return new OkHttpClient.Builder()
@@ -134,13 +139,7 @@ public class Spider {
 
         private static OkHttpClient buildSharedClient() {
             Dispatcher dispatcher =
-                    new Dispatcher(
-                            Executors.newCachedThreadPool(
-                                    r -> {
-                                        Thread t = new Thread(r, "marco-spider-http");
-                                        t.setDaemon(true);
-                                        return t;
-                                    }));
+                    new Dispatcher(createBoundedDaemonPool("marco-spider-http", 32));
             dispatcher.setMaxRequests(64);
             dispatcher.setMaxRequestsPerHost(16);
             OkHttpClient.Builder builder =
@@ -296,7 +295,26 @@ public class Spider {
                 return new ArrayList<>(won.addresses);
             }
         }
-        return Dns.SYSTEM.lookup(trimmed);
+        return preferIpv4First(Dns.SYSTEM.lookup(trimmed));
+    }
+
+    static List<InetAddress> preferIpv4First(List<InetAddress> addresses) {
+        if (addresses == null || addresses.size() <= 1) return addresses;
+        boolean hasV4 = false;
+        boolean hasV6 = false;
+        for (InetAddress addr : addresses) {
+            if (addr instanceof java.net.Inet4Address) hasV4 = true;
+            else if (addr instanceof java.net.Inet6Address) hasV6 = true;
+        }
+        if (!hasV4 || !hasV6) return addresses;
+        List<InetAddress> ordered = new ArrayList<>(addresses.size());
+        for (InetAddress addr : addresses) {
+            if (addr instanceof java.net.Inet4Address) ordered.add(addr);
+        }
+        for (InetAddress addr : addresses) {
+            if (!(addr instanceof java.net.Inet4Address)) ordered.add(addr);
+        }
+        return ordered;
     }
 
     private static void cacheDnsAnswer(String key, DohAnswer answer) {
@@ -329,10 +347,20 @@ public class Spider {
         ExecutorCompletionService<DohAnswer> completion =
                 new ExecutorCompletionService<>(DOH_EXECUTOR);
         List<Future<DohAnswer>> futures = new ArrayList<>(endpoints.length);
+        final List<okhttp3.Call> activeCalls = new ArrayList<>(endpoints.length);
+        final java.util.concurrent.atomic.AtomicBoolean raceFinished =
+                new java.util.concurrent.atomic.AtomicBoolean(false);
         for (final String endpoint : endpoints) {
             if (endpoint == null || endpoint.trim().isEmpty()) continue;
             Callable<DohAnswer> task =
-                    () -> querySingleDoh(endpoint.trim(), asciiHost, originalHost, dnsParam);
+                    () ->
+                            querySingleDoh(
+                                    endpoint.trim(),
+                                    asciiHost,
+                                    originalHost,
+                                    dnsParam,
+                                    activeCalls,
+                                    raceFinished);
             try {
                 futures.add(completion.submit(task));
             } catch (RuntimeException ignored) {
@@ -360,6 +388,15 @@ public class Spider {
         } catch (InterruptedException ie) {
             Thread.currentThread().interrupt();
         } finally {
+            synchronized (activeCalls) {
+                raceFinished.set(true);
+                for (okhttp3.Call c : activeCalls) {
+                    try {
+                        c.cancel();
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }
             for (Future<DohAnswer> f : futures) {
                 f.cancel(true);
             }
@@ -368,7 +405,12 @@ public class Spider {
     }
 
     private static DohAnswer querySingleDoh(
-            String endpoint, String asciiHost, String originalHost, String dnsParam)
+            String endpoint,
+            String asciiHost,
+            String originalHost,
+            String dnsParam,
+            List<okhttp3.Call> activeCalls,
+            java.util.concurrent.atomic.AtomicBoolean raceFinished)
             throws Exception {
         boolean allowLoopback = isLoopbackEndpoint(endpoint);
         String sep = endpoint.contains("?") ? "&" : "?";
@@ -380,7 +422,16 @@ public class Spider {
                         .header("User-Agent", "okhttp/3.15")
                         .get()
                         .build();
-        try (Response response = DohClientHolder.INSTANCE.newCall(request).execute()) {
+        okhttp3.Call call = DohClientHolder.INSTANCE.newCall(request);
+        if (activeCalls != null) {
+            synchronized (activeCalls) {
+                if (raceFinished != null && raceFinished.get()) {
+                    return null;
+                }
+                activeCalls.add(call);
+            }
+        }
+        try (Response response = call.execute()) {
             if (!response.isSuccessful()) return null;
             ResponseBody body = response.body();
             if (body == null) return null;
