@@ -327,14 +327,98 @@ final class PlaybackController {
         return res != null ? res.bookmark : null;
     }
 
-    private static Cms.Site findPushSite(MainActivity a) {
-        if (a == null || a.config == null) return null;
-        for (Cms.Site site : a.config.sites) {
-            if (site.api != null
-                    && site.api.toLowerCase(Locale.ROOT).contains("push")
-                    && a.available(site)) {
-                return site;
+    static Cms.Site findPushSite(MainActivity a) {
+        return PanSearchSupport.findPushSite(a);
+    }
+
+    private static final class PushPlayerAttempt {
+        final JSONObject result;
+        final Cms.Episode episode;
+        final Cms.Site site;
+
+        PushPlayerAttempt(JSONObject result, Cms.Episode episode, Cms.Site site) {
+            this.result = result;
+            this.episode = episode;
+            this.site = site;
+        }
+    }
+
+    /**
+     * Resolves a {@code push://...} or raw cloud-drive share URL via {@code push_agent} with
+     * bounded recursion depth, cycle protection, and multi-line candidate fallback.
+     */
+    private static PushPlayerAttempt resolveShareOrPushTarget(
+            MainActivity a,
+            Cms.Episode chosenEp,
+            int preferredEpisodeIndex,
+            String rawTarget,
+            PlayerProbeBudget probes,
+            DanmuOwnership.RequestContext danmuCtx,
+            java.util.Set<String> visitedTargets,
+            int hopDepth)
+            throws Exception {
+        if (hopDepth >= PanSearchSupport.MAX_PUSH_HOPS || rawTarget == null) return null;
+        String cleanTarget = PanSearchSupport.stripPushScheme(rawTarget);
+        if (cleanTarget.isEmpty() || !visitedTargets.add(cleanTarget)) return null;
+        Cms.Site pushSite = findPushSite(a);
+        if (pushSite == null) return null;
+        SourceEngine pushEngine = a.engine(pushSite);
+        Cms.Listing pushList = Cms.listing(pushEngine.detail(cleanTarget));
+        if (pushList.videos.isEmpty() || pushList.videos.get(0).lines.isEmpty()) return null;
+        List<PanSearchSupport.PushLineCandidate> candidates =
+                PanSearchSupport.selectPushLineCandidates(
+                        pushList.videos.get(0).lines, preferredEpisodeIndex);
+        PushPlayerAttempt lastAttempt = null;
+        Throwable lastErr = null;
+        for (PanSearchSupport.PushLineCandidate cand : candidates) {
+            if (probes != null && !probes.remember(pushSite, cand.flag, cand.episode.url)) {
+                continue;
             }
+            try {
+                JSONObject pushRes;
+                DanmuOwnership.RequestContext prevScope =
+                        DanmuOwnership.GLOBAL.bindThreadScope(danmuCtx);
+                try {
+                    pushRes = new JSONObject(pushEngine.player(cand.flag, cand.episode.url));
+                } finally {
+                    DanmuOwnership.GLOBAL.restoreThreadScope(prevScope);
+                }
+                Cms.Episode epRes = pluginEpisode(pushSite, chosenEp, pushRes);
+                String u = epRes.url == null ? "" : epRes.url.trim();
+                String rawResUrl = pushRes.optString("url", "").trim();
+                String shareCheck = !u.isEmpty() ? u : rawResUrl;
+                if (PanSearchSupport.isShareOrPushTarget(shareCheck)) {
+                    PushPlayerAttempt nested =
+                            resolveShareOrPushTarget(
+                                    a,
+                                    chosenEp,
+                                    preferredEpisodeIndex,
+                                    shareCheck,
+                                    probes,
+                                    danmuCtx,
+                                    visitedTargets,
+                                    hopDepth + 1);
+                    if (nested != null) return nested;
+                }
+                lastAttempt = new PushPlayerAttempt(pushRes, epRes, pushSite);
+                boolean playable =
+                        !u.isEmpty()
+                                && !Cms.isNetdiskSharePage(u)
+                                && !PanSearchSupport.isPushUrl(u)
+                                && ((pushRes.optInt("parse", 0) != 0
+                                                || pushRes.optInt("jx", 0) != 0)
+                                        || ((Cms.isMedia(u) || u.startsWith("magnet:?"))
+                                                && ensureReachablePlayableUrl(pushSite, epRes)));
+                if (playable) return lastAttempt;
+            } catch (Throwable e) {
+                propagateLoginRequired(e);
+                lastErr = e;
+            }
+        }
+        if (lastAttempt != null) return lastAttempt;
+        if (lastErr instanceof Exception) throw (Exception) lastErr;
+        if (lastErr != null) {
+            throw new java.io.IOException("推送播放解析失败：" + lastErr.getClass().getSimpleName(), lastErr);
         }
         return null;
     }
@@ -1589,7 +1673,9 @@ final class PlaybackController {
                 a.resumeAt = savedMatch.resumePositionMs;
             }
         }
-        if (s.supported()) {
+        final Cms.Site effectivePrimarySite =
+                (line != null && line.playbackSite != null) ? line.playbackSite : s;
+        if (effectivePrimarySite.supported()) {
             String rewrittenEpUrl = LocalProxy.rewrite(ep.url);
             String cleanPath =
                     rewrittenEpUrl == null
@@ -1599,37 +1685,44 @@ final class PlaybackController {
                     cleanPath.endsWith(".html")
                             || cleanPath.endsWith(".htm")
                             || cleanPath.endsWith(".shtml")
-                            || cleanPath.contains("/share/");
+                            || cleanPath.contains("/share/")
+                            || Cms.isNetdiskSharePage(rewrittenEpUrl)
+                            || PanSearchSupport.isPushUrl(rewrittenEpUrl);
             if (!Cms.isNetdiskSharePage(rewrittenEpUrl)
+                    && !PanSearchSupport.isPushUrl(rewrittenEpUrl)
                     && (Cms.isDirectStreamUrl(rewrittenEpUrl)
-                            || (!s.requiresParser
+                            || (!effectivePrimarySite.requiresParser
                                     && Cms.isMedia(rewrittenEpUrl)
                                     && !looksLikeWebPage))) {
                 openPlayer(a, s, v, ep);
                 return;
             }
-            if (v != null && v.lines != null) {
-                java.util.Set<String> triedLines = readTriedLineNames(ep, line);
-                for (Cms.Line sibling : v.lines) {
-                    if (sibling == null
-                            || sibling == line
-                            || (sibling.name != null && triedLines.contains(sibling.name.trim())))
-                        continue;
-                    Cms.Episode match = findMatchingEpisode(sibling, line, ep);
-                    if (match != null && Cms.isDirectStreamUrl(LocalProxy.rewrite(match.url))) {
-                        MediaOptions.copyRecoveryState(ep, match);
-                        recordTriedLineNames(match, triedLines);
-                        a.activeLine = sibling;
-                        a.activeEpisode = match;
-                        beginDanmuContext(a, s, v, sibling, match, true);
-                        rememberEpisodeOnBackStack(a, sibling, match);
-                        openPlayer(a, s, v, match);
-                        return;
+            if (!PanSearchSupport.isShareOrPushTarget(rewrittenEpUrl)) {
+                if (v != null && v.lines != null) {
+                    java.util.Set<String> triedLines = readTriedLineNames(ep, line);
+                    for (Cms.Line sibling : v.lines) {
+                        if (sibling == null
+                                || sibling == line
+                                || (sibling.name != null
+                                        && triedLines.contains(sibling.name.trim()))) continue;
+                        Cms.Episode match = findMatchingEpisode(sibling, line, ep);
+                        if (match != null
+                                && Cms.isDirectStreamUrl(LocalProxy.rewrite(match.url))
+                                && !Cms.isNetdiskSharePage(LocalProxy.rewrite(match.url))) {
+                            MediaOptions.copyRecoveryState(ep, match);
+                            recordTriedLineNames(match, triedLines);
+                            a.activeLine = sibling;
+                            a.activeEpisode = match;
+                            beginDanmuContext(a, s, v, sibling, match, true);
+                            rememberEpisodeOnBackStack(a, sibling, match);
+                            openPlayer(a, s, v, match);
+                            return;
+                        }
                     }
                 }
+                resolveCmsWithParser(a, s, v, ep, effectivePrimarySite.playUrl);
+                return;
             }
-            resolveCmsWithParser(a, s, v, ep, s.playUrl);
-            return;
         }
         if (a.playbackLoading != null) return;
         showPlaybackLoading(a);
@@ -1640,9 +1733,13 @@ final class PlaybackController {
                         PLAYER_RESOLVE,
                         () -> {
                             try {
-                                Cms.Site targetSite = s;
+                                Cms.Site targetSite = effectivePrimarySite;
                                 Cms.Line chosenLine = line;
                                 Cms.Episode chosenEp = ep;
+                                int preferredEpIdx =
+                                        (line != null && line.episodes != null && ep != null)
+                                                ? Math.max(0, line.episodes.indexOf(ep))
+                                                : 0;
                                 java.util.Set<String> triedSibs = readTriedLineNames(ep, line);
                                 // Proactive dead-GO-proxy bypass: on 32-bit TVs where aliproxy
                                 // (127.0.0.1:10078) cannot execute, GO原画 lines return local
@@ -1684,89 +1781,73 @@ final class PlaybackController {
                                 }
                                 String targetFlag = chosenLine != null ? chosenLine.name : "";
                                 String targetId = chosenEp.url != null ? chosenEp.url : "";
-                                if (targetId.regionMatches(true, 0, "push://", 0, 7)) {
-                                    Cms.Site pushSite = findPushSite(a);
-                                    if (pushSite != null) {
-                                        targetSite = pushSite;
-                                        String pushTarget = targetId.substring(7);
-                                        Cms.Listing pushList =
-                                                Cms.listing(a.engine(pushSite).detail(pushTarget));
-                                        if (!pushList.videos.isEmpty()
-                                                && !pushList.videos.get(0).lines.isEmpty()
-                                                && !pushList.videos
-                                                        .get(0)
-                                                        .lines
-                                                        .get(0)
-                                                        .episodes
-                                                        .isEmpty()) {
-                                            Cms.Line pLine = pushList.videos.get(0).lines.get(0);
-                                            targetFlag = pLine.name;
-                                            targetId = pLine.episodes.get(0).url;
-                                        }
-                                    }
+                                if (chosenLine != null && chosenLine.playbackSite != null) {
+                                    targetSite = chosenLine.playbackSite;
                                 }
                                 JSONObject result = null;
                                 Cms.Episode resolvedCandidate = null;
                                 Exception primaryError = null;
                                 PlayerProbeBudget probes = new PlayerProbeBudget();
+                                java.util.Set<String> visitedPushTargets =
+                                        new java.util.LinkedHashSet<>();
                                 probes.remember(targetSite, targetFlag, targetId);
                                 try {
-                                    DanmuOwnership.RequestContext prevScope =
-                                            DanmuOwnership.GLOBAL.bindThreadScope(resolveDanmuCtx);
-                                    try {
-                                        result =
-                                                new JSONObject(
-                                                        a.engine(targetSite)
-                                                                .player(targetFlag, targetId));
-                                    } finally {
-                                        DanmuOwnership.GLOBAL.restoreThreadScope(prevScope);
+                                    if (PanSearchSupport.isShareOrPushTarget(targetId)) {
+                                        PushPlayerAttempt pushed =
+                                                resolveShareOrPushTarget(
+                                                        a,
+                                                        chosenEp,
+                                                        preferredEpIdx,
+                                                        targetId,
+                                                        probes,
+                                                        resolveDanmuCtx,
+                                                        visitedPushTargets,
+                                                        0);
+                                        if (pushed != null) {
+                                            targetSite = pushed.site;
+                                            result = pushed.result;
+                                            resolvedCandidate = pushed.episode;
+                                        }
                                     }
-                                    resolvedCandidate = pluginEpisode(targetSite, chosenEp, result);
-                                    if (resolvedCandidate.url.regionMatches(
-                                            true, 0, "push://", 0, 7)) {
-                                        Cms.Site pushSite = findPushSite(a);
-                                        if (pushSite != null) {
-                                            String pushTarget = resolvedCandidate.url.substring(7);
-                                            Cms.Listing pushList =
-                                                    Cms.listing(
-                                                            a.engine(pushSite).detail(pushTarget));
-                                            if (!pushList.videos.isEmpty()
-                                                    && !pushList.videos.get(0).lines.isEmpty()
-                                                    && !pushList.videos
-                                                            .get(0)
-                                                            .lines
-                                                            .get(0)
-                                                            .episodes
-                                                            .isEmpty()) {
-                                                Cms.Line pLine =
-                                                        pushList.videos.get(0).lines.get(0);
-                                                if (!probes.remember(
-                                                        pushSite,
-                                                        pLine.name,
-                                                        pLine.episodes.get(0).url)) {
-                                                    throw new java.io.IOException(
-                                                            "此剧集的推送播放地址无效或重复");
-                                                }
-                                                JSONObject pushRes;
-                                                DanmuOwnership.RequestContext prevPushScope =
-                                                        DanmuOwnership.GLOBAL.bindThreadScope(
-                                                                resolveDanmuCtx);
-                                                try {
-                                                    pushRes =
-                                                            new JSONObject(
-                                                                    a.engine(pushSite)
-                                                                            .player(
-                                                                                    pLine.name,
-                                                                                    pLine.episodes
-                                                                                            .get(0)
-                                                                                            .url));
-                                                } finally {
-                                                    DanmuOwnership.GLOBAL.restoreThreadScope(
-                                                            prevPushScope);
-                                                }
-                                                resolvedCandidate =
-                                                        pluginEpisode(pushSite, chosenEp, pushRes);
-                                                result = pushRes;
+                                    if (resolvedCandidate == null && !targetSite.supported()) {
+                                        DanmuOwnership.RequestContext prevScope =
+                                                DanmuOwnership.GLOBAL.bindThreadScope(
+                                                        resolveDanmuCtx);
+                                        try {
+                                            result =
+                                                    new JSONObject(
+                                                            a.engine(targetSite)
+                                                                    .player(targetFlag, targetId));
+                                        } finally {
+                                            DanmuOwnership.GLOBAL.restoreThreadScope(prevScope);
+                                        }
+                                        resolvedCandidate =
+                                                pluginEpisode(targetSite, chosenEp, result);
+                                        String postUrl =
+                                                resolvedCandidate.url == null
+                                                        ? ""
+                                                        : resolvedCandidate.url.trim();
+                                        String rawPostUrl =
+                                                result != null
+                                                        ? result.optString("url", "").trim()
+                                                        : "";
+                                        String shareCheck =
+                                                !postUrl.isEmpty() ? postUrl : rawPostUrl;
+                                        if (PanSearchSupport.isShareOrPushTarget(shareCheck)) {
+                                            PushPlayerAttempt pushed =
+                                                    resolveShareOrPushTarget(
+                                                            a,
+                                                            chosenEp,
+                                                            preferredEpIdx,
+                                                            shareCheck,
+                                                            probes,
+                                                            resolveDanmuCtx,
+                                                            visitedPushTargets,
+                                                            0);
+                                            if (pushed != null) {
+                                                targetSite = pushed.site;
+                                                result = pushed.result;
+                                                resolvedCandidate = pushed.episode;
                                             }
                                         }
                                     }
@@ -1785,20 +1866,20 @@ final class PlaybackController {
                                                             e);
                                 }
 
+                                String primaryCandUrl =
+                                        resolvedCandidate == null || resolvedCandidate.url == null
+                                                ? ""
+                                                : resolvedCandidate.url.trim();
                                 boolean primaryPlayable =
-                                        resolvedCandidate != null
-                                                && resolvedCandidate.url != null
-                                                && !resolvedCandidate.url.trim().isEmpty()
+                                        !primaryCandUrl.isEmpty()
+                                                && !Cms.isNetdiskSharePage(primaryCandUrl)
+                                                && !PanSearchSupport.isPushUrl(primaryCandUrl)
                                                 && ((result != null
                                                                 && (result.optInt("parse", 0) != 0
                                                                         || result.optInt("jx", 0)
                                                                                 != 0))
-                                                        || ((Cms.isMedia(
-                                                                                resolvedCandidate
-                                                                                        .url.trim())
-                                                                        || resolvedCandidate
-                                                                                .url
-                                                                                .trim()
+                                                        || ((Cms.isMedia(primaryCandUrl)
+                                                                        || primaryCandUrl
                                                                                 .startsWith(
                                                                                         "magnet:?"))
                                                                 && ensureReachablePlayableUrl(
@@ -1957,11 +2038,15 @@ final class PlaybackController {
                                                 DanmuOwnership.RequestContext prevAltScope =
                                                         DanmuOwnership.GLOBAL.bindThreadScope(
                                                                 altCtx);
+                                                Cms.Site altSite =
+                                                        altLine.playbackSite != null
+                                                                ? altLine.playbackSite
+                                                                : s;
                                                 JSONObject altRes;
                                                 try {
                                                     altRes =
                                                             new JSONObject(
-                                                                    a.engine(s)
+                                                                    a.engine(altSite)
                                                                             .player(
                                                                                     altLine.name,
                                                                                     altEp.url));
@@ -1970,12 +2055,14 @@ final class PlaybackController {
                                                             prevAltScope);
                                                 }
                                                 Cms.Episode altResolved =
-                                                        pluginEpisode(s, altEp, altRes);
+                                                        pluginEpisode(altSite, altEp, altRes);
                                                 String altUrl =
                                                         altResolved.url == null
                                                                 ? ""
                                                                 : altResolved.url.trim();
                                                 if (!altUrl.isEmpty()
+                                                        && !Cms.isNetdiskSharePage(altUrl)
+                                                        && !PanSearchSupport.isPushUrl(altUrl)
                                                         && ((altRes.optInt("parse", 0) != 0
                                                                         || altRes.optInt("jx", 0)
                                                                                 != 0)
@@ -1984,7 +2071,8 @@ final class PlaybackController {
                                                                                         .startsWith(
                                                                                                 "magnet:?"))
                                                                         && ensureReachablePlayableUrl(
-                                                                                s, altResolved)))) {
+                                                                                altSite,
+                                                                                altResolved)))) {
                                                     result = altRes;
                                                     resolvedCandidate = altResolved;
                                                     chosenLine = altLine;
@@ -2958,7 +3046,7 @@ final class PlaybackController {
         else retained = null;
         releasePlayer(a, true);
         a.activeDanmuContext = pageDanmuCtx;
-        CrashReportStore.notePlayerState(a, CrashReportStore.ExitPhase.PLAYER_OPENING);
+        CrashReportStore.notePlayerOpeningStage(a, "ENTER_PAGE");
         try {
             android.app.ActivityManager am =
                     (android.app.ActivityManager)
@@ -2974,6 +3062,27 @@ final class PlaybackController {
                 ImageLoader.clearWallpaperCache();
                 ImmersivePoster.trimMemory(
                         android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW);
+                GlobalSearchScreen.trimMemory(
+                        android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL);
+                TvOnlineSuggest.clearCache();
+                TvMediaBadgePacks.clearCache();
+                if (a.retainedHistoryRoot != a.root) {
+                    a.detachRetainedHistoryRoot();
+                }
+                String activeSiteKey =
+                        a.prefs == null ? "" : a.prefs.getString(Prefs.SELECTED_SITE, "");
+                MainActivity.trimNonActiveHomeSnapshots(a.homeData, activeSiteKey);
+                for (MainActivity.Screen bs : a.back) {
+                    if (bs == null) continue;
+                    if (bs.retainedHome != null && bs.retainedHome.retainedRoot != a.root) {
+                        bs.retainedHome.trimOccludedCaches(
+                                android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL);
+                    }
+                    if (bs.retainedSearch != null && bs.retainedSearch.retainedRoot != a.root) {
+                        bs.retainedSearch.trimOccludedMemory(
+                                android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL);
+                    }
+                }
             } else if (trimMode == PRE_PLAYBACK_TRIM_SOFT) {
                 UiCompat.trimCache(a.images, a.images.maxSize() / 2);
                 ImmersivePoster.trimMemory(
@@ -3479,9 +3588,8 @@ final class PlaybackController {
                                                                 ready instanceof MpvPlayer,
                                                                 a.foreground);
                                                 a.player = ready;
-                                                CrashReportStore.notePlayerState(
-                                                        a,
-                                                        CrashReportStore.ExitPhase.PLAYER_OPENING);
+                                                CrashReportStore.notePlayerOpeningStage(
+                                                        a, "ATTACH_PREPARE");
                                                 if (a.isTvDevice()) {
                                                     ready.setOnPlayIntentListener(
                                                             wantsPlayback -> {
@@ -3828,6 +3936,15 @@ final class PlaybackController {
                                                                 surface.setHdrContent(hdr);
                                                                 VideoOutput.setWindowHdrMode(
                                                                         a, hdrSurface);
+                                                                outputState.setHighResolutionOrHdr(
+                                                                        a.isTvDevice()
+                                                                                && (hdr
+                                                                                        || mp
+                                                                                                        .getVideoWidth()
+                                                                                                >= 3840
+                                                                                        || mp
+                                                                                                        .getVideoHeight()
+                                                                                                >= 2160));
                                                                 outputState.onForegroundChanged(
                                                                         a.foreground,
                                                                         SystemClock
@@ -5727,6 +5844,13 @@ final class PlaybackController {
             Surface curSurface =
                     activeSurface != null && activeSurface.length > 0 ? activeSurface[0] : null;
             boolean mpvVoOk = isMpvVoConfigured(a.player, curSurface);
+            boolean uhdOrHdrTv =
+                    a.isTvDevice()
+                            && a.player != null
+                            && (a.player.isHdrVideo()
+                                    || a.player.getVideoWidth() >= 3840
+                                    || a.player.getVideoHeight() >= 2160);
+            outputState.setHighResolutionOrHdr(uhdOrHdrTv);
             outputState.onForegroundChanged(a.foreground, nowMs);
             PlaybackOutputState.WatchdogAction action =
                     outputState.evaluateWatchdog(nowMs, mpvVoOk);
@@ -5777,7 +5901,12 @@ final class PlaybackController {
                     } else if (surface != null
                             && surface.usesSurfaceView()
                             && !dvMpvSwDecode
-                            && !ep.media.optBoolean("_videoOutputFallback")) {
+                            && !ep.media.optBoolean("_videoOutputFallback")
+                            && shouldAllowBlackScreenTextureViewFallback(
+                                    a.isTvDevice(),
+                                    a.player != null && a.player.isHdrVideo(),
+                                    a.player != null ? a.player.getVideoWidth() : 0,
+                                    a.player != null ? a.player.getVideoHeight() : 0)) {
                         ep.media.put("_videoOutputFallback", true);
                         canFallback = true;
                     } else if (a.player instanceof SystemPlayer
@@ -6351,6 +6480,19 @@ final class PlaybackController {
                         : qualities.optJSONObject(episode.media.optInt("_qualityIdx", 0));
         String url = line == null ? episode.url : line.optString("url", episode.url);
         LiveController.openLiveLine(a, site, video, episode, url);
+    }
+
+    /**
+     * Guards TV 4K UHD and HDR hardware streams from auto-downgrading from {@code SurfaceView} to
+     * {@code TextureView} during black-screen watchdog recovery: on TV SoCs (MStar/OPPO/Amlogic/
+     * MediaTek), {@code TextureView} drops HDR10 hardware dataspace and forces 4K frames through
+     * GPU composition, causing severe frame drops (Issue #352).
+     */
+    static boolean shouldAllowBlackScreenTextureViewFallback(
+            boolean tvDevice, boolean hdrVideo, int videoWidth, int videoHeight) {
+        if (!tvDevice) return true;
+        if (hdrVideo) return false;
+        return videoWidth < 3840 && videoHeight < 2160;
     }
 
     static void showLivePlaybackFailure(MainActivity a, String reason) {

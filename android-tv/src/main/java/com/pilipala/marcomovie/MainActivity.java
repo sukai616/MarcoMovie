@@ -307,6 +307,17 @@ public final class MainActivity extends Activity {
     DanmuOwnership.RequestContext activeDanmuContext;
     final TvSourceCheck tvSourceCheck = new TvSourceCheck();
     GlobalSearchScreen searchScreen;
+    static final String ACTION_EXTERNAL_SEARCH = TvExternalSearch.ACTION_EXTERNAL_SEARCH;
+    static final String EXTRA_SEARCH_KEYWORD = TvExternalSearch.EXTRA_KEYWORD;
+    static final int REQUEST_VOICE_SEARCH = 42;
+    private static final String STATE_PENDING_EXTERNAL_SEARCH = "pending_external_search_kw";
+    private String pendingExternalSearchKeyword = "";
+    private long lastExternalSearchAcceptedMs = 0L;
+    private VoiceSearchCallback pendingVoiceCallback;
+
+    interface VoiceSearchCallback {
+        void onVoiceKeyword(String keyword);
+    }
     Dialog sourceDialog, accountDialog;
     SourcePicker.Origin activePickerOrigin;
     final HomeSourceSwitchAnchor.LoadingGuardTracker loadingGuard =
@@ -1579,6 +1590,16 @@ public final class MainActivity extends Activity {
             ensurePhoneticInitialized();
         }
         layoutIntro = b == null || b.getBoolean("layout_initial_launch", false);
+        if (b != null) {
+            pendingExternalSearchKeyword =
+                    SearchInputServer.sanitizeKeyword(
+                            b.getString(STATE_PENDING_EXTERNAL_SEARCH, ""));
+        }
+        String launchExternalKeyword = extractExternalSearchKeyword(getIntent());
+        if (!launchExternalKeyword.isEmpty()) {
+            pendingExternalSearchKeyword = launchExternalKeyword;
+            stripExternalSearchIntent(getIntent());
+        }
         root = newGlassBackdropRoot();
         root.setBackgroundColor(DARK);
         presentRoot(root, false);
@@ -1928,6 +1949,7 @@ public final class MainActivity extends Activity {
         startupHomeCache = null;
         layoutReady = true;
         CrashReportStore.noteExitState(this, CrashReportStore.ExitPhase.HOME_READY, -1, -1);
+        final boolean externalSearchLaunched = dispatchPendingExternalSearchIfReady();
         ui.postDelayed(() -> worker.execute(() -> clearStartupBootGuard(getCacheDir())), 3500);
         ui.postDelayed(
                 () -> {
@@ -1983,11 +2005,13 @@ public final class MainActivity extends Activity {
             toast("检测到连续异常退出，已清理临时缓存并重置片源");
         } else if (priorBootCrashes == 1) {
             toast("检测到上次异常退出，已自动清理临时缓存");
-        } else if (!privateMode
+        } else if (!externalSearchLaunched
+                && !privateMode
                 && OnboardingScreen.shouldShow(MainActivity.this)
                 && (!isTvDevice() || isFreshTvGuideInstall())) {
             showOnboarding(false);
-        } else if (!privateMode
+        } else if (!externalSearchLaunched
+                && !privateMode
                 && isTvDevice()
                 && TvOfficialNotice.shouldShowOnLaunch(MainActivity.this)) {
             TvOfficialNotice.showFirstLaunchDialog(MainActivity.this);
@@ -2217,7 +2241,139 @@ public final class MainActivity extends Activity {
     @Override
     protected void onSaveInstanceState(Bundle out) {
         out.putBoolean("layout_initial_launch", !layoutReady && layoutIntro);
+        if (pendingExternalSearchKeyword != null && !pendingExternalSearchKeyword.isEmpty()) {
+            out.putString(STATE_PENDING_EXTERNAL_SEARCH, pendingExternalSearchKeyword);
+        }
         super.onSaveInstanceState(out);
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        if (intent == null) return;
+        setIntent(intent);
+        String kw = extractExternalSearchKeyword(intent);
+        if (!kw.isEmpty()) {
+            stripExternalSearchIntent(intent);
+            handleExternalSearchKeyword(kw);
+        }
+    }
+
+    static String extractExternalSearchKeyword(Intent intent) {
+        if (intent == null) return "";
+        String action = intent.getAction();
+        if (!TvExternalSearch.isSupportedSearchAction(action)) return "";
+        String kw = null;
+        String query = null;
+        try {
+            kw = intent.getStringExtra(TvExternalSearch.EXTRA_KEYWORD);
+            query = intent.getStringExtra(TvExternalSearch.EXTRA_QUERY);
+        } catch (Throwable ignored) {
+            return "";
+        }
+        return TvExternalSearch.resolveKeyword(action, kw, query);
+    }
+
+    private static void stripExternalSearchIntent(Intent intent) {
+        if (intent == null) return;
+        try {
+            if (TvExternalSearch.isSupportedSearchAction(intent.getAction())) {
+                intent.setAction(Intent.ACTION_MAIN);
+            }
+            intent.removeExtra(TvExternalSearch.EXTRA_KEYWORD);
+            intent.removeExtra(TvExternalSearch.EXTRA_QUERY);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private boolean isExternalSearchEnabled() {
+        return prefs == null || prefs.getBoolean(Prefs.TV_EXTERNAL_SEARCH_ENABLED, true);
+    }
+
+    private boolean dispatchPendingExternalSearchIfReady() {
+        if (!layoutReady
+                || pendingExternalSearchKeyword == null
+                || pendingExternalSearchKeyword.isEmpty()) {
+            return false;
+        }
+        String kw = pendingExternalSearchKeyword;
+        pendingExternalSearchKeyword = "";
+        return handleExternalSearchKeyword(kw);
+    }
+
+    private void dismissTransientDialogsForExternalSearch() {
+        dismissOnboarding();
+        NetdiskQrBubble.dismissActive(false);
+        TvQrInputHelper.dismissActive();
+        if (sourceDialog != null) {
+            try {
+                if (sourceDialog.isShowing()) sourceDialog.dismiss();
+            } catch (Throwable ignored) {
+            }
+            sourceDialog = null;
+        }
+        if (appDialog != null) {
+            try {
+                if (appDialog.isShowing()) appDialog.dismiss();
+            } catch (Throwable ignored) {
+            }
+            appDialog = null;
+        }
+        if (accountDialog != null) {
+            try {
+                if (accountDialog.isShowing()) accountDialog.dismiss();
+            } catch (Throwable ignored) {
+            }
+            accountDialog = null;
+        }
+    }
+
+    boolean handleExternalSearchKeyword(String rawKeyword) {
+        String kw = SearchInputServer.sanitizeKeyword(rawKeyword);
+        if (kw.isEmpty()) return false;
+        if (!isExternalSearchEnabled()) {
+            toast("外部搜索入口已在「设置 → 片源与直播」中关闭");
+            return false;
+        }
+        if (privateMode) {
+            toast("隐私空间下已拦截外部搜索请求");
+            return false;
+        }
+        if (RemoteNoticeManager.isAnyDialogShowing()) {
+            return false;
+        }
+        if (!layoutReady) {
+            pendingExternalSearchKeyword = kw;
+            return false;
+        }
+        long now = SystemClock.elapsedRealtime();
+        if (!TvExternalSearch.shouldDispatch(
+                true, false, false, kw, now, lastExternalSearchAcceptedMs)) {
+            return false;
+        }
+        lastExternalSearchAcceptedMs = now;
+        if (config == null && (privateMode || PanSearchHub.totalConfiguredCount(this) == 0)) {
+            toast("请先导入片源配置或添加盘搜地址后再发起搜索");
+            return false;
+        }
+        clearPlaybackLoading();
+        if ((current != null && (current.player || current.liveScreen))
+                || player != null
+                || miniMode) {
+            if (!back.isEmpty()) {
+                leavePlayback();
+            }
+            if (player != null) {
+                releasePlayer();
+            }
+        }
+        dismissTransientDialogsForExternalSearch();
+        if (searchScreen != null && searchScreen.current()) {
+            searchScreen.applyExternalSearch(kw);
+            return true;
+        }
+        openSearch(kw);
+        return true;
     }
 
     int dp(float x) {
@@ -3736,6 +3892,9 @@ public final class MainActivity extends Activity {
                 MobileShell.show(this);
                 return;
             }
+            if (handlePrivacyBackToMainSpace()) {
+                return;
+            }
             if (isTvDevice()) {
                 confirmExitApp();
                 return;
@@ -3749,12 +3908,24 @@ public final class MainActivity extends Activity {
             current = back.pop();
             renderReturn(current);
             restore(current);
+        } else if (handlePrivacyBackToMainSpace()) {
+            return;
         } else if (isTvDevice()) {
             confirmExitApp();
         } else {
             releasePlayer();
             exitApp();
         }
+    }
+
+    boolean handlePrivacyBackToMainSpace() {
+        if (!privateMode) return false;
+        quickBackCount = 0;
+        ui.removeCallbacks(pendingExitConfirmation);
+        if (switchingPrivacy) return true;
+        toast("已退出隐私空间，返回主空间");
+        PrivacySpace.switchSpace(this, false);
+        return true;
     }
 
     private long firstBackUp, lastBackUp = -1;
@@ -3784,6 +3955,7 @@ public final class MainActivity extends Activity {
         if (++quickBackCount < 3) return false;
         quickBackCount = 0;
         ui.removeCallbacks(pendingExitConfirmation);
+        if (handlePrivacyBackToMainSpace()) return true;
         if (player != null) savePlaybackHistory(true);
         releasePlayer();
         exitApp();
@@ -4248,9 +4420,72 @@ public final class MainActivity extends Activity {
         SourceController.pickDocument(this, 41, "请用手机扫码选择配置文件");
     }
 
+    static boolean isVoiceRecognitionAvailable(Context ctx) {
+        if (ctx == null) return false;
+        try {
+            android.content.pm.PackageManager pm = ctx.getPackageManager();
+            if (pm == null) return false;
+            Intent probe = new Intent(android.speech.RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
+            return pm.resolveActivity(probe, 0) != null;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    boolean launchVoiceSearch(VoiceSearchCallback callback) {
+        if (isFinishing() || (Build.VERSION.SDK_INT >= 17 && isDestroyed())) return false;
+        if (RemoteNoticeManager.isAnyDialogShowing()) return false;
+        Intent intent = new Intent(android.speech.RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
+        intent.putExtra(
+                android.speech.RecognizerIntent.EXTRA_LANGUAGE_MODEL,
+                android.speech.RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
+        intent.putExtra(android.speech.RecognizerIntent.EXTRA_LANGUAGE, "zh-CN");
+        intent.putExtra(
+                android.speech.RecognizerIntent.EXTRA_PROMPT, "请说出想看的片名或演员");
+        intent.putExtra(android.speech.RecognizerIntent.EXTRA_MAX_RESULTS, 5);
+        try {
+            android.content.pm.PackageManager pm = getPackageManager();
+            if (pm == null || intent.resolveActivity(pm) == null) {
+                toast("当前电视未安装系统语音识别，可双击输入框使用语音输入法或扫码输入");
+                return false;
+            }
+            pendingVoiceCallback = callback;
+            startActivityForResult(intent, REQUEST_VOICE_SEARCH);
+            return true;
+        } catch (Throwable ignored) {
+            pendingVoiceCallback = null;
+            toast("未能拉起系统语音输入，可双击输入框使用语音输入法或扫码输入");
+            return false;
+        }
+    }
+
     @Override
     protected void onActivityResult(int request, int result, Intent data) {
         super.onActivityResult(request, result, data);
+        if (request == REQUEST_VOICE_SEARCH) {
+            VoiceSearchCallback cb = pendingVoiceCallback;
+            pendingVoiceCallback = null;
+            if (result == RESULT_OK && data != null) {
+                ArrayList<String> matches =
+                        data.getStringArrayListExtra(
+                                android.speech.RecognizerIntent.EXTRA_RESULTS);
+                String kw = TvExternalSearch.pickVoiceResult(matches);
+                if (!kw.isEmpty()) {
+                    if (cb != null) {
+                        cb.onVoiceKeyword(kw);
+                    } else if (searchScreen != null && searchScreen.current()) {
+                        searchScreen.applyVoiceSearch(kw);
+                    } else if (config != null) {
+                        openSearch(kw);
+                    } else {
+                        toast("请先导入片源配置后再搜索：" + kw);
+                    }
+                } else {
+                    toast("未识别到有效关键词，请重试");
+                }
+            }
+            return;
+        }
         SourceController.onActivityResult(this, request, result, data);
     }
 
@@ -4630,16 +4865,56 @@ public final class MainActivity extends Activity {
     void openSearch(String initial) {
         markUserInteraction();
         ensurePhoneticInitialized();
+        if (!isTvDevice()) {
+            MobileShell.openSearchTab(this, initial);
+            return;
+        }
+        if (config == null && privateMode) {
+            importDialog();
+            return;
+        }
+        PlaybackControls.resetTvSessionSpeed();
+        GlobalSearchScreen screen = new GlobalSearchScreen(this, initial);
+        Screen s =
+                new Screen(
+                        () -> {
+                            screen.resumeOrShow();
+                            searchScreen = screen;
+                        });
+        s.retainedSearch = screen;
+        open(s, true);
+    }
+
+    void openSiteSearch(Cms.Site targetSite, String initial) {
+        if (targetSite == null) {
+            openSearch(initial);
+            return;
+        }
+        markUserInteraction();
+        ensurePhoneticInitialized();
         if (config == null) {
             importDialog();
             return;
         }
         if (!isTvDevice()) {
-            MobileShell.openSearchTab(this, initial);
+            open(
+                    new Screen(
+                            () ->
+                                    CatalogScreen.videos(
+                                            this,
+                                            targetSite,
+                                            "",
+                                            targetSite.name
+                                                    + (initial != null && !initial.trim().isEmpty()
+                                                            ? " · " + initial.trim()
+                                                            : " · 站内搜索"),
+                                            1,
+                                            initial == null ? "" : initial.trim())),
+                    true);
             return;
         }
         PlaybackControls.resetTvSessionSpeed();
-        GlobalSearchScreen screen = new GlobalSearchScreen(this, initial);
+        GlobalSearchScreen screen = new GlobalSearchScreen(this, initial, targetSite);
         Screen s =
                 new Screen(
                         () -> {
@@ -5230,6 +5505,35 @@ public final class MainActivity extends Activity {
             homeKeys.reset();
             return searchScreen.handleMenuKey(event);
         }
+        if (isTvDevice()
+                && layoutReady
+                && event != null
+                && event.getAction() == KeyEvent.ACTION_DOWN
+                && event.getRepeatCount() == 0
+                && !isOwnModalDialogShowing()
+                && (current == null || (!current.player && !current.liveScreen))) {
+            int k = event.getKeyCode();
+            if (k == KeyEvent.KEYCODE_VOICE_ASSIST || k == KeyEvent.KEYCODE_ASSIST) {
+                homeKeys.reset();
+                if (isVoiceRecognitionAvailable(this)) {
+                    if (searchScreen != null && searchScreen.current()) {
+                        searchScreen.triggerVoiceSearch();
+                    } else {
+                        launchVoiceSearch(null);
+                    }
+                    return true;
+                }
+                if (searchScreen == null || !searchScreen.current()) {
+                    globalSearchDialog();
+                    return true;
+                }
+            } else if (k == KeyEvent.KEYCODE_SEARCH
+                    && (searchScreen == null || !searchScreen.current())) {
+                homeKeys.reset();
+                globalSearchDialog();
+                return true;
+            }
+        }
         if (current != null && current.home) {
             int key = event.getKeyCode();
             if (key == KeyEvent.KEYCODE_MENU) {
@@ -5546,6 +5850,13 @@ public final class MainActivity extends Activity {
         dismissOnboarding();
         clearPlaybackLoading();
         NetdiskQrBubble.dismissActive(false);
+        if (appDialog != null) {
+            try {
+                if (appDialog.isShowing()) appDialog.dismiss();
+            } catch (Throwable ignored) {
+            }
+            appDialog = null;
+        }
         if (accountDialog != null) {
             try {
                 if (accountDialog.isShowing()) accountDialog.dismiss();
@@ -5557,6 +5868,7 @@ public final class MainActivity extends Activity {
         SourcePicker.clearCachedShell(this);
         detachRetainedHistoryRoot();
         if (phoneConfig != null) phoneConfig.close();
+        TvRemoteConfigDialog.onActivityDestroyed(this);
         stopCastService();
         stopSpiderGateway();
         if (marcoRemote != null) {

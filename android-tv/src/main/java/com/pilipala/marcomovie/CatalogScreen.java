@@ -96,6 +96,19 @@ final class CatalogScreen {
         }
         a.prefs.edit().putString(Prefs.SELECTED_SITE, s.key).apply();
         a.renderPage("", "");
+        final HomeAmbient catalogAmbient;
+        if (a.isTvDevice()) {
+            int tvBgMode = HomeAmbient.effectiveBgMode(a);
+            if (tvBgMode == Prefs.BG_MODE_ADAPTIVE || tvBgMode == Prefs.BG_MODE_GRADIENT) {
+                catalogAmbient = new HomeAmbient(a);
+                a.homeAmbient = catalogAmbient;
+                a.root.addView(catalogAmbient, 0, new FrameLayout.LayoutParams(-1, -1));
+            } else {
+                catalogAmbient = null;
+            }
+        } else {
+            catalogAmbient = null;
+        }
         a.body.setPadding(a.dp(48), a.dp(24), a.dp(48), a.dp(36));
         a.body.setClipChildren(false);
         a.body.setClipToPadding(false);
@@ -119,7 +132,23 @@ final class CatalogScreen {
                 () -> Cms.categories(a.engine(s).home()),
                 cats -> {
                     if (cats.isEmpty()) {
-                        a.paragraph("来源没有返回分类，可尝试“最新内容”或搜索。");
+                        if (s != null && s.searchable && !SourceController.isConfigOrNetdiskSite(s)) {
+                            a.paragraph("该来源为搜索型片源（如网盘搜索），可直接搜索片名观看。");
+                            a.gap(a.body, 10);
+                            Button siteSearchBtn =
+                                    buildHeaderPill(
+                                            a,
+                                            "在「" + s.name + "」中搜索",
+                                            "in-site-search",
+                                            () -> a.openSiteSearch(s, ""));
+                            a.body.addView(siteSearchBtn, new LinearLayout.LayoutParams(-2, -2));
+                            if (a.isTvDevice()) {
+                                a.tvInitialFocus = siteSearchBtn;
+                                a.ui.post(siteSearchBtn::requestFocus);
+                            }
+                        } else {
+                            a.paragraph("来源没有返回分类，可尝试“最新内容”或搜索。");
+                        }
                         return;
                     }
                     int cols = a.isTvDevice() ? 4 : 2;
@@ -243,10 +272,34 @@ final class CatalogScreen {
 
     static void videos(
             MainActivity a, Cms.Site s, String cat, String title, int page, String search) {
+        videos(a, s, cat, title, page, search, 0);
+    }
+
+    static void videos(
+            MainActivity a,
+            Cms.Site s,
+            String cat,
+            String title,
+            int page,
+            String search,
+            int folderDepth) {
         if (a.isTvDevice()) {
             PlaybackControls.resetTvSessionSpeed();
         }
         a.renderPage("", "");
+        final HomeAmbient catalogAmbient;
+        if (a.isTvDevice()) {
+            int tvBgMode = HomeAmbient.effectiveBgMode(a);
+            if (tvBgMode == Prefs.BG_MODE_ADAPTIVE || tvBgMode == Prefs.BG_MODE_GRADIENT) {
+                catalogAmbient = new HomeAmbient(a);
+                a.homeAmbient = catalogAmbient;
+                a.root.addView(catalogAmbient, 0, new FrameLayout.LayoutParams(-1, -1));
+            } else {
+                catalogAmbient = null;
+            }
+        } else {
+            catalogAmbient = null;
+        }
         a.body.setPadding(a.dp(48), a.dp(24), a.dp(48), a.dp(36));
         a.body.setClipChildren(false);
         a.body.setClipToPadding(false);
@@ -324,7 +377,8 @@ final class CatalogScreen {
                             posterWPx,
                             posterHPx,
                             seenIds,
-                            true);
+                            true,
+                            catalogAmbient);
                     a.body.addView(gridHost);
 
                     // 当前已加载页与已知总页数；滑到底部自动加载下一页
@@ -411,7 +465,8 @@ final class CatalogScreen {
                                                                     posterWPx,
                                                                     posterHPx,
                                                                     seenIds,
-                                                                    false);
+                                                                    false,
+                                                                    catalogAmbient);
                                                             // 空页说明来源没有更多数据
                                                             if (more.videos.isEmpty())
                                                                 pager[1] = next;
@@ -465,7 +520,8 @@ final class CatalogScreen {
             int posterWPx,
             int posterHPx,
             java.util.Set<String> seenIds,
-            boolean firstPage) {
+            boolean firstPage,
+            HomeAmbient catalogAmbient) {
         LinearLayout cards = null;
         int added = 0;
         for (int i = 0; i < videos.size(); i++) {
@@ -489,7 +545,22 @@ final class CatalogScreen {
             lp.setMargins(cellMarginH, a.dp(5), cellMarginH, a.dp(18));
             cards.addView(card, lp);
 
-            ImageView img = new ImageView(a);
+            final ImageView img =
+                    catalogAmbient != null
+                            ? new ImageView(a) {
+                                @Override
+                                public void setImageBitmap(android.graphics.Bitmap bm) {
+                                    super.setImageBitmap(bm);
+                                    catalogAmbient.posterReady(this);
+                                }
+
+                                @Override
+                                public void setImageDrawable(android.graphics.drawable.Drawable d) {
+                                    super.setImageDrawable(d);
+                                    catalogAmbient.posterReady(this);
+                                }
+                            }
+                            : new ImageView(a);
             TvV17PosterCard.artwork(a, img);
             FrameLayout art = TvV17PosterCard.wrapArtworkWithDoubanBadge(a, img, v, false);
             if (!alistFolder && !SourceController.isConfigOrNetdiskActionCard(s, v)) {
@@ -529,13 +600,19 @@ final class CatalogScreen {
             UiCompat.setDefaultFocusHighlightEnabled(card, false);
             boolean primary = firstPage && added == 0;
             card.setTag(primary ? "primary" : "video:" + v.id);
-            if (primary) a.tvInitialFocus = card;
+            if (primary) {
+                a.tvInitialFocus = card;
+                if (catalogAmbient != null) catalogAmbient.follow(img);
+            }
             card.setOnClickListener(view -> a.openListing(s, v));
             if (a.isTvDevice()) {
                 TvV17PosterCard.focus(a, card, label, false);
             }
             card.setOnFocusChangeListener(
                     (view, focus) -> {
+                        if (focus && catalogAmbient != null) {
+                            catalogAmbient.follow(img);
+                        }
                         if (a.isTvDevice()) {
                             TvV17PosterCard.focus(a, card, label, focus);
                         } else {

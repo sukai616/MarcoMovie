@@ -35,6 +35,13 @@ TEST_AUTHORITIES = {
         '115.com', '115cdn.com', 'anxia.com', 'caiyun.139.com', 'cloud.189.cn',
         'mypikpak.com', 'pan.xunlei.com', 'www.123684.com', 'www.guangyapan.com',
     },
+    'android-mobile/tests/PanSearchAdversarialChecks.java': {
+        '115cdn.com', '123pan.com', 'cloud.189.cn', 'h5.cloud.189.cn',
+        'pan.xunlei.com', 'yun.139.com',
+    },
+    'android-tv/tests/TvPanSearchAdversarialChecks.java': {
+        'h5.cloud.189.cn',
+    },
     'android-mobile/tests/DrpyChecks.java': {'new:login@127.0.0.1:', 'user:p%2Bss@', 'user:pass@', 'user:p%2Bss@source.test', 'user:pass@source.test'},
     'android-mobile/tests/MobileUiRedesignChecks.java': {'puui.qpic.cn', 'pic1.iqiyipic.com', '1img.hitv.com'},
     'android-mobile/tests/GuardChecks.java': {'user:pass@media.test'},
@@ -190,7 +197,8 @@ CLOUD_SHARE_HOSTS = {
     # Android TV's optional public episode metadata, official image host and attribution.
     'android-tv/src/main/java/com/pilipala/marcomovie/TvEpisodeMaze.java': {'api.tvmaze.com', 'static.tvmaze.com'},
     'android-mobile/src/main/java/com/pilipala/marcomovie/MobileScrapeDialog.java': {'api.tvmaze.com'},
-    'android-tv/src/main/java/com/pilipala/marcomovie/TvOnlineSuggest.java': {'suggest.video.iqiyi.com'},
+    'android-tv/src/main/java/com/pilipala/marcomovie/TvOnlineSuggest.java': {'suggest.video.iqiyi.com', 'tip.soku.com', 'api.so.360kan.com'},
+    'android-mobile/src/main/java/com/pilipala/marcomovie/MobileOnlineSuggest.java': {'suggest.video.iqiyi.com', 'tip.soku.com', 'api.so.360kan.com'},
     'android-tv/src/main/java/com/pilipala/marcomovie/SettingsScreen.java': {'www.tvmaze.com'},
     'android-tv/tests/TvEpisodeMetadataChecks.java': {'api.tvmaze.com', 'static.tvmaze.com'},
     # Public Bilibili login, watch and short links selected in the mobile player.
@@ -203,7 +211,10 @@ CLOUD_SHARE_HOSTS = {
     'android-mobile/src/main/java/com/pilipala/marcomovie/NetdiskAuthService.java': {'auth.aliyundrive.com', 'login.123pan.com', 'passport.bilibili.com', 'qrcodeapi.115.com', 'pc-api.uc.cn', 'open-api-drive.uc.cn', 'api.extscreen.com'},
     'android-mobile/src/main/java/com/pilipala/marcomovie/ExtendedQrLogin.java': {'www.123pan.com'},
     'android-tv/src/main/java/com/pilipala/marcomovie/TvCloudShareResolver.java': {'pc-api.uc.cn'},
+    'android-tv/src/main/java/com/pilipala/marcomovie/PanSearchHub.java': {'pc-api.uc.cn'},
+    'android-mobile/src/main/java/com/pilipala/marcomovie/PanSearchHub.java': {'pc-api.uc.cn'},
     'android-tv/src/main/java/com/pilipala/marcomovie/TvUcTvOpenApi.java': {'open-api-drive.uc.cn', 'api.extscreen.com'},
+    'android-tv/src/main/java/com/pilipala/marcomovie/TvNetdiskDriveClient.java': {'pc-api.uc.cn', 'd.pcs.baidu.com', 'api.aliyundrive.com', 'auth.aliyundrive.com', 'webapi.115.com', '115.com'},
     'android-mobile/src/main/java/com/pilipala/marcomovie/PersonalNetdiskLibrary.java': {'pc-api.uc.cn', 'open-api-drive.uc.cn', 'api.extscreen.com', 'd.pcs.baidu.com', 'c.pcs.baidu.com', 'api.aliyundrive.com', 'auth.aliyundrive.com', 'bj29.api.aliyunpds.com'},
     'flutter/lib/core/ali_share.dart': {'api.alipan.com', 'auth.alipan.com', 'api.aliyundrive.com', 'auth.aliyundrive.com', 'bj29.api.aliyunpds.com'},
     'flutter/lib/core/ai_service.dart': {
