@@ -639,6 +639,13 @@ public final class LocalHeaderProxyServer: @unchecked Sendable {
             return "application/vnd.apple.mpegurl"
         }
         let bytes = [UInt8](data.prefix(64))
+        if bytes.count >= 4 {
+            let headStr = String(decoding: data.prefix(256), as: UTF8.self)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if headStr.hasPrefix("<MPD") || (headStr.hasPrefix("<?xml") && headStr.contains("<MPD")) {
+                return "application/dash+xml"
+            }
+        }
         if bytes.count >= 8 {
             let box = String(bytes: bytes[4..<8], encoding: .isoLatin1) ?? ""
             if box == "ftyp" {
@@ -684,6 +691,13 @@ public final class LocalHeaderProxyServer: @unchecked Sendable {
                 if let ext = mediaExtensionFromContentTypeOrToken(decoded) {
                     return ext
                 }
+                let valExt = (decoded as NSString).pathExtension.lowercased()
+                if valExt == "m3u8" || valExt == "m3u" {
+                    return "m3u8"
+                }
+                if Self.knownMediaExtensions.contains(valExt) {
+                    return valExt
+                }
             } else if key == "filename" || key == "name" || key == "fname" || key == "file_name" || key == "attname" {
                 let candidateExt = (decoded as NSString).pathExtension.lowercased()
                 if candidateExt == "m3u8" || candidateExt == "m3u" {
@@ -717,8 +731,17 @@ public final class LocalHeaderProxyServer: @unchecked Sendable {
     ) -> String {
         let ext = url.pathExtension.lowercased()
         let lowerPath = url.path.lowercased()
-        if ext == "m3u8" || ext == "m3u" || lowerPath.hasSuffix(".m3u8") {
+        if ext == "m3u8"
+            || ext == "m3u"
+            || lowerPath.hasSuffix(".m3u8")
+            || lowerPath.hasSuffix("/m3u8")
+            || lowerPath.contains("/m3u8/")
+            || lowerPath.contains("/hls/")
+        {
             return "master.m3u8"
+        }
+        if ext == "mpd" || lowerPath.hasSuffix("/mpd") || lowerPath.contains("/mpd/") {
+            return "manifest.mpd"
         }
         if Self.knownMediaExtensions.contains(ext) {
             return "stream.\(ext)"
@@ -728,15 +751,25 @@ public final class LocalHeaderProxyServer: @unchecked Sendable {
             if hintExt == "m3u8" || hintExt == "m3u" {
                 return "master.m3u8"
             }
+            if hintExt == "mpd" {
+                return "manifest.mpd"
+            }
             if Self.knownMediaExtensions.contains(hintExt) {
                 return "stream.\(hintExt)"
             }
         }
         if let ctExt = mediaExtensionFromContentTypeOrToken(contentTypeHint) {
-            return ctExt == "m3u8" ? "master.m3u8" : "stream.\(ctExt)"
+            if ctExt == "m3u8" { return "master.m3u8" }
+            if ctExt == "mpd" { return "manifest.mpd" }
+            return "stream.\(ctExt)"
         }
         if let queryExt = extensionFromUrlQuery(url) {
-            return queryExt == "m3u8" ? "master.m3u8" : "stream.\(queryExt)"
+            if queryExt == "m3u8" { return "master.m3u8" }
+            if queryExt == "mpd" { return "manifest.mpd" }
+            return "stream.\(queryExt)"
+        }
+        if hasQueryHlsMarker(url) {
+            return "master.m3u8"
         }
         return "stream"
     }
@@ -817,6 +850,7 @@ public final class LocalHeaderProxyServer: @unchecked Sendable {
     private let queue = DispatchQueue(label: "com.pilipala.marcoMovie.ios.header-proxy")
     private let lock = NSLock()
     private var sessions: [String: StreamSession] = [:]
+    private var lastFailureBySession: [String: String] = [:]
     private var activeRequestsBySession: [String: [UUID: ActiveRequestHandle]] = [:]
     private var prewarmCache: [String: PrewarmCacheEntry] = [:]
     private var prewarmAccessOrder: [String] = []
@@ -1057,6 +1091,7 @@ public final class LocalHeaderProxyServer: @unchecked Sendable {
             port = 0
             hasActiveLifecycle = false
             sessions.removeAll()
+            lastFailureBySession.removeAll()
             prewarmCache.removeAll()
             prewarmAccessOrder.removeAll()
             let handles = activeRequestsBySession.values.flatMap(\.values)
@@ -1078,6 +1113,7 @@ public final class LocalHeaderProxyServer: @unchecked Sendable {
     public func revokeSession(_ sessionId: String) {
         let handles = withLock { () -> [ActiveRequestHandle] in
             _ = sessions.removeValue(forKey: sessionId)
+            _ = lastFailureBySession.removeValue(forKey: sessionId)
             purgePrewarmEntriesLocked(sessionId: sessionId)
             let removed = activeRequestsBySession.removeValue(forKey: sessionId)
             if let removed = removed, !removed.isEmpty {
@@ -1087,6 +1123,59 @@ public final class LocalHeaderProxyServer: @unchecked Sendable {
             return []
         }
         for h in handles { h.cancel() }
+    }
+
+    /// Returns the most recent upstream HTTP/transport failure diagnostic observed for `sessionId`
+    /// (e.g. geo-restriction HTML 404/403 or TLS/DNS failure) to enrich generic `loading failed` alerts.
+    public func lastUpstreamFailureReason(forSessionId sessionId: String) -> String? {
+        withLock { lastFailureBySession[sessionId] }
+    }
+
+    private func recordUpstreamFailure(sessionId: String, reason: String) {
+        let clean = reason.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return }
+        withLock {
+            if sessions[sessionId] != nil {
+                lastFailureBySession[sessionId] = clean
+            }
+        }
+    }
+
+    /// Classifies an upstream non-2xx HTTP status + optional small body preview into a concise,
+    /// user-actionable diagnostic message (detecting China mainland geo-blocks & IP blocks).
+    public static func describeUpstreamHttpFailure(statusCode: Int, bodyPreview: Data?) -> String {
+        if let data = bodyPreview, !data.isEmpty {
+            let text = String(decoding: data.prefix(2048), as: UTF8.self)
+            let lower = text.lowercased()
+            if text.contains("中国大陆")
+                || text.contains("海外无法访问")
+                || text.contains("仅限国内")
+                || text.contains("大陆网络")
+                || lower.contains("mainland china")
+                || lower.contains("geo-block")
+                || lower.contains("geoblock")
+            {
+                return "上游 CDN 仅限中国大陆网络访问（HTTP \(statusCode)），请关闭代理/VPN 或切换线路"
+            }
+            if lower.contains("source ip is forbidden")
+                || lower.contains("ip is forbidden")
+                || lower.contains("access denied")
+            {
+                return "上游节点拒绝当前网络 IP 访问（HTTP \(statusCode)），请切换其他线路"
+            }
+        }
+        switch statusCode {
+        case 403:
+            return "上游资源拒绝访问（HTTP 403），可能存在防盗链或地区限制"
+        case 404, 410:
+            return "上游播放地址已失效或地区受限（HTTP \(statusCode)），请切换线路"
+        case 429:
+            return "上游请求过于频繁（HTTP 429），请稍后重试或切换线路"
+        case 500...599:
+            return "上游视频服务器异常（HTTP \(statusCode)），请切换其他线路"
+        default:
+            return "上游资源返回 HTTP \(statusCode)"
+        }
     }
 
     public func activeSessionCount() -> Int {
@@ -1319,9 +1408,31 @@ public final class LocalHeaderProxyServer: @unchecked Sendable {
         return prefixStr.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("#EXTM3U")
     }
 
+    private static func isGzipHeader(_ data: Data) -> Bool {
+        data.count >= 2
+            && data[data.startIndex] == 0x1F
+            && data[data.startIndex + 1] == 0x8B
+    }
+
+    private static func decodeManifestDataIfGzipped(_ data: Data, headers: [String: String]) -> Data {
+        let encoding = headerValue(headers, name: "content-encoding")?.lowercased() ?? ""
+        if encoding.contains("gzip") || isGzipHeader(data) {
+            let inflated = ConfigDecoder.gunzipIfNeeded(data)
+            if inflated.count <= Self.maxManifestBytes {
+                return inflated
+            }
+        }
+        return data
+    }
+
+    private static func hasQueryHlsMarker(_ url: URL) -> Bool {
+        guard let q = url.query?.lowercased(), !q.isEmpty else { return false }
+        return q.contains(".m3u8") || q.contains(".m3u")
+    }
+
     private static func isHlsManifestCandidate(url: URL, response: OpenedHeaderStreamResponse) -> Bool {
         let lowerPath = url.path.lowercased()
-        if lowerPath.hasSuffix(".m3u8") || lowerPath.hasSuffix(".m3u") {
+        if lowerPath.hasSuffix(".m3u8") || lowerPath.hasSuffix(".m3u") || hasQueryHlsMarker(url) {
             return true
         }
         if let ct = headerValue(response.headers, name: "content-type")?.lowercased(),
@@ -1332,6 +1443,61 @@ public final class LocalHeaderProxyServer: @unchecked Sendable {
         return false
     }
 
+    /// S3/Wasabi/OSS CDNs honor `Range: bytes=0-1` on `.m3u8` manifests with a truncated 2-byte `206 Partial Content`
+    /// (e.g. `#E`), which corrupts playlist rewriting and causes `loading failed` in AVPlayer/libmpv.
+    /// Always fetch HLS playlists in full without forwarding client byte ranges upstream.
+    public static func shouldStripUpstreamRange(requestLeaf: String, targetUrl: URL) -> Bool {
+        let lowerLeaf = requestLeaf.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if lowerLeaf == "master.m3u8"
+            || lowerLeaf == "sub.m3u8"
+            || lowerLeaf.hasSuffix(".m3u8")
+            || lowerLeaf.hasSuffix(".m3u")
+        {
+            return true
+        }
+        let lowerPath = targetUrl.path.lowercased()
+        return lowerPath.hasSuffix(".m3u8")
+            || lowerPath.hasSuffix(".m3u")
+            || hasQueryHlsMarker(targetUrl)
+    }
+
+    private static func resolveRedirectUrl(rawLocation: String, relativeTo currentUrl: URL) -> URL? {
+        let resolvedStr = CmsParser.resolveUrl(base: currentUrl.absoluteString, relative: rawLocation)
+        if let parsed = URL(string: resolvedStr) {
+            return parsed
+        }
+        return URL(string: rawLocation, relativeTo: currentUrl)?.absoluteURL
+    }
+
+    private static let sensitiveHeaderKeysLower: Set<String> = [
+        "cookie", "cookie2", "authorization", "proxy-authorization",
+        "x-emby-token", "x-emby-authorization", "x-plex-token",
+    ]
+
+    private static func hasSensitiveCredentialHeaders(_ headers: [String: String]) -> Bool {
+        headers.contains { key, value in
+            let lk = key.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let clean = value.trimmingCharacters(in: .whitespacesAndNewlines)
+            return !clean.isEmpty && sensitiveHeaderKeysLower.contains(lk)
+        }
+    }
+
+    private static func isTlsHandshakeOrCertificateError(_ error: Error) -> Bool {
+        let nsErr = error as NSError
+        guard nsErr.domain == NSURLErrorDomain else { return false }
+        switch nsErr.code {
+        case NSURLErrorSecureConnectionFailed,
+             NSURLErrorServerCertificateHasBadDate,
+             NSURLErrorServerCertificateUntrusted,
+             NSURLErrorServerCertificateHasUnknownRoot,
+             NSURLErrorServerCertificateNotYetValid,
+             NSURLErrorClientCertificateRejected:
+            return true
+        default:
+            return false
+        }
+    }
+
     private func openStreamFollowingRedirects(
         targetUrl: URL,
         method: String,
@@ -1339,12 +1505,12 @@ public final class LocalHeaderProxyServer: @unchecked Sendable {
         session streamSession: StreamSession,
         discardBodyImmediately: Bool = false
     ) async throws -> (resolvedUrl: URL, response: OpenedHeaderStreamResponse)? {
-        let (selectedSession, selectedDelegate) = withLock { () -> (URLSession?, LocalHeaderStreamingDelegate?) in
-            streamSession.allowInvalidCert
-                ? (insecureUrlSession, insecureStreamingDelegate)
-                : (strictUrlSession, strictStreamingDelegate)
+        let (strictSess, strictDel, insecureSess, insecureDel) = withLock {
+            (strictUrlSession, strictStreamingDelegate, insecureUrlSession, insecureStreamingDelegate)
         }
-        guard let urlSession = selectedSession, let delegate = selectedDelegate else {
+        let initialSession = streamSession.allowInvalidCert ? insecureSess : strictSess
+        let initialDelegate = streamSession.allowInvalidCert ? insecureDel : strictDel
+        guard let urlSession = initialSession, let delegate = initialDelegate else {
             return nil
         }
         var currentUrl = targetUrl
@@ -1365,12 +1531,35 @@ public final class LocalHeaderProxyServer: @unchecked Sendable {
                 request.setValue(v, forHTTPHeaderField: k)
             }
 
-            let opened = try await delegate.openStream(
-                session: urlSession,
-                request: request,
-                requestUrl: currentUrl,
-                discardBodyImmediately: discardBodyImmediately || currentMethod == "HEAD"
-            )
+            let opened: OpenedHeaderStreamResponse
+            do {
+                opened = try await delegate.openStream(
+                    session: urlSession,
+                    request: request,
+                    requestUrl: currentUrl,
+                    discardBodyImmediately: discardBodyImmediately || currentMethod == "HEAD"
+                )
+            } catch {
+                // Public Chinese VOD HTTPS CDN edges occasionally present incomplete/expired chains;
+                // match macOS proxy & libmpv `tls-verify=no` ONLY for non-credentialed general CMS hops.
+                if !streamSession.allowInvalidCert,
+                   streamSession.policy.isGeneralCmsStream,
+                   scheme == "https",
+                   !Self.hasSensitiveCredentialHeaders(hopHeaders),
+                   Self.isTlsHandshakeOrCertificateError(error),
+                   let fallbackSession = insecureSess,
+                   let fallbackDelegate = insecureDel
+                {
+                    opened = try await fallbackDelegate.openStream(
+                        session: fallbackSession,
+                        request: request,
+                        requestUrl: currentUrl,
+                        discardBodyImmediately: discardBodyImmediately || currentMethod == "HEAD"
+                    )
+                } else {
+                    throw error
+                }
+            }
             try Task.checkCancellation()
             guard hasActiveSession(streamSession.id) else {
                 opened.bodyStream?.cancel()
@@ -1381,7 +1570,7 @@ public final class LocalHeaderProxyServer: @unchecked Sendable {
                let rawLoc = Self.headerValue(opened.headers, name: "location")?
                    .trimmingCharacters(in: .whitespacesAndNewlines),
                !rawLoc.isEmpty,
-               let nextUrl = URL(string: rawLoc, relativeTo: currentUrl)?.absoluteURL
+               let nextUrl = Self.resolveRedirectUrl(rawLocation: rawLoc, relativeTo: currentUrl)
             {
                 opened.bodyStream?.cancel()
                 if opened.statusCode == 303 && currentMethod != "HEAD" {
@@ -1420,7 +1609,7 @@ public final class LocalHeaderProxyServer: @unchecked Sendable {
                    let rawLoc = Self.headerValue(hopResponse.headers, name: "location")?
                        .trimmingCharacters(in: .whitespacesAndNewlines),
                    !rawLoc.isEmpty,
-                   let nextUrl = URL(string: rawLoc, relativeTo: currentUrl)?.absoluteURL
+                   let nextUrl = Self.resolveRedirectUrl(rawLocation: rawLoc, relativeTo: currentUrl)
                 {
                     if hopResponse.statusCode == 303 && currentMethod != "HEAD" {
                         currentMethod = "GET"
@@ -1474,10 +1663,16 @@ public final class LocalHeaderProxyServer: @unchecked Sendable {
     private static func isHlsResponse(url: URL, response: ProxyUpstreamResponse) -> Bool {
         let contentType = headerValue(response.headers, name: "content-type") ?? ""
         let lowerPath = url.path.lowercased()
-        return lowerPath.hasSuffix(".m3u8")
+        if lowerPath.hasSuffix(".m3u8")
             || lowerPath.hasSuffix(".m3u")
+            || hasQueryHlsMarker(url)
             || contentType.lowercased().contains("mpegurl")
             || startsWithExtM3u(response.body)
+        {
+            return true
+        }
+        let decoded = decodeManifestDataIfGzipped(response.body, headers: response.headers)
+        return decoded.count != response.body.count && startsWithExtM3u(decoded)
     }
 
     private static func extractFirstHlsMediaUri(_ manifestText: String, baseUrl: URL) -> URL? {
@@ -1535,6 +1730,7 @@ public final class LocalHeaderProxyServer: @unchecked Sendable {
                let oldest = sessions.min(by: { $0.value.createdAt < $1.value.createdAt })?.key
             {
                 sessions.removeValue(forKey: oldest)
+                lastFailureBySession.removeValue(forKey: oldest)
                 purgePrewarmEntriesLocked(sessionId: oldest)
                 if let removed = activeRequestsBySession.removeValue(forKey: oldest) {
                     evicted = Array(removed.values)
@@ -1751,6 +1947,7 @@ public final class LocalHeaderProxyServer: @unchecked Sendable {
         let isGenericCt = ctLower.isEmpty
             || ctLower.hasPrefix("text/plain")
             || ctLower.hasPrefix("application/octet-stream")
+            || ctLower.hasPrefix("binary/octet-stream")
         if isGenericCt {
             if isHeadRequest {
                 return true
@@ -2299,7 +2496,7 @@ public final class LocalHeaderProxyServer: @unchecked Sendable {
             while b64.count % 4 != 0 { b64.append("=") }
             guard let decodedData = Data(base64Encoded: b64),
                   let decodedStr = String(data: decodedData, encoding: .utf8),
-                  let resolvedUrl = URL(string: decodedStr),
+                  let resolvedUrl = URL(string: CmsParser.normalizeUrl(decodedStr)),
                   let scheme = resolvedUrl.scheme?.lowercased(),
                   (scheme == "http" || scheme == "https")
             else {
@@ -2346,6 +2543,9 @@ public final class LocalHeaderProxyServer: @unchecked Sendable {
         }
 
         let requestedRange = clientHeaders["range"]
+        let upstreamRange = Self.shouldStripUpstreamRange(requestLeaf: requestLeaf, targetUrl: targetUrl)
+            ? nil
+            : requestedRange
         let skipDisguisedTsWash = comps.queryItems?.contains(where: {
             ($0.name == "enc" || $0.name == "raw") && $0.value == "1"
         }) == true
@@ -2360,7 +2560,7 @@ public final class LocalHeaderProxyServer: @unchecked Sendable {
                 self.unregisterActiveRequest(sessionId: sessionId, requestId: requestId)
             }
             do {
-                if requestedRange == nil,
+                if upstreamRange == nil,
                    let cached = self.lookupPrewarmEntry(sessionId: sessionId, requestUrl: targetUrl)
                 {
                     try Task.checkCancellation()
@@ -2369,7 +2569,7 @@ public final class LocalHeaderProxyServer: @unchecked Sendable {
                         connection: connection,
                         method: method,
                         requestLeaf: requestLeaf,
-                        requestedRange: requestedRange,
+                        requestedRange: upstreamRange,
                         currentUrl: cached.resolvedUrl,
                         upstream: cached.response,
                         streamSession: streamSession,
@@ -2381,14 +2581,29 @@ public final class LocalHeaderProxyServer: @unchecked Sendable {
                 }
 
                 if self.customUpstreamFetcher != nil {
-                    guard let fetched = try await self.fetchFollowingRedirects(
+                    guard var fetched = try await self.fetchFollowingRedirects(
                         targetUrl: targetUrl,
                         method: method,
-                        requestedRange: requestedRange,
+                        requestedRange: upstreamRange,
                         session: streamSession
                     ) else {
                         self.sendError(connection: connection, status: 502, message: "Too many upstream redirects")
                         return
+                    }
+                    // Defense-in-depth for extensionless URLs that turn out to be HLS playlists:
+                    // if upstream honored Range with a truncated 206 Partial Content, re-fetch full playlist.
+                    if upstreamRange != nil,
+                       method != "HEAD",
+                       fetched.response.statusCode == 206,
+                       Self.isHlsResponse(url: fetched.resolvedUrl, response: fetched.response),
+                       let fullFetched = try await self.fetchFollowingRedirects(
+                           targetUrl: fetched.resolvedUrl,
+                           method: "GET",
+                           requestedRange: nil,
+                           session: streamSession
+                       )
+                    {
+                        fetched = fullFetched
                     }
                     try Task.checkCancellation()
                     guard self.hasActiveSession(sessionId) else { throw CancellationError() }
@@ -2396,7 +2611,7 @@ public final class LocalHeaderProxyServer: @unchecked Sendable {
                         connection: connection,
                         method: method,
                         requestLeaf: requestLeaf,
-                        requestedRange: requestedRange,
+                        requestedRange: upstreamRange,
                         currentUrl: fetched.resolvedUrl,
                         upstream: fetched.response,
                         streamSession: streamSession,
@@ -2412,7 +2627,7 @@ public final class LocalHeaderProxyServer: @unchecked Sendable {
                     targetUrl: targetUrl,
                     method: method,
                     requestLeaf: requestLeaf,
-                    requestedRange: requestedRange,
+                    requestedRange: upstreamRange,
                     streamSession: streamSession,
                     activePort: activePort,
                     sessionId: sessionId,
@@ -2424,6 +2639,10 @@ public final class LocalHeaderProxyServer: @unchecked Sendable {
                 if Task.isCancelled || !self.hasActiveSession(sessionId) {
                     connection.cancel()
                 } else {
+                    self.recordUpstreamFailure(
+                        sessionId: sessionId,
+                        reason: "上游视频连接失败：\(error.localizedDescription)"
+                    )
                     self.sendError(connection: connection, status: 502, message: "Upstream fetch failed")
                 }
             }
@@ -2463,10 +2682,17 @@ public final class LocalHeaderProxyServer: @unchecked Sendable {
         sessionId: String,
         skipDisguisedTsWash: Bool = false
     ) {
+        if upstream.statusCode >= 400 {
+            recordUpstreamFailure(
+                sessionId: sessionId,
+                reason: Self.describeUpstreamHttpFailure(statusCode: upstream.statusCode, bodyPreview: upstream.body)
+            )
+        }
         let isHls = Self.isHlsResponse(url: currentUrl, response: upstream)
 
         if isHls && upstream.statusCode >= 200 && upstream.statusCode < 300 {
-            let manifestText = String(decoding: upstream.body, as: UTF8.self)
+            let manifestBytes = Self.decodeManifestDataIfGzipped(upstream.body, headers: upstream.headers)
+            let manifestText = String(decoding: manifestBytes, as: UTF8.self)
             let cleanedManifest: String
             if streamSession.stripHlsAds && !streamSession.isLive {
                 cleanedManifest = Self.stripHlsAdsIfVod(
@@ -2650,18 +2876,26 @@ public final class LocalHeaderProxyServer: @unchecked Sendable {
 
             var firstChunk: Data?
             if let bodyStream = opened.bodyStream {
+                let minInitialBytes = opened.statusCode >= 400 ? 2048 : 16
                 var initial = Data()
-                while initial.count < 16, let next = try await bodyStream.nextChunk() {
+                while initial.count < minInitialBytes, let next = try await bodyStream.nextChunk() {
                     try Task.checkCancellation()
                     guard hasActiveSession(sessionId) else { throw CancellationError() }
                     if !next.isEmpty {
                         initial.append(next)
-                        if initial.count >= 16 { break }
+                        if initial.count >= minInitialBytes { break }
                     }
                 }
                 if !initial.isEmpty {
                     firstChunk = initial
                 }
+            }
+
+            if opened.statusCode >= 400 {
+                recordUpstreamFailure(
+                    sessionId: sessionId,
+                    reason: Self.describeUpstreamHttpFailure(statusCode: opened.statusCode, bodyPreview: firstChunk)
+                )
             }
 
             let withinManifestLimit = declaredContentLength == nil || (declaredContentLength ?? 0) <= Int64(Self.maxManifestBytes)
@@ -2671,8 +2905,42 @@ public final class LocalHeaderProxyServer: @unchecked Sendable {
             )
 
             if isManifest {
+                var manifestUrl = currentUrl
+                var manifestHeaders = opened.headers
                 var manifestData = firstChunk ?? Data()
-                if let bodyStream = opened.bodyStream {
+                if opened.statusCode == 206 && requestedRange != nil {
+                    opened.bodyStream?.cancel()
+                    if let fullFetch = try await openStreamFollowingRedirects(
+                        targetUrl: currentUrl,
+                        method: "GET",
+                        requestedRange: nil,
+                        session: streamSession,
+                        discardBodyImmediately: false
+                    ) {
+                        defer { fullFetch.response.bodyStream?.cancel() }
+                        try Task.checkCancellation()
+                        guard hasActiveSession(sessionId) else { throw CancellationError() }
+                        if fullFetch.response.statusCode >= 200 && fullFetch.response.statusCode < 300 {
+                            manifestUrl = fullFetch.resolvedUrl
+                            manifestHeaders = fullFetch.response.headers
+                            manifestData = Data()
+                            if let fullStream = fullFetch.response.bodyStream {
+                                while manifestData.count < Self.maxManifestBytes, let next = try await fullStream.nextChunk() {
+                                    try Task.checkCancellation()
+                                    guard hasActiveSession(sessionId) else { throw CancellationError() }
+                                    if next.isEmpty { continue }
+                                    let remaining = Self.maxManifestBytes - manifestData.count
+                                    if next.count >= remaining {
+                                        manifestData.append(next.prefix(remaining))
+                                        fullStream.cancel()
+                                        break
+                                    }
+                                    manifestData.append(next)
+                                }
+                            }
+                        }
+                    }
+                } else if let bodyStream = opened.bodyStream {
                     while manifestData.count < Self.maxManifestBytes, let next = try await bodyStream.nextChunk() {
                         try Task.checkCancellation()
                         guard hasActiveSession(sessionId) else { throw CancellationError() }
@@ -2687,12 +2955,13 @@ public final class LocalHeaderProxyServer: @unchecked Sendable {
                     }
                 }
 
-                let manifestText = String(decoding: manifestData, as: UTF8.self)
+                let decodedManifestBytes = Self.decodeManifestDataIfGzipped(manifestData, headers: manifestHeaders)
+                let manifestText = String(decoding: decodedManifestBytes, as: UTF8.self)
                 let cleanedManifest: String
                 if streamSession.stripHlsAds && !streamSession.isLive {
                     cleanedManifest = Self.stripHlsAdsIfVod(
                         manifestText,
-                        origin: currentUrl,
+                        origin: manifestUrl,
                         enabled: true,
                         isLive: false,
                         adHosts: streamSession.adHosts
@@ -2702,7 +2971,7 @@ public final class LocalHeaderProxyServer: @unchecked Sendable {
                 }
                 let rewritten = Self.rewriteM3u8Playlist(
                     cleanedManifest,
-                    baseUrl: currentUrl,
+                    baseUrl: manifestUrl,
                     proxyPort: activePort,
                     sessionId: sessionId
                 )
@@ -2869,6 +3138,10 @@ public final class LocalHeaderProxyServer: @unchecked Sendable {
             if headersSent || Task.isCancelled || !hasActiveSession(sessionId) {
                 connection.cancel()
             } else {
+                recordUpstreamFailure(
+                    sessionId: sessionId,
+                    reason: "上游视频连接失败：\(error.localizedDescription)"
+                )
                 sendError(connection: connection, status: 502, message: "Upstream fetch failed")
             }
         }
@@ -2884,10 +3157,19 @@ public final class LocalHeaderProxyServer: @unchecked Sendable {
             let slice = (offset == data.startIndex && nextOffset == data.endIndex)
                 ? data
                 : Data(data[offset..<nextOffset])
-            try await Self.sendPacket(connection: connection, data: slice)
+            let sliceByteCount = Int64(slice.count)
             withLock {
                 totalStreamedChunks += 1
-                totalStreamedBytes += Int64(slice.count)
+                totalStreamedBytes += sliceByteCount
+            }
+            do {
+                try await Self.sendPacket(connection: connection, data: slice)
+            } catch {
+                withLock {
+                    totalStreamedChunks = max(0, totalStreamedChunks - 1)
+                    totalStreamedBytes = max(0, totalStreamedBytes - sliceByteCount)
+                }
+                throw error
             }
             offset = nextOffset
         }

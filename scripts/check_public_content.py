@@ -42,6 +42,14 @@ TEST_AUTHORITIES = {
     'android-tv/tests/TvPanSearchAdversarialChecks.java': {
         'h5.cloud.189.cn',
     },
+    'android-tv/tests/TvNetdiskMkvPlaybackChecks.java': {
+        'cdn.anxia.com',
+        'dl-pc.quark.cn',
+        'dl.ctyunxs.cn',
+        'dl.ucweb.com',
+        'pcs.baidu.com',
+        'yqall02.baidupcs.com',
+    },
     'android-mobile/tests/DrpyChecks.java': {'new:login@127.0.0.1:', 'user:p%2Bss@', 'user:pass@', 'user:p%2Bss@source.test', 'user:pass@source.test'},
     'android-mobile/tests/MobileUiRedesignChecks.java': {'puui.qpic.cn', 'pic1.iqiyipic.com', '1img.hitv.com'},
     'android-mobile/tests/GuardChecks.java': {'user:pass@media.test'},
@@ -210,6 +218,12 @@ CLOUD_SHARE_HOSTS = {
     'android-mobile/src/main/java/com/pilipala/marcomovie/Cms.java': {'223.5.5.5', '1.12.12.12', '1.0.0.1', 'doh.dns.sb', 'mozilla.cloudflare-dns.com'},
     'android-mobile/src/main/java/com/pilipala/marcomovie/NetdiskAuthService.java': {'auth.aliyundrive.com', 'login.123pan.com', 'passport.bilibili.com', 'qrcodeapi.115.com', 'pc-api.uc.cn', 'open-api-drive.uc.cn', 'api.extscreen.com'},
     'android-mobile/src/main/java/com/pilipala/marcomovie/ExtendedQrLogin.java': {'www.123pan.com'},
+    'android-mobile/src/main/java/com/pilipala/marcomovie/MobileShareReader.java': {
+        '115cdn.com', 'webapi.115.com', 'api.alipan.com', 'yun.123pan.cn', 'cloud.189.cn',
+        'api-drive.mypikpak.net', 'mypikpak.com', 'api-pan.xunlei.com', 'pan.xunlei.com',
+        'api.guangyapan.com', 'www.guangyapan.com',
+    },
+    'android-mobile/src/main/java/com/pilipala/marcomovie/MobileShareCopy.java': {'yun.123pan.cn'},
     'android-tv/src/main/java/com/pilipala/marcomovie/TvCloudShareResolver.java': {'pc-api.uc.cn'},
     'android-tv/src/main/java/com/pilipala/marcomovie/PanSearchHub.java': {'pc-api.uc.cn'},
     'android-mobile/src/main/java/com/pilipala/marcomovie/PanSearchHub.java': {'pc-api.uc.cn'},

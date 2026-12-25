@@ -1120,6 +1120,8 @@ public final class VideoDetailViewController: UIViewController,
     private var postureObserver: NSObjectProtocol?
     private var networkObserver: NSObjectProtocol?
     private var networkRecoveryDebounceTask: Task<Void, Never>?
+    private var detailHeroEnrichmentTask: Task<Void, Never>?
+    private var enrichedDetailHeroKey: String = ""
     private weak var previousPopGestureDelegate: UIGestureRecognizerDelegate?
 
     // MARK: - Layer 0 Full-Screen Dynamic Backdrop & Scroll Hierarchy
@@ -1249,13 +1251,7 @@ public final class VideoDetailViewController: UIViewController,
     private var routeSlotPinConstraints: [NSLayoutConstraint] = []
     private var routeCardWrapper: UIView?
 
-    // Section 2.5: Original Untrimmed Source Resource Title Bar (片源名称 / 原始资源信息条)
-    private let sourceResourceTitleBar = SourceResourceTitleBarView()
-    private let sourceResourceTitleSlot = UIView()
-    private var sourceTitleSlotPinConstraints: [NSLayoutConstraint] = []
-    private var sourceResourceTitleBarWrapper: UIView?
-
-    // iPadOS Compact 2-Column Control Deck (Left: Route Control Card | Right: Source Title + Notice Banner)
+    // iPadOS Compact 2-Column Control Deck (Left: Route Control Card | Right: Notice Banner)
     private var padControlDeckWrapper: UIView?
     private let padControlDeckRow = UIStackView()
     private let padControlDeckRightStack = UIStackView()
@@ -1377,6 +1373,7 @@ public final class VideoDetailViewController: UIViewController,
         depotSearchTask?.cancel()
         widescreenCompositeTask?.cancel()
         networkRecoveryDebounceTask?.cancel()
+        detailHeroEnrichmentTask?.cancel()
         posterToken?.cancel()
         if let token = textlessKeyArtToken {
             PosterImageLoader.shared.cancelTextlessKeyArtLoad(token)
@@ -1489,10 +1486,6 @@ public final class VideoDetailViewController: UIViewController,
 
     public var routeControlCardForTesting: PlaybackRouteControlCardView {
         routeControlCard
-    }
-
-    public var sourceResourceTitleBarForTesting: SourceResourceTitleBarView {
-        sourceResourceTitleBar
     }
 
     public var selectedDepotOptionIdForTesting: String {
@@ -1878,6 +1871,7 @@ public final class VideoDetailViewController: UIViewController,
         }
         renderAllSections()
         startHydrationPipeline()
+        triggerDetailHeroMetadataEnrichmentIfNeeded()
     }
 
     private func scheduleNetworkEnvironmentRecovery() {
@@ -2698,7 +2692,7 @@ public final class VideoDetailViewController: UIViewController,
             duoTrailingScrollView.isHidden = true
         }
 
-        // 2. Reparent Route + ResourceTitleBar + Episodes for Book mode.
+        // 2. Reparent Route + Episodes for Book mode.
         if wantDuoBook != isDuoDualPaneActive {
             isDuoDualPaneActive = wantDuoBook
             if wantDuoBook {
@@ -2706,11 +2700,6 @@ public final class VideoDetailViewController: UIViewController,
                     mainStack.removeArrangedSubview(routeWrapper)
                     routeWrapper.removeFromSuperview()
                     duoTrailingStack.addArrangedSubview(routeWrapper)
-                }
-                if let titleBarWrapper = sourceResourceTitleBarWrapper {
-                    mainStack.removeArrangedSubview(titleBarWrapper)
-                    titleBarWrapper.removeFromSuperview()
-                    duoTrailingStack.addArrangedSubview(titleBarWrapper)
                 }
                 mainStack.removeArrangedSubview(episodesSection)
                 episodesSection.removeFromSuperview()
@@ -2720,11 +2709,6 @@ public final class VideoDetailViewController: UIViewController,
                     duoTrailingStack.removeArrangedSubview(routeWrapper)
                     routeWrapper.removeFromSuperview()
                     mainStack.addArrangedSubview(routeWrapper)
-                }
-                if let titleBarWrapper = sourceResourceTitleBarWrapper {
-                    duoTrailingStack.removeArrangedSubview(titleBarWrapper)
-                    titleBarWrapper.removeFromSuperview()
-                    mainStack.addArrangedSubview(titleBarWrapper)
                 }
                 duoTrailingStack.removeArrangedSubview(episodesSection)
                 episodesSection.removeFromSuperview()
@@ -2763,7 +2747,7 @@ public final class VideoDetailViewController: UIViewController,
             tabletopSynopsisWrapper?.isHidden = !wantDuoTabletop
         }
 
-        // 4. iPadOS Compact 2-Column Control Deck (Left: Route Control Card | Right: Source Title + Notice Banner)
+        // 4. iPadOS Compact 2-Column Control Deck (Left: Route Control Card | Right: Notice Banner)
         syncPadControlDeckLayout(for: snapshot)
     }
 
@@ -2799,16 +2783,12 @@ public final class VideoDetailViewController: UIViewController,
             if wantPadDeck {
                 NSLayoutConstraint.deactivate(routeSlotPinConstraints)
                 routeSlotPinConstraints.removeAll()
-                NSLayoutConstraint.deactivate(sourceTitleSlotPinConstraints)
-                sourceTitleSlotPinConstraints.removeAll()
                 NSLayoutConstraint.deactivate(noticeSlotPinConstraints)
                 noticeSlotPinConstraints.removeAll()
 
                 routeControlCard.removeFromSuperview()
-                sourceResourceTitleBar.removeFromSuperview()
                 noticeBannerCard.removeFromSuperview()
 
-                padControlDeckRightStack.addArrangedSubview(sourceResourceTitleBar)
                 padControlDeckRightStack.addArrangedSubview(noticeBannerCard)
                 padControlDeckRow.addArrangedSubview(routeControlCard)
                 padControlDeckRow.addArrangedSubview(padControlDeckRightStack)
@@ -2823,7 +2803,6 @@ public final class VideoDetailViewController: UIViewController,
                 padRouteWidthRatioConstraint = ratioC
 
                 routeCardWrapper?.isHidden = true
-                sourceResourceTitleBarWrapper?.isHidden = true
                 noticeBannerWrapper?.isHidden = true
                 padControlDeckWrapper?.isHidden = false
             } else {
@@ -2832,22 +2811,19 @@ public final class VideoDetailViewController: UIViewController,
 
                 padControlDeckRow.removeArrangedSubview(routeControlCard)
                 padControlDeckRow.removeArrangedSubview(padControlDeckRightStack)
-                padControlDeckRightStack.removeArrangedSubview(sourceResourceTitleBar)
                 padControlDeckRightStack.removeArrangedSubview(noticeBannerCard)
 
                 pinChild(routeControlCard, inside: routeCardSlot, storingIn: &routeSlotPinConstraints)
-                pinChild(sourceResourceTitleBar, inside: sourceResourceTitleSlot, storingIn: &sourceTitleSlotPinConstraints)
                 pinChild(noticeBannerCard, inside: noticeBannerSlot, storingIn: &noticeSlotPinConstraints)
 
                 padControlDeckWrapper?.isHidden = true
                 routeCardWrapper?.isHidden = false
-                sourceResourceTitleBarWrapper?.isHidden = sourceResourceTitleBar.isHidden
                 noticeBannerWrapper?.isHidden = noticeBannerCard.isHidden
             }
         }
 
         if isPadControlDeckActive {
-            padControlDeckRightStack.isHidden = sourceResourceTitleBar.isHidden && noticeBannerCard.isHidden
+            padControlDeckRightStack.isHidden = noticeBannerCard.isHidden
         }
     }
 
@@ -3305,7 +3281,6 @@ public final class VideoDetailViewController: UIViewController,
             primaryPlayButton.setAppearance(.heroWhite)
             castSectionView.overrideUserInterfaceStyle = .dark
             routeControlCard.setOverDarkBackdrop(true)
-            sourceResourceTitleBar.applyOverCinemaBackdrop(true)
             episodesSection.overrideUserInterfaceStyle = .dark
             statusBannerCard.overrideUserInterfaceStyle = .dark
             noticeBannerCard.overrideUserInterfaceStyle = .dark
@@ -4099,14 +4074,6 @@ public final class VideoDetailViewController: UIViewController,
         wrapper.accessibilityIdentifier = "marco.detail.section.route"
         routeCardWrapper = wrapper
         mainStack.addArrangedSubview(wrapper)
-        mainStack.setCustomSpacing(10, after: wrapper)
-
-        sourceResourceTitleBar.accessibilityIdentifier = "marco.detail.source_resource_title_bar"
-        sourceResourceTitleSlot.backgroundColor = .clear
-        pinChild(sourceResourceTitleBar, inside: sourceResourceTitleSlot, storingIn: &sourceTitleSlotPinConstraints)
-        let titleBarWrapper = wrapWithMargins(sourceResourceTitleSlot)
-        sourceResourceTitleBarWrapper = titleBarWrapper
-        mainStack.addArrangedSubview(titleBarWrapper)
 
         padControlDeckRow.translatesAutoresizingMaskIntoConstraints = false
         padControlDeckRow.axis = .horizontal
@@ -4707,16 +4674,35 @@ public final class VideoDetailViewController: UIViewController,
                     self.trySilentFallbackToNextCandidateSourceIfNeeded()
                     return
                 }
-                let hasPlayableEpisodes = hydrated.lines.contains(where: { !$0.episodes.isEmpty })
+                var mergedHydrated = hydrated
+                if mergedHydrated.description.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                   !self.video.description.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                {
+                    mergedHydrated.description = self.video.description
+                }
+                if mergedHydrated.year.isEmpty, !self.video.year.isEmpty { mergedHydrated.year = self.video.year }
+                if mergedHydrated.area.isEmpty, !self.video.area.isEmpty { mergedHydrated.area = self.video.area }
+                if mergedHydrated.tag.isEmpty, !self.video.tag.isEmpty { mergedHydrated.tag = self.video.tag }
+                if (mergedHydrated.doubanScore ?? 0) <= 0 { mergedHydrated.doubanScore = self.video.doubanScore }
+                if (mergedHydrated.tmdbScore ?? 0) <= 0 { mergedHydrated.tmdbScore = self.video.tmdbScore }
+                if (mergedHydrated.rtScore ?? 0) <= 0 { mergedHydrated.rtScore = self.video.rtScore }
+                if (mergedHydrated.rtAudienceScore ?? 0) <= 0 { mergedHydrated.rtAudienceScore = self.video.rtAudienceScore }
+                if (mergedHydrated.imdbScore ?? 0) <= 0 { mergedHydrated.imdbScore = self.video.imdbScore }
+                if (mergedHydrated.metacriticScore ?? 0) <= 0 { mergedHydrated.metacriticScore = self.video.metacriticScore }
+                if (mergedHydrated.traktScore ?? 0) <= 0 { mergedHydrated.traktScore = self.video.traktScore }
+                if (mergedHydrated.letterboxdScore ?? 0) <= 0 { mergedHydrated.letterboxdScore = self.video.letterboxdScore }
+
+                let hasPlayableEpisodes = mergedHydrated.lines.contains(where: { !$0.episodes.isEmpty })
                 self.hasReceivedFirstPlayableDetail = hasPlayableEpisodes
                 self.isExpandingPlaceholder = false
-                self.video = hydrated
-                self.sourceDetailCache[targetSourceId] = hydrated
+                self.video = mergedHydrated
+                self.sourceDetailCache[targetSourceId] = mergedHydrated
                 if !self.hasUserExplicitlySelectedLine {
                     self.selectedLineIndex = 0
                 }
                 self.applyLineSortingAndScrape()
                 self.renderAllSections()
+                self.triggerDetailHeroMetadataEnrichmentIfNeeded()
                 if !hasPlayableEpisodes {
                     self.trySilentFallbackToNextCandidateSourceIfNeeded()
                     return
@@ -4923,6 +4909,273 @@ public final class VideoDetailViewController: UIViewController,
                 self.isDiscoveringSources = false
                 self.refreshRouteControlCard()
                 self.trySilentFallbackToNextCandidateSourceIfNeeded()
+            }
+        }
+    }
+
+    private func triggerDetailHeroMetadataEnrichmentIfNeeded() {
+        #if DEBUG || targetEnvironment(simulator)
+        if store.isSimulatorDemoMode { return }
+        #endif
+        guard !isLiveRoomDetail else { return }
+        let isPriv = activeSite.isEffectivelyPrivate || store.isPrivacySpaceUnlocked
+        guard !isPriv else { return }
+
+        let displayVideo = effectiveVideoForDisplay
+        let parsed = CanonicalTitleCleaner.parse(displayVideo.title, year: displayVideo.year)
+        let lookupTitle = parsed.cleanedTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !lookupTitle.isEmpty else { return }
+        let lookupYear = parsed.extractedYear ?? (displayVideo.year.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : displayVideo.year)
+
+        let hasSynopsis = !displayVideo.description.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let hasRatings = (displayVideo.doubanScore ?? 0) > 0 || (displayVideo.tmdbScore ?? 0) > 0 || (displayVideo.rtScore ?? 0) > 0
+        let dedupKey = "\(lookupTitle.lowercased())|\(lookupYear ?? "")"
+        if enrichedDetailHeroKey == dedupKey && hasSynopsis && hasRatings {
+            return
+        }
+        if enrichedDetailHeroKey == dedupKey && detailHeroEnrichmentTask != nil {
+            return
+        }
+        enrichedDetailHeroKey = dedupKey
+
+        let prefs = store.storage.preferences()
+        let displayOpts = prefs.heroMetadataDisplayOptions
+        let tmdbApiKey = store.storage.tmdbApiKey()
+        let mdblistApiKey = store.storage.mdblistApiKey()
+        let omdbApiKey = store.storage.omdbApiKey()
+        let traktClientId = store.storage.traktClientId()
+        let routePriority = store.storage.ratingApiRoutePriority()
+        let mdblistMirror = store.storage.mdblistApiMirror()
+        let omdbMirror = store.storage.omdbApiMirror()
+        let traktMirror = store.storage.traktApiMirror()
+        let storage = store.storage
+        let preferAnime = AnimeContextResolver.resolve(video: displayVideo, override: activeSeriesOverride).isAnime
+        let subjectIdHint: String? = {
+            if displayVideo.id.hasPrefix("curated:") {
+                let tail = displayVideo.id.components(separatedBy: ":").last ?? ""
+                if !tail.isEmpty && tail.allSatisfy(\.isNumber) { return tail }
+            }
+            return nil
+        }()
+
+        detailHeroEnrichmentTask?.cancel()
+        detailHeroEnrichmentTask = Task { [weak self] in
+            defer {
+                Task { @MainActor [weak self] in
+                    self?.detailHeroEnrichmentTask = nil
+                }
+            }
+            let session = URLSession.shared
+            async let doubanTask = StylizedTitleLogoService.resolveDoubanFastMetadata(
+                title: displayVideo.title,
+                year: lookupYear ?? "",
+                subjectIdHint: subjectIdHint,
+                session: session
+            )
+            async let tmdbTask = TmdbNetworkCoordinator.shared.fetchTmdbFastMetadata(
+                title: displayVideo.title,
+                year: lookupYear,
+                originalTitle: nil,
+                apiKey: tmdbApiKey,
+                session: session,
+                storage: storage,
+                preferAnime: preferAnime
+            )
+            let (doubanMeta, initialTmdbMeta) = await (doubanTask, tmdbTask)
+            guard !Task.isCancelled else { return }
+
+            var resolvedTmdbMeta = initialTmdbMeta
+            if resolvedTmdbMeta == nil, let dm = doubanMeta {
+                let canonical = dm.canonicalTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+                let orig = dm.originalTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+                let retryTitle = canonical.isEmpty ? lookupTitle : canonical
+                let retryYear = dm.year.isEmpty ? (lookupYear ?? "") : dm.year
+                if retryTitle != lookupTitle || !orig.isEmpty {
+                    resolvedTmdbMeta = await TmdbNetworkCoordinator.shared.fetchTmdbFastMetadata(
+                        title: retryTitle,
+                        year: retryYear.isEmpty ? nil : retryYear,
+                        originalTitle: orig.isEmpty ? nil : orig,
+                        apiKey: tmdbApiKey,
+                        session: session,
+                        storage: storage,
+                        preferAnime: preferAnime
+                    )
+                }
+            }
+            guard !Task.isCancelled else { return }
+
+            let applyPatch: @MainActor (
+                String?, String?, String?, String?,
+                Double?, Double?, Int?, Int?, Double?, Int?, Double?, Double?,
+                String?
+            ) -> Void = { [weak self] synopsis, year, area, tag, douban, tmdb, rt, rtAud, imdb, mc, trakt, lb, backdrop in
+                guard let self = self else { return }
+                var changed = false
+                if let s = synopsis?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty,
+                   self.video.description.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                {
+                    self.video.description = s
+                    changed = true
+                }
+                if let y = year?.trimmingCharacters(in: .whitespacesAndNewlines), !y.isEmpty,
+                   self.video.year.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                {
+                    self.video.year = y
+                    changed = true
+                }
+                if let a = area?.trimmingCharacters(in: .whitespacesAndNewlines), !a.isEmpty,
+                   self.video.area.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                {
+                    self.video.area = a
+                    changed = true
+                }
+                if let t = tag?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty,
+                   self.video.tag.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                {
+                    self.video.tag = t
+                    changed = true
+                }
+                if let b = backdrop?.trimmingCharacters(in: .whitespacesAndNewlines), !b.isEmpty,
+                   self.video.backdropUrl.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                {
+                    self.video.backdropUrl = b
+                    changed = true
+                }
+                if let d = douban, d > 0, (self.video.doubanScore ?? 0) <= 0 { self.video.doubanScore = d; changed = true }
+                if let tm = tmdb, tm > 0, (self.video.tmdbScore ?? 0) <= 0 { self.video.tmdbScore = tm; changed = true }
+                if let r = rt, r > 0, (self.video.rtScore ?? 0) <= 0 { self.video.rtScore = r; changed = true }
+                if let ra = rtAud, ra > 0, (self.video.rtAudienceScore ?? 0) <= 0 { self.video.rtAudienceScore = ra; changed = true }
+                if let im = imdb, im > 0, (self.video.imdbScore ?? 0) <= 0 { self.video.imdbScore = im; changed = true }
+                if let m = mc, m > 0, (self.video.metacriticScore ?? 0) <= 0 { self.video.metacriticScore = m; changed = true }
+                if let tr = trakt, tr > 0, (self.video.traktScore ?? 0) <= 0 { self.video.traktScore = tr; changed = true }
+                if let l = lb, l > 0, (self.video.letterboxdScore ?? 0) <= 0 { self.video.letterboxdScore = l; changed = true }
+                if changed {
+                    self.renderHeroContent()
+                }
+            }
+
+            let stage1Synopsis = (doubanMeta?.intro.isEmpty == false ? doubanMeta?.intro : resolvedTmdbMeta?.overview)
+            let stage1Year = (doubanMeta?.year.isEmpty == false ? doubanMeta?.year : resolvedTmdbMeta?.year)
+            let stage1Area = (doubanMeta?.area.isEmpty == false ? doubanMeta?.area : resolvedTmdbMeta?.area)
+            let stage1Tag: String? = {
+                if let g = doubanMeta?.genres, !g.isEmpty { return g }
+                if let g = resolvedTmdbMeta?.genres, !g.isEmpty { return g }
+                return nil
+            }()
+            await applyPatch(
+                stage1Synopsis,
+                stage1Year,
+                stage1Area,
+                stage1Tag,
+                doubanMeta?.rating,
+                resolvedTmdbMeta?.tmdbScore,
+                nil, nil, nil, nil, nil, nil,
+                nil
+            )
+            guard !Task.isCancelled else { return }
+
+            let canonicalForLookup = (doubanMeta?.canonicalTitle.isEmpty == false ? doubanMeta!.canonicalTitle : lookupTitle)
+            let originalForLookup = (doubanMeta?.originalTitle.isEmpty == false ? doubanMeta!.originalTitle : (resolvedTmdbMeta?.originalTitle ?? ""))
+            let effectiveYear = (stage1Year?.isEmpty == false ? stage1Year! : (lookupYear ?? ""))
+            let mediaTypeHint = resolvedTmdbMeta?.mediaType ?? "movie"
+
+            var resolvedImdbId = ""
+            var extTmdb = resolvedTmdbMeta?.tmdbScore
+            var extRt = displayVideo.rtScore
+            var extRtAud = displayVideo.rtAudienceScore
+            var extImdb = displayVideo.imdbScore
+            var extMc = displayVideo.metacriticScore
+            var extTrakt = displayVideo.traktScore
+            var extLb = displayVideo.letterboxdScore
+            var extMutated = false
+
+            if !mdblistApiKey.isEmpty || !omdbApiKey.isEmpty || !traktClientId.isEmpty {
+                func runMdblist() async {
+                    guard !mdblistApiKey.isEmpty, !Task.isCancelled else { return }
+                    if let mdb = await StylizedTitleLogoService.fetchMdblistRatings(
+                        tmdbId: resolvedTmdbMeta?.tmdbId,
+                        mediaType: mediaTypeHint,
+                        title: canonicalForLookup,
+                        originalTitle: originalForLookup,
+                        year: effectiveYear,
+                        apiKey: mdblistApiKey,
+                        session: session,
+                        mirrorBaseUrl: mdblistMirror
+                    ), !Task.isCancelled {
+                        if !mdb.imdbId.isEmpty && resolvedImdbId.isEmpty { resolvedImdbId = mdb.imdbId }
+                        if extRt == nil, let v = mdb.rtScore { extRt = v; extMutated = true }
+                        if extRtAud == nil, let v = mdb.rtAudienceScore { extRtAud = v; extMutated = true }
+                        if extTmdb == nil, let v = mdb.tmdbScore { extTmdb = v; extMutated = true }
+                        if extImdb == nil, let v = mdb.imdbScore { extImdb = v; extMutated = true }
+                        if extMc == nil, let v = mdb.metacriticScore { extMc = v; extMutated = true }
+                        if extTrakt == nil, let v = mdb.traktScore { extTrakt = v; extMutated = true }
+                        if extLb == nil, let v = mdb.letterboxdScore { extLb = v; extMutated = true }
+                    }
+                }
+                func runTrakt() async {
+                    guard !traktClientId.isEmpty, !Task.isCancelled else { return }
+                    if let trakt = await StylizedTitleLogoService.fetchTraktRatings(
+                        tmdbId: resolvedTmdbMeta?.tmdbId,
+                        mediaType: mediaTypeHint,
+                        title: canonicalForLookup,
+                        originalTitle: originalForLookup,
+                        year: effectiveYear,
+                        clientId: traktClientId,
+                        mirrorBaseUrl: traktMirror,
+                        session: session
+                    ), !Task.isCancelled {
+                        if !trakt.imdbId.isEmpty && resolvedImdbId.isEmpty { resolvedImdbId = trakt.imdbId }
+                        if extTrakt == nil, let v = trakt.traktScore { extTrakt = v; extMutated = true }
+                    }
+                }
+                func runOmdb() async {
+                    guard !omdbApiKey.isEmpty, !Task.isCancelled else { return }
+                    if let omdb = await StylizedTitleLogoService.fetchOmdbRatings(
+                        imdbId: resolvedImdbId.isEmpty ? nil : resolvedImdbId,
+                        title: canonicalForLookup,
+                        originalTitle: originalForLookup,
+                        year: effectiveYear,
+                        mediaType: mediaTypeHint,
+                        apiKey: omdbApiKey,
+                        mirrorBaseUrl: omdbMirror,
+                        session: session
+                    ), !Task.isCancelled {
+                        if !omdb.imdbId.isEmpty && resolvedImdbId.isEmpty { resolvedImdbId = omdb.imdbId }
+                        if extRt == nil, let v = omdb.rtScore { extRt = v; extMutated = true }
+                        if extImdb == nil, let v = omdb.imdbScore { extImdb = v; extMutated = true }
+                        if extMc == nil, let v = omdb.metacriticScore { extMc = v; extMutated = true }
+                    }
+                }
+                if routePriority == "omdb_first" {
+                    await runTrakt()
+                    await runOmdb()
+                    await runMdblist()
+                } else {
+                    await runMdblist()
+                    await runTrakt()
+                    await runOmdb()
+                }
+                if extMutated && !Task.isCancelled {
+                    await applyPatch(nil, nil, nil, nil, nil, extTmdb, extRt, extRtAud, extImdb, extMc, extTrakt, extLb, nil)
+                }
+            }
+
+            guard !Task.isCancelled else { return }
+            let needRt = displayOpts.showRottenTomatoesRating && extRt == nil
+            let needTmdb = displayOpts.showTmdbRating && extTmdb == nil
+            let needDouban = displayOpts.showDoubanRating && doubanMeta?.rating == nil && (displayVideo.doubanScore ?? 0) <= 0
+            if needRt || needTmdb || needDouban {
+                let fallback = await StylizedTitleLogoService.resolveRottenTomatoesAndFallbackScores(
+                    title: canonicalForLookup,
+                    originalTitle: originalForLookup,
+                    year: effectiveYear,
+                    needRt: needRt,
+                    needTmdb: needTmdb,
+                    needDouban: needDouban,
+                    session: session
+                )
+                guard !Task.isCancelled else { return }
+                await applyPatch(nil, nil, nil, nil, fallback.doubanScore, fallback.tmdbScore, fallback.rtScore, nil, nil, nil, nil, nil, nil)
             }
         }
     }
@@ -5365,7 +5618,8 @@ public final class VideoDetailViewController: UIViewController,
                preferPortrait: preferPortrait,
                wantMotionComic: wantMotionComic,
                isAnime: isAnime,
-               targetAspectRatio: targetAspectRatio
+               targetAspectRatio: targetAspectRatio,
+               allowCleanBackdropRescue: true
            )
         {
             hasAppliedTextlessKeyArt = true
@@ -5380,7 +5634,9 @@ public final class VideoDetailViewController: UIViewController,
             return
         }
 
-        // 2. Immediate cached/placeholder initial artwork so first frame is never blank
+        // 2. Clean textless studio placeholder when awaiting pure-textless key-art so titled shelf thumbnails
+        //    never overlap ClearLogo (`艺术字`); regular `loadImage` runs immediately in Simulator Demo Mode / Privacy Space
+        //    or strictly after `loadTextlessKeyArt` completes with `nil` (offline fallback).
         let placeholder = PosterImageLoader.makeStudioPlaceholder(
             title: lookupTitle.isEmpty ? displayVideo.title : lookupTitle,
             subtitle: displayVideo.remarks,
@@ -5389,9 +5645,81 @@ public final class VideoDetailViewController: UIViewController,
             includeText: false
         )
 
-        var hasHeroUhdCached = false
-        if !keepExistingVisible {
-            if let cachedUhd = PosterImageLoader.shared.cachedImage(
+        let applyCleanPlaceholderIfNeeded: () -> Void = { [weak self] in
+            guard let self = self, !keepExistingVisible else { return }
+            self.currentRawHeroImage = nil
+            self.heroPosterImageView.image = placeholder
+            if self.currentPosterImage == nil {
+                self.currentPosterImage = placeholder
+            }
+            if let cachedBackdropColor = PosterImageLoader.shared.cachedCinemaBackdropColor(
+                for: primaryUrl,
+                headers: siteHeaders,
+                isPrivate: isPrivate
+            ) {
+                self.ambientGlowView.setDominantColor(cachedBackdropColor, animated: false)
+            } else {
+                self.ambientGlowView.updateFromImage(placeholder, animated: false)
+            }
+        }
+
+        let startRegularHeroPosterFallback: () -> Void = { [weak self] in
+            guard let self = self,
+                  self.artworkLoadGeneration == expectedGen,
+                  !self.hasAppliedTextlessKeyArt
+            else { return }
+
+            var hasHeroUhdCached = false
+            if !keepExistingVisible {
+                if let cachedUhd = PosterImageLoader.shared.cachedImage(
+                    urlString: primaryUrl,
+                    headers: siteHeaders,
+                    isPrivate: isPrivate,
+                    title: lookupTitle,
+                    year: lookupYear ?? "",
+                    preferHighRes: true,
+                    maxPixelDimension: heroMaxPixelDimension,
+                    preferPortrait: fallbackPreferPortrait,
+                    wantMotionComic: wantMotionComic,
+                    isAnime: isAnime
+                ) {
+                    hasHeroUhdCached = true
+                    self.applyHeroPosterImage(
+                        cachedUhd,
+                        urlString: primaryUrl,
+                        headers: siteHeaders,
+                        isPrivate: isPrivate,
+                        animated: false
+                    )
+                } else if let cachedPreview = PosterImageLoader.shared.cachedImage(
+                    urlString: primaryUrl,
+                    headers: siteHeaders,
+                    isPrivate: isPrivate,
+                    title: lookupTitle,
+                    year: lookupYear ?? "",
+                    preferHighRes: false,
+                    maxPixelDimension: 1280,
+                    preferPortrait: fallbackPreferPortrait,
+                    wantMotionComic: wantMotionComic,
+                    isAnime: isAnime
+                ) {
+                    self.applyHeroPosterImage(
+                        cachedPreview,
+                        urlString: primaryUrl,
+                        headers: siteHeaders,
+                        isPrivate: isPrivate,
+                        animated: false
+                    )
+                } else {
+                    applyCleanPlaceholderIfNeeded()
+                }
+            }
+
+            guard !primaryUrl.isEmpty, !self.hasAppliedTextlessKeyArt, !hasHeroUhdCached, !keepExistingVisible else {
+                return
+            }
+            self.posterToken?.cancel()
+            self.posterToken = PosterImageLoader.shared.loadImage(
                 urlString: primaryUrl,
                 headers: siteHeaders,
                 isPrivate: isPrivate,
@@ -5399,41 +5727,44 @@ public final class VideoDetailViewController: UIViewController,
                 year: lookupYear ?? "",
                 preferHighRes: true,
                 maxPixelDimension: heroMaxPixelDimension,
+                priority: .heroImmediate,
                 preferPortrait: fallbackPreferPortrait,
                 wantMotionComic: wantMotionComic,
-                isAnime: isAnime
-            ) {
-                hasHeroUhdCached = true
-                applyHeroPosterImage(cachedUhd, urlString: primaryUrl, headers: siteHeaders, isPrivate: isPrivate, animated: false)
-            } else if let cachedPreview = PosterImageLoader.shared.cachedImage(
-                urlString: primaryUrl,
-                headers: siteHeaders,
-                isPrivate: isPrivate,
-                title: lookupTitle,
-                year: lookupYear ?? "",
-                preferHighRes: false,
-                maxPixelDimension: 1280,
-                preferPortrait: fallbackPreferPortrait,
-                wantMotionComic: wantMotionComic,
-                isAnime: isAnime
-            ) {
-                applyHeroPosterImage(cachedPreview, urlString: primaryUrl, headers: siteHeaders, isPrivate: isPrivate, animated: false)
-            } else {
-                currentRawHeroImage = nil
-                heroPosterImageView.image = placeholder
-                if currentPosterImage == nil {
-                    currentPosterImage = placeholder
+                isAnime: isAnime,
+                onHighResUpgrade: { [weak self] upgraded in
+                    guard let self = self,
+                          self.artworkLoadGeneration == expectedGen,
+                          !self.hasAppliedTextlessKeyArt
+                    else { return }
+                    self.applyHeroPosterImage(
+                        upgraded,
+                        urlString: primaryUrl,
+                        headers: siteHeaders,
+                        isPrivate: isPrivate,
+                        animated: true,
+                        transitionDuration: 0.20
+                    )
                 }
-                if let cachedBackdropColor = PosterImageLoader.shared.cachedCinemaBackdropColor(
-                    for: primaryUrl,
+            ) { [weak self] img in
+                guard let self = self,
+                      self.artworkLoadGeneration == expectedGen,
+                      !self.hasAppliedTextlessKeyArt,
+                      let img = img
+                else { return }
+                self.applyHeroPosterImage(
+                    img,
+                    urlString: primaryUrl,
                     headers: siteHeaders,
-                    isPrivate: isPrivate
-                ) {
-                    ambientGlowView.setDominantColor(cachedBackdropColor, animated: false)
-                } else {
-                    ambientGlowView.updateFromImage(placeholder, animated: false)
-                }
+                    isPrivate: isPrivate,
+                    animated: true,
+                    transitionDuration: 0.20
+                )
             }
+        }
+
+        let shouldAwaitPureTextlessFirst = !isPrivate && !lookupTitle.isEmpty && !store.isSimulatorDemoMode
+        if shouldAwaitPureTextlessFirst {
+            applyCleanPlaceholderIfNeeded()
         }
 
         // 3. Async clean textless key-art resolution with 0.20s cross-dissolve swap
@@ -5459,14 +5790,22 @@ public final class VideoDetailViewController: UIViewController,
                 hasOriginalPoster: hasOriginalPoster,
                 wantMotionComic: wantMotionComic,
                 isAnime: isAnime,
-                targetAspectRatio: targetAspectRatio
+                targetAspectRatio: targetAspectRatio,
+                allowCleanBackdropRescue: true
             ) { @MainActor [weak self] cleanImage in
                 guard let self = self,
-                      self.textlessKeyArtGeneration == expectedTextlessGen,
-                      let cleanImage = cleanImage
+                      self.textlessKeyArtGeneration == expectedTextlessGen
                 else { return }
                 self.textlessKeyArtToken = nil
+                guard let cleanImage = cleanImage else {
+                    if shouldAwaitPureTextlessFirst {
+                        startRegularHeroPosterFallback()
+                    }
+                    return
+                }
                 self.hasAppliedTextlessKeyArt = true
+                self.posterToken?.cancel()
+                self.posterToken = nil
                 self.applyHeroPosterImage(
                     cleanImage,
                     urlString: primaryUrl,
@@ -5482,48 +5821,9 @@ public final class VideoDetailViewController: UIViewController,
             }
         }
 
-        // 4. Fallback regular poster fetch — strictly guarded so it NEVER overwrites clean textless key-art
-        guard !primaryUrl.isEmpty, !hasAppliedTextlessKeyArt, !hasHeroUhdCached, !keepExistingVisible else { return }
-        posterToken = PosterImageLoader.shared.loadImage(
-            urlString: primaryUrl,
-            headers: siteHeaders,
-            isPrivate: isPrivate,
-            title: lookupTitle,
-            year: lookupYear ?? "",
-            preferHighRes: true,
-            maxPixelDimension: heroMaxPixelDimension,
-            priority: .heroImmediate,
-            preferPortrait: fallbackPreferPortrait,
-            wantMotionComic: wantMotionComic,
-            isAnime: isAnime,
-            onHighResUpgrade: { [weak self] upgraded in
-                guard let self = self,
-                      self.artworkLoadGeneration == expectedGen,
-                      !self.hasAppliedTextlessKeyArt
-                else { return }
-                self.applyHeroPosterImage(
-                    upgraded,
-                    urlString: primaryUrl,
-                    headers: siteHeaders,
-                    isPrivate: isPrivate,
-                    animated: true,
-                    transitionDuration: 0.20
-                )
-            }
-        ) { [weak self] img in
-            guard let self = self,
-                  self.artworkLoadGeneration == expectedGen,
-                  !self.hasAppliedTextlessKeyArt,
-                  let img = img
-            else { return }
-            self.applyHeroPosterImage(
-                img,
-                urlString: primaryUrl,
-                headers: siteHeaders,
-                isPrivate: isPrivate,
-                animated: true,
-                transitionDuration: 0.20
-            )
+        // 4. Immediate regular poster fallback only for Simulator Demo Mode, Privacy Space, or untitled videos
+        if !shouldAwaitPureTextlessFirst && !hasAppliedTextlessKeyArt {
+            startRegularHeroPosterFallback()
         }
     }
 
@@ -5949,52 +6249,23 @@ public final class VideoDetailViewController: UIViewController,
             applyBannerAtmosphereStyle(overCinemaBackdrop: isHeroOverCinemaBackdrop)
         }
         if isPadControlDeckActive {
-            padControlDeckRightStack.isHidden = sourceResourceTitleBar.isHidden && noticeBannerCard.isHidden
+            padControlDeckRightStack.isHidden = noticeBannerCard.isHidden
         }
     }
 
     private func renderCastSection() {
         let displayVideo = effectiveVideoForDisplay
+        let isPrivate = store.isPrivacySpaceUnlocked || activeSite.isEffectivelyPrivate
         castSectionView.isSitePrivate = activeSite.isEffectivelyPrivate
+        castSectionView.onSelectCastMember = { [weak self] member in
+            self?.openActorProfile(member)
+        }
         castSectionView.configure(
             video: displayVideo,
-            isPrivacySpaceUnlocked: store.isPrivacySpaceUnlocked || activeSite.isEffectivelyPrivate
+            isPrivacySpaceUnlocked: isPrivate
         ) { [weak self] actorName in
-            self?.handleActorSelected(actorName)
+            self?.openActorProfile(CastMember(name: actorName))
         }
-    }
-
-    private func refreshSourceResourceTitleBar() {
-        // Strictly preserve the original UNTRIMMED raw resource title from the selected source/video (NEVER strip via CanonicalTitleCleaner).
-        let activeRef = aggregatedSources.first(where: { $0.id == activeSourceId })
-        let refTitle = activeRef?.video.title.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let detailTitle = video.title.trimmingCharacters(in: .whitespacesAndNewlines)
-        let rawTitle = detailTitle.count >= refTitle.count
-            ? (detailTitle.isEmpty ? refTitle : detailTitle)
-            : refTitle
-        guard !rawTitle.isEmpty else {
-            sourceResourceTitleBar.isHidden = true
-            sourceResourceTitleBarWrapper?.isHidden = true
-            if isPadControlDeckActive {
-                padControlDeckRightStack.isHidden = noticeBannerCard.isHidden
-            }
-            return
-        }
-        let rawRemarks = video.remarks.trimmingCharacters(in: .whitespacesAndNewlines)
-        let fallbackRemarks = activeRef?.video.remarks.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let specNote = rawRemarks.isEmpty ? (fallbackRemarks.isEmpty ? nil : fallbackRemarks) : rawRemarks
-        sourceResourceTitleBar.isHidden = false
-        sourceResourceTitleBarWrapper?.isHidden = isPadControlDeckActive
-        if isPadControlDeckActive {
-            padControlDeckRightStack.isHidden = false
-        }
-        sourceResourceTitleBar.configure(
-            rawTitle: rawTitle,
-            lineName: currentActiveLine?.name,
-            sourceName: activeSite.name,
-            specNote: specNote
-        )
-        sourceResourceTitleBar.applyOverCinemaBackdrop(isHeroOverCinemaBackdrop)
     }
 
     private func trySilentFallbackToNextCandidateSourceIfNeeded() {
@@ -6061,7 +6332,6 @@ public final class VideoDetailViewController: UIViewController,
             loadingSourceName: loadingSourceName ?? activeSite.name,
             isLoadingSelectedSourceLines: isLoadingSelectedSourceLines
         )
-        refreshSourceResourceTitleBar()
     }
 
     private func rebuildMultiSeasonBar() {
@@ -6878,6 +7148,30 @@ public final class VideoDetailViewController: UIViewController,
             } else {
                 self.discoverAdditionalCrossSiteSourcesInBackground()
             }
+        }
+    }
+
+    private func openActorProfile(_ member: CastMember) {
+        let trimmed = member.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        var catalogPool: [CmsVideo] = [effectiveVideoForDisplay]
+        catalogPool.append(contentsOf: store.activeSiteHomeVideos)
+        let profileVC = ActorProfileViewController(
+            store: store,
+            member: member,
+            originSite: activeSite,
+            localCatalogVideos: catalogPool,
+            isPrivate: store.isPrivacySpaceUnlocked || activeSite.isEffectivelyPrivate,
+            onSearchQuery: { [weak self] keyword in
+                self?.handleActorSelected(keyword)
+            }
+        )
+        if let nav = navigationController {
+            nav.pushViewController(profileVC, animated: true)
+        } else {
+            let nav = UINavigationController(rootViewController: profileVC)
+            nav.modalPresentationStyle = .fullScreen
+            present(nav, animated: true)
         }
     }
 

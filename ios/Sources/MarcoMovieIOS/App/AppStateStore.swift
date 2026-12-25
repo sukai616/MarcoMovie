@@ -512,6 +512,9 @@ public final class AppStateStore {
             object: self,
             userInfo: ["netdiskCountRefreshed": true]
         )
+        if !isPrivacySpaceUnlocked && storage.loadWebDavConfig().syncNetdiskCookies {
+            scheduleAutoSyncIfEnabled(delaySeconds: 2.5)
+        }
         return report
     }
 
@@ -545,6 +548,9 @@ public final class AppStateStore {
             object: self,
             userInfo: ["netdiskCountRefreshed": true, "netdiskSandboxSynced": true]
         )
+        if !isPrivacySpaceUnlocked && storage.loadWebDavConfig().syncNetdiskCookies {
+            scheduleAutoSyncIfEnabled(delaySeconds: 2.5)
+        }
         return report
     }
 
@@ -748,7 +754,8 @@ public final class AppStateStore {
             return SimulatorDemoFixtures.liveSources
         }
         #endif
-        let mergedLives = isPrivacySpaceUnlocked ? config.privateSupportedLives : config.publicSupportedLives
+        let mergedLives = (isPrivacySpaceUnlocked ? config.privateSupportedLives : config.publicSupportedLives)
+            .filter { storage.isBundledLiveSourceEnabled($0, isPrivate: isPrivacySpaceUnlocked) }
         let standalone = storage.standaloneLiveSources(isPrivate: isPrivacySpaceUnlocked)
             .filter { $0.enabled }
             .map { $0.toLiveSource() }
@@ -783,6 +790,35 @@ public final class AppStateStore {
             NotificationCenter.default.post(name: .marcoSiteDidChange, object: self)
             NotificationCenter.default.post(name: .marcoStateDidChange, object: self)
         }
+    }
+
+    /// Selects the preferred or first available regular VOD site belonging to `subscription`,
+    /// making `subscription` the currently active & starred top subscription.
+    @discardableResult
+    public func activateSubscription(_ subscription: SubscriptionEntry) -> Bool {
+        guard subscription.enabled, !subscription.id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return false
+        }
+        if activeSite?.subscriptionId == subscription.id {
+            return true
+        }
+        let prefKey = storage.preferences().preferredSiteKey
+        let availableForSub = visibleAvailableSites().filter {
+            $0.subscriptionId == subscription.id && !$0.isConfigCenterSite && !$0.isBannerNoticeSite
+        }
+        let inPrivacy = isPrivacySpaceUnlocked
+        let allForSub = config.sites.filter {
+            $0.isEffectivelyPrivate == inPrivacy
+                && $0.subscriptionId == subscription.id
+                && !$0.isConfigCenterSite
+        }
+        let chosen = (!prefKey.isEmpty ? availableForSub.first(where: { $0.key == prefKey }) : nil)
+            ?? availableForSub.first(where: { !$0.isPickerHiddenUtilitySite })
+            ?? availableForSub.first
+            ?? allForSub.first
+        guard let target = chosen else { return false }
+        selectSite(target, postStateNotification: true)
+        return true
     }
 
     /// Returns all currently enabled & visible subscriptions that contain a multi-depot warehouse directory.
@@ -1071,6 +1107,181 @@ public final class AppStateStore {
         }
     }
 
+    /// Returns ordered unique group suggestions for subscription import/re-grouping, combining existing
+    /// groups in the active space with concise presets.
+    public func suggestedSubscriptionGroups() -> [String] {
+        let isPriv = isPrivacySpaceUnlocked
+        let defaultName = isPriv ? "隐私分组" : "默认分组"
+        var out: [String] = [defaultName]
+        var seen = Set<String>([defaultName])
+
+        for sub in storage.subscriptions() where sub.isEffectivelyPrivate == isPriv {
+            let g = sub.group.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !g.isEmpty, seen.insert(g).inserted {
+                out.append(g)
+            }
+        }
+        for site in visibleAvailableSites() {
+            let g = site.group.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !g.isEmpty, seen.insert(g).inserted {
+                out.append(g)
+            }
+        }
+        let presets = isPriv
+            ? ["收藏精选", "备用分组"]
+            : ["4K片源", "网盘源", "剧集影视", "动漫番剧", "备用源"]
+        for preset in presets where seen.insert(preset).inserted {
+            out.append(preset)
+        }
+        return out
+    }
+
+    /// Updates a subscription's group label and reloads merged site configuration immediately.
+    public func updateSubscriptionGroup(_ rawGroup: String, for subscriptionId: String) {
+        updateSubscriptionRemark(name: nil, group: rawGroup, for: subscriptionId)
+    }
+
+    /// Updates a subscription's display name (remark) and reloads merged site configuration immediately.
+    public func updateSubscriptionName(_ rawName: String, for subscriptionId: String) {
+        updateSubscriptionRemark(name: rawName, group: nil, for: subscriptionId)
+    }
+
+    /// Updates a subscription's remark name and/or group label, persisting immediately and triggering config reload.
+    public func updateSubscriptionRemark(
+        name rawName: String?,
+        group rawGroup: String?,
+        for subscriptionId: String
+    ) {
+        var subs = storage.subscriptions()
+        guard let idx = subs.firstIndex(where: { $0.id == subscriptionId }) else { return }
+        var changed = false
+
+        if let rawName = rawName {
+            let trimmedName = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedName.isEmpty && subs[idx].name != trimmedName {
+                subs[idx].name = trimmedName
+                changed = true
+            }
+        }
+        if let rawGroup = rawGroup {
+            let trimmedGroup = rawGroup.trimmingCharacters(in: .whitespacesAndNewlines)
+            let fallback = subs[idx].isEffectivelyPrivate ? "隐私分组" : "默认分组"
+            let normalizedGroup = trimmedGroup.isEmpty ? fallback : trimmedGroup
+            if subs[idx].group != normalizedGroup {
+                subs[idx].group = normalizedGroup
+                changed = true
+            }
+        }
+
+        guard changed else { return }
+        let isPriv = subs[idx].isEffectivelyPrivate
+        subs[idx].updatedAt = Int64(Date().timeIntervalSince1970 * 1000)
+        storage.saveSubscriptions(subs)
+        reloadConfig()
+        if !isPriv {
+            scheduleAutoSyncIfEnabled(delaySeconds: 2.5)
+        }
+        NotificationCenter.default.post(name: .marcoStateDidChange, object: self)
+    }
+
+    /// Updates an individual site's custom remark name and/or group override via `SiteOverride`.
+    /// Passing an empty string for `name` or `group` clears that override and restores the upstream default.
+    public func updateSiteRemark(
+        name rawName: String?,
+        group rawGroup: String?,
+        for site: CmsSite
+    ) {
+        let isPriv = site.isEffectivelyPrivate
+        var overrides = isPriv ? storage.privateSiteOverrides() : storage.publicSiteOverrides()
+        let identities = IOSStorageManager.sitePickerIdentities(for: site)
+        var merged = SiteOverride()
+        for key in identities {
+            if let existing = overrides[key] {
+                if merged.hidden == nil { merged.hidden = existing.hidden }
+                if merged.name == nil { merged.name = existing.name }
+                if merged.group == nil { merged.group = existing.group }
+                if merged.api == nil { merged.api = existing.api }
+                if merged.playUrl == nil { merged.playUrl = existing.playUrl }
+                if merged.ext == nil { merged.ext = existing.ext }
+                if merged.searchable == nil { merged.searchable = existing.searchable }
+                if merged.jar == nil { merged.jar = existing.jar }
+                if merged.isPrivate == nil { merged.isPrivate = existing.isPrivate }
+                if key != site.key {
+                    overrides.removeValue(forKey: key)
+                }
+            }
+        }
+        if let rawName = rawName {
+            let trimmed = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+            merged.name = trimmed.isEmpty ? nil : trimmed
+        }
+        if let rawGroup = rawGroup {
+            let trimmed = rawGroup.trimmingCharacters(in: .whitespacesAndNewlines)
+            merged.group = trimmed.isEmpty ? nil : trimmed
+        }
+        if merged.isEmpty {
+            overrides.removeValue(forKey: site.key)
+        } else {
+            overrides[site.key] = merged
+        }
+
+        if isPriv {
+            storage.savePrivateSiteOverrides(overrides)
+        } else {
+            storage.savePublicSiteOverrides(overrides)
+        }
+        let wasActive = (activeSite?.key == site.key)
+        reloadConfig()
+        if !isPriv {
+            scheduleAutoSyncIfEnabled(delaySeconds: 2.5)
+        }
+        if wasActive {
+            NotificationCenter.default.post(name: .marcoSiteDidChange, object: self)
+        }
+        NotificationCenter.default.post(name: .marcoStateDidChange, object: self)
+    }
+
+    /// Updates a disabled site's custom remark name and/or group override via `SiteOverride`.
+    public func updateSiteRemark(
+        name rawName: String?,
+        group rawGroup: String?,
+        overrideKeys: [String],
+        primaryKey: String,
+        isPrivate: Bool
+    ) {
+        var overrides = isPrivate ? storage.privateSiteOverrides() : storage.publicSiteOverrides()
+        var candidateKeys = overrideKeys
+        if !candidateKeys.contains(primaryKey) {
+            candidateKeys.insert(primaryKey, at: 0)
+        }
+        var targetKey = candidateKeys.first(where: { overrides[$0] != nil }) ?? primaryKey
+        if targetKey.isEmpty { targetKey = primaryKey }
+        var ov = overrides[targetKey] ?? SiteOverride(hidden: true, isPrivate: isPrivate ? true : nil)
+        if let rawName = rawName {
+            let trimmed = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+            ov.name = trimmed.isEmpty ? nil : trimmed
+        }
+        if let rawGroup = rawGroup {
+            let trimmed = rawGroup.trimmingCharacters(in: .whitespacesAndNewlines)
+            ov.group = trimmed.isEmpty ? nil : trimmed
+        }
+        if ov.isEmpty {
+            overrides.removeValue(forKey: targetKey)
+        } else {
+            overrides[targetKey] = ov
+        }
+        if isPrivate {
+            storage.savePrivateSiteOverrides(overrides)
+        } else {
+            storage.savePublicSiteOverrides(overrides)
+        }
+        reloadConfig()
+        if !isPrivate {
+            scheduleAutoSyncIfEnabled(delaySeconds: 2.5)
+        }
+        NotificationCenter.default.post(name: .marcoStateDidChange, object: self)
+    }
+
     public func addSubscriptionFromUrl(
         _ rawUrl: String,
         name: String = "",
@@ -1078,9 +1289,13 @@ public final class AppStateStore {
         isPrivate: Bool = false
     ) async throws -> SubscriptionEntry {
         let effectivePrivate = isPrivate || isPrivacySpaceUnlocked
+        let trimmedGroup = group.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveGroup = trimmedGroup.isEmpty
+            ? (effectivePrivate ? "隐私分组" : "默认分组")
+            : trimmedGroup
         let resolved = try await cmsClient.resolveSubscriptionInput(
             urlInput: rawUrl,
-            defaultGroup: group,
+            defaultGroup: effectiveGroup,
             isPrivate: effectivePrivate,
             defaultName: name,
             perRequestTimeoutSeconds: 5.0,
@@ -1106,7 +1321,7 @@ public final class AppStateStore {
                 name: displayName,
                 url: resolved.origin,
                 rawContent: resolved.rawContent,
-                group: group,
+                group: effectiveGroup,
                 isPrivate: effectivePrivate,
                 warehouseUrl: resolved.warehouseUrl,
                 activeDepotUrl: resolved.activeDepotUrl,
@@ -1134,9 +1349,13 @@ public final class AppStateStore {
         isPrivate: Bool = false
     ) async throws -> SubscriptionEntry {
         let effectivePrivate = isPrivate || isPrivacySpaceUnlocked
+        let trimmedGroup = group.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveGroup = trimmedGroup.isEmpty
+            ? (effectivePrivate ? "隐私分组" : "默认分组")
+            : trimmedGroup
         let resolved = try await cmsClient.resolveSubscriptionInput(
             rawTextInput: rawInput,
-            defaultGroup: group,
+            defaultGroup: effectiveGroup,
             isPrivate: effectivePrivate,
             defaultName: name,
             perRequestTimeoutSeconds: 5.0,
@@ -1158,7 +1377,7 @@ public final class AppStateStore {
                 name: displayName,
                 url: resolved.origin,
                 rawContent: resolved.rawContent,
-                group: group,
+                group: effectiveGroup,
                 isPrivate: effectivePrivate,
                 warehouseUrl: resolved.warehouseUrl,
                 activeDepotUrl: resolved.activeDepotUrl,

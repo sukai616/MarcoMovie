@@ -139,9 +139,9 @@ final class TvRemoteConfigDialog {
             case "sync":
                 return "云同步与 Emby";
             case "subs":
-                return "多仓订阅管理";
+                return "多仓与订阅源排序编辑";
             case "sites":
-                return "片源线路管理";
+                return "源管理（线路排序与编辑）";
             case "health":
                 return "一键核验与缓存清理";
             case "settings":
@@ -313,8 +313,7 @@ final class TvRemoteConfigDialog {
         rightCol.setClipChildren(false);
         rightCol.setClipToPadding(false);
 
-        TextView headline =
-                a.text("扫码直达：" + tabDisplayName(targetTab), 16f, MainActivity.WHITE);
+        TextView headline = a.text("扫码直达：" + tabDisplayName(targetTab), 16f, MainActivity.WHITE);
         headline.setTypeface(null, Typeface.BOLD);
         rightCol.addView(headline);
         a.gap(rightCol, 8);
@@ -322,9 +321,9 @@ final class TvRemoteConfigDialog {
         String[] bullets =
                 new String[] {
                     "• 持久后台在线：扫码后可立即关闭本弹窗，手机端在局域网内持续可用、不限时不断联",
-                    "• 网盘与盘搜：触控排网盘优先/搜索顺序、配 PanSou、自定义盘搜与 AList 挂载",
-                    "• 弹幕与直播：配 danmu_api 弹幕源与屏蔽词（一键测连）、管直播源与触控排台",
-                    "• 首页与导航：调整导航栏显隐改名、首页板块顺序，并支持传壁纸、云同步、Emby 与备份"
+                    "• 首页与导航：切换首页海报来源（自动拉取 / 从订阅源拉取）、调整导航栏与首页板块排序",
+                    "• 源与线路管理：触控拖拽排序多仓订阅源与片源线路、可视化编辑源地址与线路全部参数",
+                    "• 网盘/弹幕/直播：配 PanSou 与 AList、danmu_api 弹幕与屏蔽词、直播排台、壁纸、云同步与备份"
                 };
         for (String line : bullets) {
             TextView tv = a.text(line, 12.2f, 0xffd5deeb);
@@ -448,7 +447,8 @@ final class TvRemoteConfigDialog {
         return null;
     }
 
-    private static void publishRemoteUpdate(String msg, boolean requestRefresh, boolean requestRecreate) {
+    private static void publishRemoteUpdate(
+            String msg, boolean requestRefresh, boolean requestRecreate) {
         lastStatusLine = "最近同步：" + msg;
         if (requestRecreate) pendingRecreate.set(true);
         if (requestRefresh) pendingChanged.set(true);
@@ -521,6 +521,10 @@ final class TvRemoteConfigDialog {
             }
         }
 
+        private JSONObject failMsg(String error) throws Exception {
+            return new JSONObject().put("ok", false).put("error", error);
+        }
+
         private JSONObject okMsg(String message) throws Exception {
             return new JSONObject().put("ok", true).put("message", message);
         }
@@ -562,6 +566,7 @@ final class TvRemoteConfigDialog {
                                 .put("visible", !hiddenSecs.contains(spec.id)));
             }
             root.put("homeSections", homeSecs);
+            root.put("homePosterSource", TvHomeSections.posterSource(a));
 
             // 2. Netdisk Priority, PanSou, Custom Pan APIs, Auto-Extracted & AList
             root.put("netdisk", buildNetdiskJson(a));
@@ -597,7 +602,8 @@ final class TvRemoteConfigDialog {
                 String activeRaw = a.config != null && a.config.raw != null ? a.config.raw : "";
                 String activeOrigin = a.configOrigin == null ? "" : a.configOrigin;
                 TvMultiSourceStore.State st =
-                        a.multiSourceStore.ensureMigrated(lib, activeRaw, activeOrigin, selectedKey);
+                        a.multiSourceStore.ensureMigrated(
+                                lib, activeRaw, activeOrigin, selectedKey);
                 for (TvMultiSourceStore.SubscriptionRecord r : st.subscriptions) {
                     JSONObject o = new JSONObject();
                     o.put("id", r.id);
@@ -657,6 +663,22 @@ final class TvRemoteConfigDialog {
                 }
             }
             root.put("sites", sitesArr);
+
+            JSONArray siteGroupsArr = new JSONArray();
+            for (String g : SourcePicker.collectGroupsForAdmin(a.config)) {
+                if (g != null && !g.trim().isEmpty()) siteGroupsArr.put(g.trim());
+            }
+            root.put("siteGroups", siteGroupsArr);
+
+            List<Cms.Site> searchableSites = new ArrayList<>();
+            if (a.config != null && a.config.sites != null) {
+                for (Cms.Site s : a.config.sites) {
+                    if (s != null && TvSourceCheck.eligible(a, s)) {
+                        searchableSites.add(s);
+                    }
+                }
+            }
+            root.put("searchGroups", TvSearchGroupStore.buildAdminStateJson(a, searchableSites));
 
             JSONArray removedArr = new JSONArray();
             for (String[] pair : SourcePicker.listRemovedSitesProgrammatic(a)) {
@@ -720,8 +742,7 @@ final class TvRemoteConfigDialog {
             Set<String> disabledExt = PanSearchHub.getDisabledExtractedKeys(a);
             if (autoExt && a.config != null && a.config.sites != null) {
                 List<Cms.Site> extracted =
-                        PanSearchHub.extractAutoPanSitesFromSubscription(
-                                a, a.config.sites, incVod);
+                        PanSearchHub.extractAutoPanSitesFromSubscription(a, a.config.sites, incVod);
                 for (Cms.Site s : extracted) {
                     if (s == null || kindMap.containsKey(s.key)) continue;
                     allCandidates.add(s);
@@ -804,13 +825,19 @@ final class TvRemoteConfigDialog {
                                 .put("id", id)
                                 .put("owner", TvLiveGuideLayout.safeName(feed.owner, "当前订阅"))
                                 .put("name", TvLiveGuideLayout.safeName(feed.name, "直播源"))
-                                .put("enabled", disabledFeeds == null || !disabledFeeds.contains(id)));
+                                .put(
+                                        "enabled",
+                                        disabledFeeds == null || !disabledFeeds.contains(id)));
             }
             lv.put("subFeeds", subArr);
             lv.put("epgUrl", a.prefs != null ? a.prefs.getString(Prefs.LIVE_EPG_URL, "") : "");
             lv.put("udpxyUrl", a.prefs != null ? a.prefs.getString(Prefs.LIVE_UDPXY_URL, "") : "");
-            lv.put("highQuality", a.prefs == null || a.prefs.getBoolean(Prefs.LIVE_HIGH_QUALITY, true));
-            lv.put("mergeSources", a.prefs == null || a.prefs.getBoolean(Prefs.LIVE_MERGE_SOURCES, true));
+            lv.put(
+                    "highQuality",
+                    a.prefs == null || a.prefs.getBoolean(Prefs.LIVE_HIGH_QUALITY, true));
+            lv.put(
+                    "mergeSources",
+                    a.prefs == null || a.prefs.getBoolean(Prefs.LIVE_MERGE_SOURCES, true));
             LiveLineMemory mem = LiveController.lineMemory(a);
             lv.put("mergeSameName", mem.mergeSameName());
             lv.put("autoPlayLast", mem.autoPlayLastChannel());
@@ -870,10 +897,19 @@ final class TvRemoteConfigDialog {
         @Override
         public JSONObject handleHomeAction(JSONObject body) throws Exception {
             String action = body.optString("action", "save").trim();
+            if ("setPosterSource".equals(action)) {
+                final int nextSource =
+                        TvHomeSections.normalizePosterSource(
+                                body.optInt("posterSource", TvHomeSections.POSTER_SOURCE_AUTO));
+                runOnUiSync(act -> TvHomeSections.setPosterSource(act, nextSource));
+                String label = TvHomeSections.posterSourceLabel(nextSource);
+                publishRemoteUpdate("首页海报来源已切换为「" + label + "」", true, false);
+                return okMsg("首页海报来源已切换为：" + label + " ✓");
+            }
             if ("reset".equals(action)) {
                 runOnUiSync(TvHomeSections::reset);
-                publishRemoteUpdate("已恢复默认首页板块", true, false);
-                return okMsg("已恢复默认首页板块 ✓");
+                publishRemoteUpdate("已恢复默认首页板块与海报来源", true, false);
+                return okMsg("已恢复默认首页板块与海报来源 ✓");
             }
             JSONArray ordArr = body.optJSONArray("order");
             List<String> order = new ArrayList<>();
@@ -891,8 +927,18 @@ final class TvRemoteConfigDialog {
                     if (!id.isEmpty()) hidden.add(id);
                 }
             }
+            final boolean hasPosterSource = body.has("posterSource");
+            final int posterSourceVal =
+                    TvHomeSections.normalizePosterSource(
+                            body.optInt("posterSource", TvHomeSections.POSTER_SOURCE_AUTO));
             final AtomicBoolean ok = new AtomicBoolean(false);
-            runOnUiSync(a -> ok.set(TvHomeSections.saveState(a, order, hidden)));
+            runOnUiSync(
+                    act -> {
+                        ok.set(TvHomeSections.saveState(act, order, hidden));
+                        if (ok.get() && hasPosterSource) {
+                            TvHomeSections.setPosterSource(act, posterSourceVal);
+                        }
+                    });
             if (!ok.get()) throw new Exception("至少需要保留 1 个可见的首页板块");
             publishRemoteUpdate("已更新首页板块顺序与显隐", true, false);
             return okMsg("首页板块已同步到电视 ✓");
@@ -1123,9 +1169,7 @@ final class TvRemoteConfigDialog {
                                         act,
                                         Cms.parseConfig(
                                                 new JSONObject()
-                                                        .put(
-                                                                "sites",
-                                                                new JSONArray().put(siteJson))
+                                                        .put("sites", new JSONArray().put(siteJson))
                                                         .toString(),
                                                 ""),
                                         "",
@@ -1142,7 +1186,8 @@ final class TvRemoteConfigDialog {
                 runOnUiSync(
                         act -> {
                             AlistAccounts.remove(act, id);
-                            if (found != null) AlistAccounts.removeMountFromActiveConfig(act, found);
+                            if (found != null)
+                                AlistAccounts.removeMountFromActiveConfig(act, found);
                         });
                 publishRemoteUpdate("已移除 AList 挂载", true, false);
                 return okMsg("已移除 AList 挂载 ✓");
@@ -1386,7 +1431,10 @@ final class TvRemoteConfigDialog {
                                                     Collections.emptySet()));
                             if (en) next.remove(id);
                             else next.add(id);
-                            act.prefs.edit().putStringSet(Prefs.TV_DISABLED_LIVE_FEEDS, next).apply();
+                            act.prefs
+                                    .edit()
+                                    .putStringSet(Prefs.TV_DISABLED_LIVE_FEEDS, next)
+                                    .apply();
                             LiveController.invalidateFeedCache();
                         });
                 cachedLiveCatalog = null;
@@ -1399,10 +1447,12 @@ final class TvRemoteConfigDialog {
                         act -> {
                             SharedPreferences.Editor ed = act.prefs.edit();
                             if (body.has("epgUrl"))
-                                ed.putString(Prefs.LIVE_EPG_URL, body.optString("epgUrl", "").trim());
+                                ed.putString(
+                                        Prefs.LIVE_EPG_URL, body.optString("epgUrl", "").trim());
                             if (body.has("udpxyUrl"))
                                 ed.putString(
-                                        Prefs.LIVE_UDPXY_URL, body.optString("udpxyUrl", "").trim());
+                                        Prefs.LIVE_UDPXY_URL,
+                                        body.optString("udpxyUrl", "").trim());
                             if (body.has("highQuality"))
                                 ed.putBoolean(
                                         Prefs.LIVE_HIGH_QUALITY,
@@ -1430,7 +1480,10 @@ final class TvRemoteConfigDialog {
                 if (cat != null && cat.groups != null) {
                     for (LiveCatalog.Group g : cat.groups) {
                         if (g == null || g.channels == null || g.channels.isEmpty()) continue;
-                        gs.put(new JSONObject().put("name", g.name).put("count", g.channels.size()));
+                        gs.put(
+                                new JSONObject()
+                                        .put("name", g.name)
+                                        .put("count", g.channels.size()));
                     }
                 }
                 return new JSONObject()
@@ -1481,9 +1534,7 @@ final class TvRemoteConfigDialog {
                 }
                 if (gName.isEmpty() || keys.isEmpty()) throw new Exception("分组或频道顺序为空");
                 runOnUiSync(
-                        act ->
-                                LivePreferences.setGroupCustomOrderKeys(
-                                        act, gName, keys, merged));
+                        act -> LivePreferences.setGroupCustomOrderKeys(act, gName, keys, merged));
                 publishRemoteUpdate("已同步直播「" + gName + "」频道排序", true, false);
                 notifyTopicListeners("live");
                 return okMsg("「" + gName + "」排台已同步到电视 ✓");
@@ -1521,7 +1572,8 @@ final class TvRemoteConfigDialog {
             if (srcs == null || srcs.isEmpty()) {
                 throw new Exception("当前没有可用的直播源，请先添加直播源");
             }
-            String lastUrl = a.prefs != null ? a.prefs.getString(Prefs.LIVE_LAST_SOURCE_URL, "") : "";
+            String lastUrl =
+                    a.prefs != null ? a.prefs.getString(Prefs.LIVE_LAST_SOURCE_URL, "") : "";
             LiveCatalog.Source pick = srcs.get(0);
             if (lastUrl != null && !lastUrl.isEmpty()) {
                 for (LiveCatalog.Source s : srcs) {
@@ -1552,6 +1604,7 @@ final class TvRemoteConfigDialog {
                 runOnUiSync(
                         act -> {
                             if (act.root != null) {
+                                act.ensureTvWallpaperBackdrop(act.root);
                                 ImageLoader.refreshAtmosphere(act.root);
                                 com.pilipala.glass.GlassworkSurface.invalidateBackdrop(act.root);
                             }
@@ -1607,6 +1660,7 @@ final class TvRemoteConfigDialog {
                 runOnUiSync(
                         act -> {
                             if (act.root != null) {
+                                act.ensureTvWallpaperBackdrop(act.root);
                                 ImageLoader.refreshAtmosphere(act.root);
                                 com.pilipala.glass.GlassworkSurface.invalidateBackdrop(act.root);
                             }
@@ -1618,12 +1672,12 @@ final class TvRemoteConfigDialog {
                 runOnUiSync(
                         act -> {
                             new File(act.getFilesDir(), "wallpaper.jpg").delete();
-                            act.prefs
-                                    .edit()
-                                    .putInt(Prefs.TV_BG_MODE, Prefs.BG_MODE_ADAPTIVE)
-                                    .putBoolean(Prefs.WALLPAPER_ENABLED, false)
-                                    .apply();
+                            ImageLoader.clearWallpaperCache();
+                            SharedPreferences.Editor ed = act.prefs.edit();
+                            HomeAmbient.applyWallpaperModePrefs(ed, Prefs.BG_MODE_ADAPTIVE);
+                            ed.apply();
                             if (act.root != null) {
+                                act.ensureTvWallpaperBackdrop(act.root);
                                 ImageLoader.refreshAtmosphere(act.root);
                                 com.pilipala.glass.GlassworkSurface.invalidateBackdrop(act.root);
                             }
@@ -1636,12 +1690,14 @@ final class TvRemoteConfigDialog {
                 int amb = Math.max(0, Math.min(100, body.optInt("ambientPercent", 80)));
                 runOnUiSync(
                         act -> {
-                            act.prefs
-                                    .edit()
-                                    .putInt(Prefs.TV_BG_MODE, bgMode)
-                                    .putInt(Prefs.TV_AMBIENT_PERCENT, amb)
-                                    .apply();
+                            android.content.SharedPreferences.Editor ed = act.prefs.edit();
+                            HomeAmbient.applyWallpaperModePrefs(ed, bgMode);
+                            ed.putInt(Prefs.TV_AMBIENT_PERCENT, amb).apply();
+                            if (bgMode == Prefs.BG_MODE_WALLPAPER) {
+                                ImageLoader.clearWallpaperCache();
+                            }
                             if (act.root != null) {
+                                act.ensureTvWallpaperBackdrop(act.root);
                                 ImageLoader.refreshAtmosphere(act.root);
                                 com.pilipala.glass.GlassworkSurface.invalidateBackdrop(act.root);
                             }
@@ -1735,7 +1791,8 @@ final class TvRemoteConfigDialog {
             MainActivity a = requireActivity();
             File f = new File(a.getFilesDir(), "wallpaper.jpg");
             if (!f.isFile() || f.length() <= 0L) return null;
-            ByteArrayOutputStream bos = new ByteArrayOutputStream((int) Math.min(f.length(), 4 * 1024 * 1024));
+            ByteArrayOutputStream bos =
+                    new ByteArrayOutputStream((int) Math.min(f.length(), 4 * 1024 * 1024));
             byte[] buf = new byte[8192];
             try (FileInputStream fis = new FileInputStream(f)) {
                 int n;
@@ -1900,7 +1957,8 @@ final class TvRemoteConfigDialog {
                 }
                 String accessToken = "";
                 try {
-                    String address = EmbyLibrary.composeServerAddress(useHttps, rawHost, port, path);
+                    String address =
+                            EmbyLibrary.composeServerAddress(useHttps, rawHost, port, path);
                     JSONObject session = EmbyLibrary.login(address, username, password, device);
                     accessToken = session.optString("token", "");
                     session.put("username", username);
@@ -1955,7 +2013,8 @@ final class TvRemoteConfigDialog {
             throw new Exception("未知的同步/Emby 操作：" + action);
         }
 
-        // ==================== Existing Preserved Handlers (Upgraded to Live Activity) ====================
+        // ==================== Existing Preserved Handlers (Upgraded to Live Activity)
+        // ====================
 
         private static int safeInt(Map<String, ?> all, String key, int def) {
             if (all == null || key == null) return def;
@@ -1991,8 +2050,7 @@ final class TvRemoteConfigDialog {
 
         private JSONObject buildSettingsJson(MainActivity a) throws Exception {
             JSONObject s = new JSONObject();
-            Map<String, ?> all =
-                    a.prefs != null ? a.prefs.getAll() : Collections.emptyMap();
+            Map<String, ?> all = a.prefs != null ? a.prefs.getAll() : Collections.emptyMap();
             s.put("subscription_auto_update", safeBool(all, Prefs.SUBSCRIPTION_AUTO_UPDATE, true));
             s.put("search_threads", safeInt(all, Prefs.SEARCH_THREADS, 6));
             s.put("search_timeout", safeInt(all, Prefs.SEARCH_TIMEOUT, 20));
@@ -2037,6 +2095,7 @@ final class TvRemoteConfigDialog {
             s.put("media_cache_mb", safeInt(all, Prefs.MEDIA_CACHE_MB, 256));
             s.put("buffer_seconds", safeInt(all, Prefs.BUFFER_SECONDS, 30));
             s.put("software_audio", safeBool(all, Prefs.SOFTWARE_AUDIO, false));
+            s.put("tv_mpv_passthrough", safeBool(all, Prefs.TV_MPV_PASSTHROUGH, false));
             s.put("prefer_aac", safeBool(all, Prefs.PREFER_AAC, false));
             s.put("danmaku_default", safeBool(all, Prefs.DANMAKU_DEFAULT, true));
             DanmuSettingsPanel.DanmuConfig dm = DanmuSettingsPanel.loadConfig(a, true);
@@ -2057,6 +2116,7 @@ final class TvRemoteConfigDialog {
                     "subtitle_style",
                     Prefs.clampSubtitleStyle(safeInt(all, Prefs.SUBTITLE_STYLE, 0)));
             s.put("audio_track_preference", safeInt(all, Prefs.AUDIO_TRACK_PREFERENCE, 0));
+            s.put("tv_home_poster_source", TvHomeSections.posterSource(a));
             s.put("tv_bg_mode", HomeAmbient.effectiveBgMode(a));
             s.put("tv_glow_preset", Prefs.clampGlowPreset(safeInt(all, Prefs.TV_GLOW_PRESET, 0)));
             s.put("tv_ambient_percent", safeInt(all, Prefs.TV_AMBIENT_PERCENT, 80));
@@ -2207,8 +2267,74 @@ final class TvRemoteConfigDialog {
             }
             final TvMultiSourceStore store = a.multiSourceStore;
             final ConfigLibrary lib = new ConfigLibrary(a.configStore.directory);
+            if ("reorder".equals(action)) {
+                JSONArray idsArr = body.optJSONArray("ids");
+                List<String> ids = new ArrayList<>();
+                if (idsArr != null) {
+                    for (int i = 0; i < idsArr.length(); i++) {
+                        String sid = idsArr.optString(i, "").trim();
+                        if (!sid.isEmpty()) ids.add(sid);
+                    }
+                }
+                if (ids.isEmpty()) throw new Exception("订阅源排序列表为空");
+                store.reorderSubscriptions(ids);
+                applyMultiSourceBuild(a, store, lib, "已同步多仓订阅源顺序");
+                return okMsg("订阅源顺序已同步到电视 ✓");
+            }
             final String subId = body.optString("id", "").trim();
             if (subId.isEmpty()) throw new Exception("缺少订阅 ID");
+            if ("move".equals(action)) {
+                String dir = body.optString("direction", "up").trim();
+                store.moveSubscriptionTo(subId, dir);
+                applyMultiSourceBuild(a, store, lib, "已调整订阅源顺序");
+                return okMsg("已调整订阅源顺序 ✓");
+            }
+            if ("edit".equals(action)) {
+                String name = body.optString("name", "").trim();
+                String origin = body.optString("origin", "").trim();
+                if (name.isEmpty() && origin.isEmpty()) {
+                    throw new Exception("请填写订阅名称或订阅地址");
+                }
+                store.editSubscription(
+                        lib,
+                        subId,
+                        name,
+                        origin,
+                        url -> SourceController.fetchImport(a, url),
+                        System.currentTimeMillis());
+                applyMultiSourceBuild(a, store, lib, "已保存订阅源修改");
+                return okMsg("已保存订阅源修改 ✓");
+            }
+            if ("listSites".equals(action)) {
+                TvMultiSourceStore.SubscriptionRecord rec = store.readState().findById(subId);
+                if (rec == null) throw new Exception("未找到该订阅");
+                List<Cms.Site> sites = store.listSitesInSubscription(lib, rec);
+                JSONArray arr = new JSONArray();
+                for (Cms.Site s : sites) {
+                    if (s == null) continue;
+                    String rawKey = s.key == null ? "" : s.key;
+                    arr.put(
+                            new JSONObject()
+                                    .put("key", rawKey)
+                                    .put("name", s.name == null ? rawKey : s.name)
+                                    .put("group", SourcePicker.siteGroup(s))
+                                    .put("api", s.api == null ? "" : s.api)
+                                    .put("enabled", !rec.disabledSiteKeys.contains(rawKey)));
+                }
+                return new JSONObject()
+                        .put("ok", true)
+                        .put("subId", rec.id)
+                        .put("subName", rec.name)
+                        .put("sites", arr);
+            }
+            if ("toggleSite".equals(action)) {
+                String rawSiteKey = body.optString("siteKey", "").trim();
+                boolean enabled = body.optBoolean("enabled", true);
+                if (rawSiteKey.isEmpty()) throw new Exception("缺少线路标识");
+                store.setSiteDisabled(subId, rawSiteKey, !enabled);
+                applyMultiSourceBuild(a, store, lib, enabled ? "已启用订阅内线路" : "已停用订阅内线路");
+                return okMsg(enabled ? "已启用该线路 ✓" : "已停用该线路 ✓");
+            }
             if ("toggle".equals(action)) {
                 boolean enabled = body.optBoolean("enabled", true);
                 store.setSubscriptionEnabled(subId, enabled);
@@ -2307,6 +2433,59 @@ final class TvRemoteConfigDialog {
                 publishRemoteUpdate("已调整片源顺序", true, false);
                 return okMsg("已更新片源顺序 ✓");
             }
+            if ("reorder".equals(action)) {
+                JSONArray keysArr = body.optJSONArray("keys");
+                final List<String> keys = new ArrayList<>();
+                if (keysArr != null) {
+                    for (int i = 0; i < keysArr.length(); i++) {
+                        String k = keysArr.optString(i, "").trim();
+                        if (!k.isEmpty()) keys.add(k);
+                    }
+                }
+                if (keys.isEmpty()) throw new Exception("线路排序列表为空");
+                final AtomicBoolean ok = new AtomicBoolean(false);
+                runOnUiSync(act -> ok.set(SourcePicker.reorderSitesProgrammatic(act, keys)));
+                if (!ok.get()) throw new Exception("保存线路排序失败");
+                publishRemoteUpdate("已同步片源线路排序", true, false);
+                return okMsg("线路排序已同步到电视 ✓");
+            }
+            if ("resetOrder".equals(action)) {
+                final AtomicBoolean ok = new AtomicBoolean(false);
+                runOnUiSync(act -> ok.set(SourcePicker.resetSiteOrderProgrammatic(act)));
+                if (!ok.get()) throw new Exception("恢复默认排序失败");
+                publishRemoteUpdate("已恢复默认线路排序", true, false);
+                return okMsg("已恢复默认线路排序 ✓");
+            }
+            if ("resetOverride".equals(action)) {
+                final String key = body.optString("key", "").trim();
+                if (key.isEmpty()) throw new Exception("缺少线路标识");
+                final AtomicBoolean ok = new AtomicBoolean(false);
+                runOnUiSync(act -> ok.set(SourcePicker.resetSiteOverrideProgrammatic(act, key)));
+                if (!ok.get()) throw new Exception("未找到该线路或恢复失败");
+                publishRemoteUpdate("已恢复线路原始配置", true, false);
+                return okMsg("已恢复线路原始配置 ✓");
+            }
+            if ("setGroup".equals(action)) {
+                JSONArray keysArr = body.optJSONArray("keys");
+                final List<String> keys = new ArrayList<>();
+                if (keysArr != null) {
+                    for (int i = 0; i < keysArr.length(); i++) {
+                        String k = keysArr.optString(i, "").trim();
+                        if (!k.isEmpty()) keys.add(k);
+                    }
+                }
+                String singleKey = body.optString("key", "").trim();
+                if (keys.isEmpty() && !singleKey.isEmpty()) keys.add(singleKey);
+                final String group = body.optString("group", "").trim();
+                if (keys.isEmpty() || group.isEmpty()) throw new Exception("缺少线路或分组名称");
+                final int[] updated = {0};
+                runOnUiSync(
+                        act ->
+                                updated[0] =
+                                        SourcePicker.setSiteGroupProgrammatic(act, keys, group));
+                publishRemoteUpdate("已调整 " + updated[0] + " 条线路分组", true, false);
+                return okMsg("已移动到分组「" + group + "」✓");
+            }
             if ("edit".equals(action)) {
                 final String key = body.optString("key", "").trim();
                 final String name = body.optString("name", "").trim();
@@ -2350,13 +2529,113 @@ final class TvRemoteConfigDialog {
             }
             if ("restore".equals(action) || "restoreAll".equals(action)) {
                 final String id =
-                        "restoreAll".equals(action) ? "" : body.optString("id", body.optString("key", "")).trim();
+                        "restoreAll".equals(action)
+                                ? ""
+                                : body.optString("id", body.optString("key", "")).trim();
                 final int[] restored = {0};
                 runOnUiSync(act -> restored[0] = SourcePicker.restoreSitesProgrammatic(act, id));
                 publishRemoteUpdate("已恢复 " + restored[0] + " 条线路", true, false);
                 return okMsg("已恢复 " + restored[0] + " 条线路 ✓");
             }
             throw new Exception("未知的源管理操作：" + action);
+        }
+
+        @Override
+        public JSONObject handleGroupsAction(JSONObject body) throws Exception {
+            final MainActivity a = requireActivity();
+            String action = body.optString("action", "").trim();
+            if ("create".equals(action)) {
+                String name = TvSearchGroupStore.sanitizeName(body.optString("name", ""));
+                if (name.isEmpty()) return failMsg("分组名称不能为空");
+                List<String> keys = new ArrayList<>();
+                JSONArray arr = body.optJSONArray("siteKeys");
+                if (arr != null) {
+                    for (int i = 0; i < arr.length(); i++) {
+                        String k = arr.optString(i, "").trim();
+                        if (!k.isEmpty()) keys.add(k);
+                    }
+                }
+                TvSearchGroupStore.SearchGroup created =
+                        TvSearchGroupStore.createGroup(a, name, keys);
+                if (created == null) return failMsg("分组名称重复或已达上限");
+                if (body.optBoolean("setActive", false)) {
+                    TvSearchGroupStore.setActiveScope(a, created.scopeToken());
+                }
+                runOnUiSync(
+                        act -> {
+                            GlobalSearchScreen.onSearchGroupsChanged(act);
+                            SourcePicker.invalidatePickerCache();
+                        });
+                publishRemoteUpdate("已新建搜索分组「" + created.name + "」", true, false);
+                return new JSONObject()
+                        .put("ok", true)
+                        .put("id", created.id)
+                        .put("message", "已新建搜索分组「" + created.name + "」✓");
+            }
+            if ("rename".equals(action)) {
+                String id = body.optString("id", "").trim();
+                String name = TvSearchGroupStore.sanitizeName(body.optString("name", ""));
+                if (id.isEmpty() || name.isEmpty()) return failMsg("参数不完整");
+                if (!TvSearchGroupStore.renameGroup(a, id, name)) {
+                    return failMsg("重命名失败（可能存在同名分组）");
+                }
+                runOnUiSync(GlobalSearchScreen::onSearchGroupsChanged);
+                publishRemoteUpdate("已重命名搜索分组为「" + name + "」", true, false);
+                return okMsg("已重命名为「" + name + "」✓");
+            }
+            if ("delete".equals(action)) {
+                String id = body.optString("id", "").trim();
+                if (id.isEmpty()) return failMsg("缺少分组 ID");
+                if (!TvSearchGroupStore.deleteGroup(a, id)) return failMsg("分组不存在");
+                runOnUiSync(GlobalSearchScreen::onSearchGroupsChanged);
+                publishRemoteUpdate("已删除搜索分组", true, false);
+                return okMsg("已删除搜索分组 ✓");
+            }
+            if ("setMembers".equals(action)) {
+                String id = body.optString("id", "").trim();
+                if (id.isEmpty()) return failMsg("缺少分组 ID");
+                List<String> keys = new ArrayList<>();
+                JSONArray arr = body.optJSONArray("siteKeys");
+                if (arr != null) {
+                    for (int i = 0; i < arr.length(); i++) {
+                        String k = arr.optString(i, "").trim();
+                        if (!k.isEmpty()) keys.add(k);
+                    }
+                }
+                if (!TvSearchGroupStore.setGroupMembers(a, id, keys)) {
+                    return failMsg("分组不存在");
+                }
+                if (body.optBoolean("setActive", false)) {
+                    TvSearchGroupStore.setActiveScope(
+                            a, TvSearchGroupStore.scopeTokenForGroupId(id));
+                }
+                runOnUiSync(GlobalSearchScreen::onSearchGroupsChanged);
+                publishRemoteUpdate("已更新搜索分组线路（共 " + keys.size() + " 条）", true, false);
+                return okMsg("已保存分组成员（" + keys.size() + " 条线路）✓");
+            }
+            if ("reorder".equals(action)) {
+                JSONArray arr = body.optJSONArray("ids");
+                if (arr == null || arr.length() == 0) return failMsg("缺少排序列表");
+                List<String> ids = new ArrayList<>();
+                for (int i = 0; i < arr.length(); i++) {
+                    String id = arr.optString(i, "").trim();
+                    if (!id.isEmpty()) ids.add(id);
+                }
+                TvSearchGroupStore.reorderGroups(a, ids);
+                runOnUiSync(GlobalSearchScreen::onSearchGroupsChanged);
+                publishRemoteUpdate("已更新搜索分组排序", true, false);
+                return okMsg("分组排序已同步到电视 ✓");
+            }
+            if ("setActive".equals(action)) {
+                String scope = body.optString("scope", "").trim();
+                TvSearchGroupStore.setActiveScope(a, scope);
+                runOnUiSync(GlobalSearchScreen::onSearchGroupsChanged);
+                String label =
+                        TvSearchGroupStore.formatScopeLabel(TvSearchGroupStore.load(a), scope);
+                publishRemoteUpdate("电视默认搜索范围已切换为：" + label, true, false);
+                return okMsg("电视搜索范围已设为：" + label + " ✓");
+            }
+            return failMsg("未知分组操作：" + action);
         }
 
         @Override
@@ -2538,6 +2817,7 @@ final class TvRemoteConfigDialog {
                         putBoolIfHas(body, ed, "hls_proxy_enabled", Prefs.HLS_PROXY_ENABLED);
                         putBoolIfHas(body, ed, "hls_ad_strip", Prefs.HLS_AD_STRIP);
                         putBoolIfHas(body, ed, "software_audio", Prefs.SOFTWARE_AUDIO);
+                        putBoolIfHas(body, ed, "tv_mpv_passthrough", Prefs.TV_MPV_PASSTHROUGH);
                         putBoolIfHas(body, ed, "prefer_aac", Prefs.PREFER_AAC);
                         putBoolIfHas(body, ed, "danmaku_default", Prefs.DANMAKU_DEFAULT);
                         putBoolIfHas(body, ed, "tv_focus_sound", Prefs.TV_FOCUS_SOUND);
@@ -2566,9 +2846,9 @@ final class TvRemoteConfigDialog {
                         putIntRange(body, ed, "picture_effect", Prefs.PICTURE_EFFECT, 0, 3, 0);
                         putIntRange(body, ed, "player_engine", Prefs.PLAYER_ENGINE, 0, 3, 0);
                         putIntRange(body, ed, "decoder_mode", Prefs.DECODER_MODE, 0, 2, 0);
-                        putIntRange(body, ed, "video_output", Prefs.VIDEO_OUTPUT, 0, 2, 0);
+                        putIntRange(body, ed, "video_output", Prefs.VIDEO_OUTPUT, 0, 1, 0);
                         putIntRange(body, ed, "media_cache_mb", Prefs.MEDIA_CACHE_MB, 0, 1024, 256);
-                        putIntRange(body, ed, "buffer_seconds", Prefs.BUFFER_SECONDS, 10, 90, 30);
+                        putIntRange(body, ed, "buffer_seconds", Prefs.BUFFER_SECONDS, 15, 50, 30);
                         if (body.has("subtitle_size")) {
                             ed.putInt(
                                     Prefs.SUBTITLE_SIZE,
@@ -2592,10 +2872,19 @@ final class TvRemoteConfigDialog {
                                 0,
                                 2,
                                 0);
+                        if (body.has("tv_home_poster_source")) {
+                            TvHomeSections.setPosterSource(
+                                    act,
+                                    body.optInt(
+                                            "tv_home_poster_source",
+                                            TvHomeSections.POSTER_SOURCE_AUTO));
+                        }
                         if (body.has("tv_bg_mode")) {
-                            ed.putInt(
-                                    Prefs.TV_BG_MODE,
-                                    Prefs.clampBgMode(body.optInt("tv_bg_mode", 0)));
+                            int nextBgMode = Prefs.clampBgMode(body.optInt("tv_bg_mode", 0));
+                            HomeAmbient.applyWallpaperModePrefs(ed, nextBgMode);
+                            if (nextBgMode == Prefs.BG_MODE_WALLPAPER) {
+                                ImageLoader.clearWallpaperCache();
+                            }
                         }
                         if (body.has("tv_glow_preset")) {
                             ed.putInt(
@@ -2743,6 +3032,10 @@ final class TvRemoteConfigDialog {
 
                         act.reduced = act.prefs.getBoolean(Prefs.REDUCED, false);
                         if (act.root != null) {
+                            if (body.has("tv_bg_mode")) {
+                                act.ensureTvWallpaperBackdrop(act.root);
+                                ImageLoader.refreshAtmosphere(act.root);
+                            }
                             com.pilipala.glass.GlassworkSurface.invalidateBackdrop(act.root);
                         }
                         if (closeEnginesNeeded.get()) {

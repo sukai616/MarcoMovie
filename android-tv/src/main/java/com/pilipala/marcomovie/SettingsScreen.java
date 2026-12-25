@@ -28,11 +28,8 @@ final class SettingsScreen {
         if (a.isTvDevice()) {
             // Fast TV split-pane host: avoids creating & immediately discarding an outer
             // TvScrollView and skips full-screen HomeAmbient shader overdraw on Settings.
+            // renderDirectTvPage() -> presentRoot() already manages the shared TV wallpaper layer.
             a.renderDirectTvPage();
-            if (HomeAmbient.effectiveBgMode(a) == Prefs.BG_MODE_WALLPAPER && a.root != null) {
-                a.root.addView(
-                        ImageLoader.createAtmosphere(a), 0, new FrameLayout.LayoutParams(-1, -1));
-            }
             tvPage(title, note);
             return;
         }
@@ -933,10 +930,20 @@ final class SettingsScreen {
         boolean configured = hasConfiguredSites();
         if (configured) {
             link("管理订阅", "切换订阅、多源合并自动分组或管理线路", "settings-source-manager", a::chooseOrImport);
+            link(
+                    "搜索分组管理",
+                    TvSearchGroupStore.summaryText(a),
+                    "settings-search-groups",
+                    () -> TvSearchGroupDialog.show(a, a::refresh));
             link("导入订阅", "手机扫码、遥控输入或本地包（支持多行地址自动分组）", "settings-import", a::importDialog);
         } else {
             link("导入订阅", "手机扫码、遥控输入或本地包（首次使用请先导入配置源）", "settings-import", a::importDialog);
             link("管理订阅", "切换订阅、多源合并自动分组或管理线路", "settings-source-manager", a::chooseOrImport);
+            link(
+                    "搜索分组管理",
+                    TvSearchGroupStore.summaryText(a),
+                    "settings-search-groups",
+                    () -> TvSearchGroupDialog.show(a, a::refresh));
         }
         if (!a.privateMode) {
             link(
@@ -1029,11 +1036,7 @@ final class SettingsScreen {
                             new String[] {"10 秒", "20 秒", "30 秒"},
                             new int[] {10, 20, 30},
                             20);
-                    toggle(
-                            "允许外部语音 / Intent 搜索",
-                            Prefs.TV_EXTERNAL_SEARCH_ENABLED,
-                            true,
-                            null);
+                    toggle("允许外部语音 / Intent 搜索", Prefs.TV_EXTERNAL_SEARCH_ENABLED, true, null);
                     toggle(
                             "内置 CPython 3.11 爬虫引擎",
                             Prefs.NATIVE_PYTHON_ENABLED,
@@ -1143,8 +1146,8 @@ final class SettingsScreen {
             addBorderlineOverrideRowIfNeeded(hwReport, "setting-tv-borderline-playback");
         }
         toggle(
-                "MPV · HDMI 音频直通",
-                "仅透传 HDMI 设备声明支持的音轨；关闭后由电视解码",
+                "HDMI 音频源码直通（Exo / MPV）",
+                "仅外接功放或回音壁时开启；关闭后统一由内置 FFmpeg 解码输出 PCM，兼容性更佳",
                 Prefs.TV_MPV_PASSTHROUGH,
                 false,
                 null);
@@ -1439,6 +1442,35 @@ final class SettingsScreen {
                     "settings-marco-remote",
                     () -> a.marcoRemote.show());
         }
+        int curPosterSource = TvHomeSections.posterSource(a);
+        link(
+                "首页海报来源",
+                TvHomeSections.posterSourceLabel(curPosterSource),
+                "setting-tv-home-poster-source",
+                () -> {
+                    int activeSource = TvHomeSections.posterSource(a);
+                    String[] labels =
+                            new String[] {
+                                "自动拉取（默认） · 自动拉取热门影视海报与官方简介", "从订阅源中拉取 · 使用当前订阅源首页片单作为顶部海报"
+                            };
+                    new AppDialog.Builder(a)
+                            .setTitle("首页海报来源")
+                            .setMessage("选择首页顶部大海报轮播的数据来源；可随时切换并立即生效。")
+                            .setSingleChoiceItems(
+                                    labels,
+                                    activeSource,
+                                    (d, which) -> {
+                                        int next = TvHomeSections.normalizePosterSource(which);
+                                        TvHomeSections.setPosterSource(a, next);
+                                        d.dismiss();
+                                        a.toast(
+                                                "首页海报来源已切换为："
+                                                        + TvHomeSections.posterSourceLabel(next));
+                                        show();
+                                    })
+                            .setNegativeButton("取消", null)
+                            .show();
+                });
         ints(
                 "沉浸推荐类别",
                 TvHomeRecommendationPolicy.CATEGORY_KEY,
@@ -2499,16 +2531,13 @@ final class SettingsScreen {
 
     private void applyTvBackgroundMode(int mode) {
         int clamped = Prefs.clampBgMode(mode);
-        android.content.SharedPreferences.Editor edit =
-                a.prefs
-                        .edit()
-                        .putInt(Prefs.TV_BG_MODE, clamped)
-                        .putBoolean(Prefs.WALLPAPER_ENABLED, clamped == Prefs.BG_MODE_WALLPAPER)
-                        .putBoolean(
-                                Prefs.HOME_AMBIENT,
-                                clamped == Prefs.BG_MODE_ADAPTIVE
-                                        || clamped == Prefs.BG_MODE_GRADIENT);
+        android.content.SharedPreferences.Editor edit = a.prefs.edit();
+        HomeAmbient.applyWallpaperModePrefs(edit, clamped);
         edit.apply();
+        if (clamped == Prefs.BG_MODE_WALLPAPER) {
+            ImageLoader.clearWallpaperCache();
+            a.toast("已启用自定义壁纸，并自动关闭详情页剧集海报");
+        }
         a.refresh();
     }
 
@@ -4468,11 +4497,7 @@ final class SettingsScreen {
         String sub =
                 unlocked
                         ? "已开启进阶解锁，放开 " + count + " 项功能开关（" + marginalNames + "）· 点击可恢复默认保护"
-                        : "当前设备默认保护了 "
-                                + count
-                                + " 项高负载开关（"
-                                + marginalNames
-                                + "）· 基础电视/盒子点此可按需解锁";
+                        : "当前设备默认保护了 " + count + " 项高负载开关（" + marginalNames + "）· 基础电视/盒子点此可按需解锁";
         LinearLayout row = a.row();
         row.setTag(tag);
         row.setId(View.generateViewId());
@@ -4912,8 +4937,7 @@ final class SettingsScreen {
                 () -> {
                     String stampedName =
                             "marco-movie-backup-"
-                                    + new java.text.SimpleDateFormat(
-                                                    "yyyyMMdd-HHmmss", Locale.ROOT)
+                                    + new java.text.SimpleDateFormat("yyyyMMdd-HHmmss", Locale.ROOT)
                                             .format(new java.util.Date())
                                     + ".json";
                     File target = new File(dir, stampedName);
@@ -4934,12 +4958,14 @@ final class SettingsScreen {
                                                             + "\n\n后续可在「还原配置与偏好」中直接从本机/U盘目录选择该文件还原。")
                                             .setNeutralButton(
                                                     "扫码发送到手机",
-                                                    (d, w) -> TvBackupTransferDialog.showExportQr(a))
+                                                    (d, w) ->
+                                                            TvBackupTransferDialog.showExportQr(a))
                                             .setPositiveButton("确定", null)
                                             .show();
                                 });
                     } catch (Exception err) {
-                        // Fall back cleanly to app-specific external backup folder if public storage write is restricted
+                        // Fall back cleanly to app-specific external backup folder if public
+                        // storage write is restricted
                         File fallbackDir =
                                 a.getExternalFilesDir(null) != null
                                         ? new File(a.getExternalFilesDir(null), "backups")
@@ -5179,11 +5205,10 @@ final class SettingsScreen {
             image.recycle();
             temporary.delete();
         }
-        a.prefs
-                .edit()
-                .putInt(Prefs.TV_BG_MODE, Prefs.BG_MODE_WALLPAPER)
-                .putBoolean(Prefs.WALLPAPER_ENABLED, true)
-                .apply();
+        android.content.SharedPreferences.Editor ed = a.prefs.edit();
+        HomeAmbient.applyWallpaperModePrefs(ed, Prefs.BG_MODE_WALLPAPER);
+        ed.apply();
+        ImageLoader.clearWallpaperCache();
     }
 
     static final String[] KEYS = Prefs.KEYS;
@@ -5632,6 +5657,14 @@ final class SettingsScreen {
                             w.writeAscii("\"tv_multi_source_state\":");
                             w.writeUtf8Raw(msJson.toString());
                         }
+                    }
+                    org.json.JSONObject sgJson =
+                            TvSearchGroupStore.exportJson(a.configStore.directory);
+                    if (sgJson != null) {
+                        if (!firstSetting) w.writeByte(',');
+                        firstSetting = false;
+                        w.writeAscii("\"tv_search_groups\":");
+                        w.writeUtf8Raw(sgJson.toString());
                     }
                 }
                 w.writeAscii("}}");
@@ -7871,6 +7904,12 @@ final class SettingsScreen {
                 tx.markPrefsPersisted();
                 tx.finalizeCommit();
                 committed = true;
+                if (a.configStore != null && plan.settings != null) {
+                    org.json.JSONObject sgObj = plan.settings.optJSONObject("tv_search_groups");
+                    if (sgObj != null) {
+                        TvSearchGroupStore.importJson(a.configStore.directory, sgObj);
+                    }
+                }
                 a.multiSourceStore.invalidateCache();
                 long commitMs = Math.max(0L, (System.nanoTime() - startNs) / 1_000_000L);
                 return new BackupRestoreCommitResult(
@@ -7904,6 +7943,12 @@ final class SettingsScreen {
                 tx.finalizeCommit();
             }
             committed = true;
+            if (a.configStore != null && plan.settings != null) {
+                org.json.JSONObject sgObj = plan.settings.optJSONObject("tv_search_groups");
+                if (sgObj != null) {
+                    TvSearchGroupStore.importJson(a.configStore.directory, sgObj);
+                }
+            }
             if (a.multiSourceStore != null) a.multiSourceStore.invalidateCache();
             long commitMs = Math.max(0L, (System.nanoTime() - startNs) / 1_000_000L);
             return new BackupRestoreCommitResult(

@@ -340,6 +340,22 @@ final class TvV17DetailScreen {
         return safeMin + clampedExtra;
     }
 
+    static int computeWorkbenchTopMarginPx(
+            boolean artworkEnabled,
+            int scrollViewportH,
+            int heroBottomPx,
+            int artworkMinGapPx,
+            int artworkMaxExtraGapPx,
+            int noArtworkGapPx) {
+        if (!artworkEnabled) return Math.max(0, noArtworkGapPx);
+        return computeWorkbenchFoldGapPx(
+                scrollViewportH, heroBottomPx, artworkMinGapPx, artworkMaxExtraGapPx);
+    }
+
+    static boolean shouldShowScrollCue(boolean artworkEnabled) {
+        return artworkEnabled;
+    }
+
     static float computeScrollCueAlpha(int scrollY, int fadeRangePx) {
         if (scrollY <= 0) return 1f;
         int range = Math.max(1, fadeRangePx);
@@ -523,10 +539,14 @@ final class TvV17DetailScreen {
         boolean showArtwork =
                 TvHardwareCapability.isEffectiveEnabled(a, a.prefs, Prefs.TV_DETAIL_ARTWORK, true);
         this.artworkEnabled = showArtwork;
+        final boolean wallpaperOnDetail =
+                HomeAmbient.shouldUseWallpaperOnDetail(
+                        HomeAmbient.isTvWallpaperActive(a), showArtwork);
         int initialAmbient = MobileDetailScreen.defaultAmbientForTitle(video.title);
         view = new FrameLayout(a);
         view.setTag("tv-v17-detail");
-        view.setBackgroundColor(initialAmbient);
+        view.setBackgroundColor(
+                wallpaperOnDetail ? android.graphics.Color.TRANSPARENT : initialAmbient);
 
         // Full-bleed cinema backdrop with Apple TV+ left-aligned directional vignette
         cover = new ImmersivePoster(a, "detail-cover");
@@ -540,7 +560,10 @@ final class TvV17DetailScreen {
         cover.backdrop.setTag("detail-backdrop");
         cover.backdrop.leftAlignedHero = true;
         cover.backdrop.ambientColor = initialAmbient;
-        cover.onAmbientChanged = color -> view.setBackgroundColor(color);
+        cover.onAmbientChanged =
+                color -> {
+                    if (!wallpaperOnDetail) view.setBackgroundColor(color);
+                };
         view.addView(cover.backdrop, new FrameLayout.LayoutParams(-1, -1));
         view.addView(
                 cover,
@@ -1027,7 +1050,7 @@ final class TvV17DetailScreen {
         workbenchHost.setClipChildren(false);
         workbenchHost.setClipToPadding(false);
         final LinearLayout.LayoutParams wbLp = new LinearLayout.LayoutParams(-1, -2);
-        wbLp.topMargin = a.dp(28);
+        wbLp.topMargin = showArtwork ? a.dp(28) : a.dp(14);
         content.addView(workbenchHost, wbLp);
 
         final Runnable syncWorkbenchFoldGap =
@@ -1051,8 +1074,13 @@ final class TvV17DetailScreen {
                         }
                     }
                     int desiredTop =
-                            computeWorkbenchFoldGapPx(
-                                    foldH, effectiveHeroBottom, a.dp(24), a.dp(120));
+                            computeWorkbenchTopMarginPx(
+                                    artworkEnabled,
+                                    foldH,
+                                    effectiveHeroBottom,
+                                    a.dp(24),
+                                    a.dp(120),
+                                    a.dp(14));
                     LinearLayout.LayoutParams cur =
                             (LinearLayout.LayoutParams) workbenchHost.getLayoutParams();
                     if (cur != null && Math.abs(cur.topMargin - desiredTop) >= a.dp(3)) {
@@ -1390,6 +1418,8 @@ final class TvV17DetailScreen {
                     ImmersivePoster.extractYearFallback(video.year, video.title);
             final boolean isSeries = likelyTv;
             final String resolveSiteKey = site != null && site.key != null ? site.key : "";
+            final List<String> detailLogoAlts =
+                    ImmersivePoster.collectArtworkAltTitles(video, officialDetails);
             TvClearLogoResolver.LOGO_POOL.execute(
                     () -> {
                         String resolved = "";
@@ -1401,7 +1431,8 @@ final class TvV17DetailScreen {
                                             video,
                                             cleanLogoTitle,
                                             cleanLogoYear,
-                                            isSeries);
+                                            isSeries,
+                                            detailLogoAlts);
                         } catch (Throwable ignored) {
                         }
                         if (resolved == null || resolved.isEmpty()) return;
@@ -1544,7 +1575,7 @@ final class TvV17DetailScreen {
         }
         boolean backdropChanged = !Objects.equals(nextBackdrop, lastOverrideBackdrop);
         boolean clearedOverride = ov == null && (!lastOverrideBackdrop.isEmpty() || logoChanged);
-        if (backdropChanged || clearedOverride) {
+        if (artworkEnabled && (backdropChanged || clearedOverride)) {
             lastOverrideBackdrop = nextBackdrop;
             String targetArtwork =
                     !nextBackdrop.isEmpty()
@@ -2965,11 +2996,7 @@ final class TvV17DetailScreen {
         play.setEnabled(heroRetriesSource || heroLoadingSource);
         play.setText(TvUiIcon.stripSymbolGlyphs(action.label));
         TvUiIcon.attach(
-                host,
-                play,
-                heroRetriesSource ? TvUiIcon.Kind.REFRESH : TvUiIcon.Kind.PLAY,
-                14,
-                7);
+                host, play, heroRetriesSource ? TvUiIcon.Kind.REFRESH : TvUiIcon.Kind.PLAY, 14, 7);
         DetailScreen.styleHeroPlayButton(host, play, play.hasFocus());
         wireWorkbenchFocusLinks();
     }
@@ -3528,6 +3555,15 @@ final class TvV17DetailScreen {
 
     private void updateScrollCueForScrollY(int scrollY) {
         if (scrollCueView == null) return;
+        if (!shouldShowScrollCue(artworkEnabled)) {
+            if (scrollCueView.getVisibility() != View.GONE) {
+                scrollCueView.setVisibility(View.GONE);
+            }
+            scrollCueView.setAlpha(0f);
+            scrollCueHintPlayed = false;
+            stopScrollCueBob();
+            return;
+        }
         float alpha = computeScrollCueAlpha(scrollY, host.dp(52));
         if (alpha <= 0.02f) {
             if (scrollCueView.getVisibility() != View.INVISIBLE) {
