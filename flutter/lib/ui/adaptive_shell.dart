@@ -1,3 +1,4 @@
+import '../core/windows_gpu_profile.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 import 'package:window_manager/window_manager.dart';
 import 'desktop_horizontal_scroller.dart';
@@ -45,6 +46,9 @@ import '../core/app_log.dart';
 import '../core/search_source_notice.dart';
 import '../core/windows_tray_service.dart';
 import '../core/windows_video_quality.dart';
+import '../core/windows_modules.dart';
+import 'windows/windows_module_panel.dart';
+import 'windows/windows_welcome_stage.dart';
 import '../core/windows_window_bounds.dart';
 import 'player/player_artistic_title_overlay.dart';
 import 'player/player_hud_prefs.dart';
@@ -833,6 +837,7 @@ class _AdaptiveShellState extends State<AdaptiveShell>
   int _windowsLiveLine = 0;
   int _windowsLiveRevision = 0;
   String _windowsSettings = '背景与外观';
+  bool _windowsModuleRegistryReady = false;
   CmsConfig? _config;
   CmsSite? _activeSite;
   List<CmsCategory> _categories = const [];
@@ -3133,6 +3138,12 @@ class _AdaptiveShellState extends State<AdaptiveShell>
     _searching = false;
     _windowsLiveChannel = null;
     final saved = widget.storage.loadSavedConfig();
+    if (isWindowsDesktopUi) {
+      if (_windowsModuleRegistryReady && saved != null) {
+        _suggestWindowsModules(saved.sites);
+      }
+      _windowsModuleRegistryReady = true;
+    }
     _config = saved;
     if (saved != null && saved.sites.isNotEmpty) {
       final visibleSites = saved.sites
@@ -14591,7 +14602,7 @@ class _AdaptiveShellState extends State<AdaptiveShell>
             '顶部固定弹幕',
             '底部固定弹幕',
           ],
-          content: IosDanmuSettingsSection(onChanged: refresh),
+          content: IosDanmuSettingsSection(onChanged: isWindowsDesktopUi ? null : refresh),
         ),
       if (!OhosRuntime.isOhos)
         SettingsPane(
@@ -15671,7 +15682,7 @@ class _AdaptiveShellState extends State<AdaptiveShell>
         ),
         if (!OhosRuntime.isOhos) ...[
           const SizedBox(height: 22),
-          IosDanmuSettingsSection(onChanged: refreshBoth),
+          IosDanmuSettingsSection(onChanged: isWindowsDesktopUi ? null : refreshBoth),
           const SizedBox(height: 22),
           IosPlayerHudSettingsSection(onChanged: refreshBoth),
         ],

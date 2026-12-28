@@ -205,8 +205,8 @@ def parse_version_tuple(version_str: str) -> tuple[int, int, int]:
 
 
 def read_ios_edition_version(path: Path = EDITION_VERSIONS_PATH) -> tuple[str, str]:
-    version = "0.9.1"
-    build = "129"
+    version = "0.9.4"
+    build = "132"
     if path.is_file():
         data = json.loads(path.read_text(encoding="utf-8")).get("ios", {})
         version = str(data.get("versionName") or version)
@@ -7286,26 +7286,38 @@ def generate_xcodeproj(
         },
     )
 
-    app_extra_ldflags = ["$(inherited)", "-lc++", "-lz", "-lbz2", "-liconv"]
+    app_extra_ldflags = [
+        "$(inherited)",
+        "-lc++",
+        "-lz",
+        "-lbz2",
+        "-liconv",
+        "-framework",
+        "AVFoundation",
+        "-framework",
+        "AVKit",
+        "-framework",
+        "CoreMedia",
+        "-framework",
+        "CoreVideo",
+        "-framework",
+        "CoreText",
+        "-framework",
+        "VideoToolbox",
+        "-framework",
+        "Accelerate",
+    ]
     if "MARCO_HAS_MPV" in enabled_macros:
         app_extra_ldflags.extend(
             [
                 "-weak_framework",
                 "OpenGLES",
                 "-framework",
-                "CoreVideo",
-                "-framework",
                 "Metal",
                 "-framework",
                 "QuartzCore",
                 "-framework",
                 "AudioToolbox",
-                "-framework",
-                "VideoToolbox",
-                "-framework",
-                "AVFoundation",
-                "-framework",
-                "CoreMedia",
             ]
         )
 
@@ -7686,6 +7698,11 @@ def main(argv: list[str] | None = None) -> None:
             + ", ".join(result["embedded_frameworks"])
         )
         return
+
+    if args.light_simulator and os.environ.get("GITHUB_ACTIONS") == "true":
+        # Report Swift compiler and XCTest failures on the check itself, including
+        # when the verbose build log exceeds GitHub's display limit.
+        print(f"::add-matcher::{Path(__file__).resolve().with_name('swift-diagnostics.json')}")
 
     summary = prepare_all(
         min_ios=args.min_ios,

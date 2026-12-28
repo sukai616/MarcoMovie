@@ -357,6 +357,16 @@ final class SourceController {
     }
 
     static String fetchImport(android.content.Context context, String address) throws Exception {
+        return fetchImportInternal(context, address, false);
+    }
+
+    static String fetchFreshImport(android.content.Context context, String address)
+            throws Exception {
+        return fetchImportInternal(context, address, true);
+    }
+
+    private static String fetchImportInternal(
+            android.content.Context context, String address, boolean bypassCache) throws Exception {
         if (com.pilipala.emby.CheckedScript.matches(address)) {
             return installOrWrapCheckedScript(
                     context, com.pilipala.emby.CheckedScript.read(address));
@@ -371,7 +381,10 @@ final class SourceController {
                         return installOrWrapCheckedScript(
                                 context, com.pilipala.emby.CheckedScript.read(candidate));
                     }
-                    String raw = Cms.fetchImport(candidate);
+                    String raw =
+                            bypassCache
+                                    ? Cms.fetchFreshImport(candidate)
+                                    : Cms.fetchImport(candidate);
                     if (com.pilipala.catpaw.CatPawHost.isBundle(raw)) {
                         return new com.pilipala.catpaw.CatPawHost(context).install(raw);
                     }
@@ -389,11 +402,56 @@ final class SourceController {
                                 + lastErr.getClass().getSimpleName());
             }
         }
-        String raw = Cms.fetchImport(address);
+        String raw = bypassCache ? Cms.fetchFreshImport(address) : Cms.fetchImport(address);
         if (raw != null && com.pilipala.catpaw.CatPawHost.isBundle(raw)) {
             return new com.pilipala.catpaw.CatPawHost(context).install(raw);
         }
         return raw;
+    }
+
+    /**
+     * Purges volatile disk caches (home snapshots, detail caches, JS/Python spider caches, and live
+     * channel catalog caches) so refreshed subscriptions and updated remote spider scripts take
+     * effect immediately.
+     */
+    static void purgeVolatileRefreshCaches(android.content.Context context) {
+        TvSpiderBootGuard.clearAllForContext(context);
+        purgeVolatileRefreshCaches(context != null ? context.getCacheDir() : null);
+    }
+
+    static void purgeVolatileRefreshCaches(java.io.File cacheDir) {
+        try {
+            LiveController.clearCatalogCache();
+        } catch (Throwable ignored) {
+        }
+        if (cacheDir == null || !cacheDir.isDirectory()) return;
+        for (String name :
+                new String[] {
+                    "home_snap_v1",
+                    "detail_v1",
+                    "js-modules",
+                    "python-spiders",
+                    "py_spiders",
+                    "tv_curated_home_v1.json"
+                }) {
+            deleteRefreshCacheQuietly(new java.io.File(cacheDir, name));
+        }
+    }
+
+    private static void deleteRefreshCacheQuietly(java.io.File target) {
+        if (target == null || !target.exists()) return;
+        if (target.isDirectory()) {
+            java.io.File[] children = target.listFiles();
+            if (children != null) {
+                for (java.io.File child : children) {
+                    deleteRefreshCacheQuietly(child);
+                }
+            }
+        }
+        try {
+            target.delete();
+        } catch (Throwable ignored) {
+        }
     }
 
     static boolean available(MainActivity a, Cms.Site s) {
@@ -403,17 +461,33 @@ final class SourceController {
     static boolean available(MainActivity a, Cms.Config cfg, Cms.Site s) {
         if (s == null) return false;
         String api = s.api == null ? "" : s.api;
+        boolean catpawEnabled =
+                a == null
+                        || a.prefs == null
+                        || TvHardwareCapability.isEffectiveEnabled(
+                                a, a.prefs, Prefs.CATPAW_NODE_ENABLED, true);
+        boolean jsDrpyEnabled =
+                a == null || a.prefs == null || a.prefs.getBoolean(Prefs.JS_DRPY_ENABLED, true);
+        boolean pyEnabled =
+                a == null
+                        || a.prefs == null
+                        || TvHardwareCapability.isEffectiveEnabled(
+                                a, a.prefs, Prefs.NATIVE_PYTHON_ENABLED, true);
         return PanSearchHub.isManagedSite(s)
                 || api.startsWith(FnosAccounts.PREFIX)
                 || api.startsWith(com.pilipala.emby.EmbyLibrary.PREFIX)
                 || api.startsWith(AlistEngine.PREFIX)
                 || api.startsWith(TvNetdiskDriveClient.ENGINE_PREFIX)
-                || api.startsWith("catpaw://")
+                || (api.startsWith("catpaw://") && catpawEnabled)
                 || HttpT4Engine.eligible(s)
                 || s.supported()
                 || (a.prefs.getBoolean(Prefs.EXPERIMENTAL_CSP, true)
                         && ((CspEngine.eligible(s) && !s.primaryJar(cfg).isEmpty())
+                                || (NativePythonEngine.eligible(s)
+                                        && (pyEnabled || jsDrpyEnabled)
+                                        && cfg != null)
                                 || ((JsEngine.eligible(s) || DrpyEngine.eligible(s))
+                                        && jsDrpyEnabled
                                         && cfg != null)));
     }
 
@@ -422,11 +496,54 @@ final class SourceController {
         return prefEnabled && !searchFastFail && WebViewJsEngine.shouldFallbackFromJsError(jsError);
     }
 
+    static boolean shouldTryWebViewFallback(
+            android.content.Context ctx,
+            boolean prefEnabled,
+            boolean searchFastFail,
+            Throwable jsError) {
+        if (!shouldTryWebViewFallback(prefEnabled, searchFastFail, jsError)) return false;
+        TvWebViewCompat.ProbeResult probe = TvWebViewCompat.probe(ctx);
+        if (!probe.safeForJsFallback) {
+            AppLog.w(
+                    "SourceController",
+                    "Skip WebView JS fallback due to WebView compat guard: "
+                            + probe.displayPackageAndVersion()
+                            + " · "
+                            + probe.statusSummary(),
+                    null);
+            return false;
+        }
+        return true;
+    }
+
     static String siteSupportSummary(MainActivity a, Cms.Config cfg, Cms.Site s) {
         if (s == null) return "该线路当前不可用";
+        String api = s.api == null ? "" : s.api;
+        if (api.startsWith("catpaw://")
+                && a != null
+                && a.prefs != null
+                && !TvHardwareCapability.isEffectiveEnabled(
+                        a, a.prefs, Prefs.CATPAW_NODE_ENABLED, true)) {
+            return "该线路需要猫源 (CatPaw / Node.js) 模块，请在「设置 → 模块管理」中开启。";
+        }
+        if (a != null
+                && a.prefs != null
+                && !a.prefs.getBoolean(Prefs.JS_DRPY_ENABLED, true)
+                && (DrpyEngine.eligible(s)
+                        || (JsEngine.eligible(s) && !NativePythonEngine.eligible(s)))) {
+            return "该线路需要 JS / DRPY 脚本模块，请在「设置 → 模块管理」中开启。";
+        }
+        if (a != null
+                && a.prefs != null
+                && NativePythonEngine.eligible(s)
+                && !TvHardwareCapability.isEffectiveEnabled(
+                        a, a.prefs, Prefs.NATIVE_PYTHON_ENABLED, true)
+                && !a.prefs.getBoolean(Prefs.JS_DRPY_ENABLED, true)) {
+            return "该线路需要 Python 爬虫模块，请在「设置 → 模块管理」中开启并安装。";
+        }
         if (!a.prefs.getBoolean(Prefs.EXPERIMENTAL_CSP, true)
                 && (CspEngine.eligible(s) || JsEngine.eligible(s) || DrpyEngine.eligible(s))) {
-            return "该线路依赖扩展插件支持，请先在设置中开启“启用来源扩展”。";
+            return "该线路依赖扩展插件支持，请先在「设置 → 模块管理」中开启对应模块。";
         }
         if (CspEngine.eligible(s) && s.primaryJar(cfg).isEmpty()) {
             return "该线路缺少独立 JAR 或配置级 spider，暂时无法加载。";
@@ -466,6 +583,10 @@ final class SourceController {
             }
         }
         CspEngine.evictPureDexLoadersForCookieSync();
+        if (a.nextEpisodePreloader != null) {
+            a.nextEpisodePreloader.cancelAll();
+        }
+        HlsStreamProxy.clearPrefetchCache();
         if (!evicted.isEmpty()) {
             closeEnginesAsync(evicted);
         }
@@ -480,7 +601,11 @@ final class SourceController {
                             : a.prefs != null ? a.prefs.getString(Prefs.SELECTED_SITE, "") : "";
             if (key.equals(playingKey)) return true;
         }
-        if (a.accountDialog == null || !a.accountDialog.isShowing()) return false;
+        if (NetdiskQrBubble.isActiveForSiteKey(key)) return true;
+        boolean accountUiShowing =
+                (a.accountDialog != null && a.accountDialog.isShowing())
+                        || (a.body != null && a.body.findViewWithTag("account-panel") != null);
+        if (!accountUiShowing) return false;
         if (a.prefs != null && key.equals(a.prefs.getString(Prefs.ACCOUNT_CONFIG_CENTER_KEY, "")))
             return true;
         if (a.config != null && a.config.sites != null) {
@@ -502,7 +627,8 @@ final class SourceController {
                 throw new IOException("搜索上下文已失效");
             SourceEngine existing = a.engines.get(s.key);
             if (existing != null
-                    && ((existing instanceof QueuedSourceEngine
+                    && (existing.isClosed()
+                            || (existing instanceof QueuedSourceEngine
                                     && ((QueuedSourceEngine) existing).isWedged())
                             || (pendingAccountReload.containsKey(existing)
                                     && !accountEngineInUse(a, s.key)))) {
@@ -550,10 +676,16 @@ final class SourceController {
                     else if (api.startsWith(AlistEngine.PREFIX)) raw = new AlistEngine(a, s);
                     else if (api.startsWith(TvNetdiskDriveClient.ENGINE_PREFIX))
                         raw = new TvNetdiskDriveClient.Engine(a, s);
-                    else if (api.startsWith("catpaw://")) raw = new CatPawEngine(a, snapshot, s);
-                    else if (HttpT4Engine.eligible(s)) raw = new HttpT4Engine(s);
+                    else if (api.startsWith("catpaw://")) {
+                        if (!TvHardwareCapability.isEffectiveEnabled(
+                                a, a.prefs, Prefs.CATPAW_NODE_ENABLED, true)) {
+                            throw new IOException("猫源 (CatPaw / Node.js) 模块未启用，请在「模块管理」中开启");
+                        }
+                        raw = new CatPawEngine(a, snapshot, s);
+                    } else if (HttpT4Engine.eligible(s)) raw = new HttpT4Engine(s);
                     else if (s.supported()) raw = new JsonCmsEngine(s);
                     else if (a.prefs.getBoolean(Prefs.EXPERIMENTAL_CSP, true)
+                            && a.prefs.getBoolean(Prefs.JS_DRPY_ENABLED, true)
                             && DrpyEngine.eligible(s)
                             && snapshot != null) raw = new DrpyEngine(a, snapshot, s);
                     else if (a.prefs.getBoolean(Prefs.EXPERIMENTAL_CSP, true)
@@ -593,6 +725,7 @@ final class SourceController {
                             raw = new JsEngine(a.getApplication(), snapshot, s);
                         }
                     } else if (a.prefs.getBoolean(Prefs.EXPERIMENTAL_CSP, true)
+                            && a.prefs.getBoolean(Prefs.JS_DRPY_ENABLED, true)
                             && JsEngine.eligible(s)
                             && snapshot != null) {
                         ensureProxy(a, snapshot);
@@ -602,6 +735,7 @@ final class SourceController {
                             raw = new DrpyEngine(a, snapshot, s, rule.source);
                         } catch (Throwable jsError) {
                             if (shouldTryWebViewFallback(
+                                    a,
                                     a.prefs.getBoolean(Prefs.WEBVIEW_JS_FALLBACK, true),
                                     RequestScope.isSearchFastFail(),
                                     jsError)) {
@@ -649,6 +783,12 @@ final class SourceController {
                                         a.lastActiveDetailSiteKey == null
                                                 ? ""
                                                 : a.lastActiveDetailSiteKey;
+                                String activePlayingKey =
+                                        a.playbackControls != null
+                                                        && a.playbackControls.site != null
+                                                        && a.playbackControls.site.key != null
+                                                ? a.playbackControls.site.key
+                                                : "";
                                 evicted = new ArrayList<>();
                                 java.util.Iterator<java.util.Map.Entry<String, SourceEngine>> it =
                                         a.engines.entrySet().iterator();
@@ -659,7 +799,9 @@ final class SourceController {
                                             || ek.equals(selectedKey)
                                             || ek.equals(configCenterKey)
                                             || (!activeDetailKey.isEmpty()
-                                                    && ek.equals(activeDetailKey))) {
+                                                    && ek.equals(activeDetailKey))
+                                            || (!activePlayingKey.isEmpty()
+                                                    && ek.equals(activePlayingKey))) {
                                         continue;
                                     }
                                     evicted.add(entry.getValue());
@@ -711,6 +853,12 @@ final class SourceController {
             old = new ArrayList<>(a.engines.values());
             a.engines.clear();
         }
+        TvSpiderHttpGate.GLOBAL.advanceEpoch();
+        PlaybackController.clearArmedSeamlessNext(a);
+        if (a.nextEpisodePreloader != null) {
+            a.nextEpisodePreloader.cancelAll();
+        }
+        HlsStreamProxy.clearPrefetchCache();
         if (!old.isEmpty()) closeEnginesAsync(old);
     }
 
@@ -719,34 +867,36 @@ final class SourceController {
 
     static boolean isDedicatedConfigSite(Cms.Site site) {
         if (site == null) return false;
-        if (PanSearchSupport.isPanSearchSite(site)) return false;
         String api = site.api == null ? "" : site.api.toLowerCase(java.util.Locale.ROOT);
         String key = site.key == null ? "" : site.key.toLowerCase(java.util.Locale.ROOT);
         String name = site.name == null ? "" : site.name;
         boolean apiIsHttpScript = api.startsWith("http://") || api.startsWith("https://");
-        return api.contains("mydrive")
-                || (!apiIsHttpScript && api.contains("config"))
-                || api.contains("panconfig")
-                || api.contains("wexconfig")
-                || api.contains("wexokconfig")
-                || api.contains("pconfig")
-                || api.contains("localconfig")
-                || api.contains("csp_token")
-                || key.contains("mydrive")
-                || key.contains("config")
-                || key.contains("panconfig")
-                || key.contains("wexconfig")
-                || key.contains("pconfig")
-                || name.contains("配置中心")
-                || name.contains("配置┃中心")
-                || name.contains("配置丨中心")
-                || name.contains("配置|中心")
-                || (name.contains("配置") && name.contains("中心"))
-                || name.contains("设置中心")
-                || name.contains("账号配置")
-                || name.contains("玩偶配置")
-                || (name.contains("云盘") && (name.contains("配置") || name.contains("设置")))
-                || (name.contains("网盘") && (name.contains("配置") || name.contains("设置")));
+        boolean matchesConfigPattern =
+                api.contains("mydrive")
+                        || (!apiIsHttpScript && api.contains("config"))
+                        || api.contains("panconfig")
+                        || api.contains("wexconfig")
+                        || api.contains("wexokconfig")
+                        || api.contains("pconfig")
+                        || api.contains("localconfig")
+                        || api.contains("csp_token")
+                        || key.contains("mydrive")
+                        || key.contains("config")
+                        || key.contains("panconfig")
+                        || key.contains("wexconfig")
+                        || key.contains("pconfig")
+                        || name.contains("配置中心")
+                        || name.contains("配置┃中心")
+                        || name.contains("配置丨中心")
+                        || name.contains("配置|中心")
+                        || (name.contains("配置") && name.contains("中心"))
+                        || name.contains("设置中心")
+                        || name.contains("账号配置")
+                        || name.contains("玩偶配置")
+                        || (name.contains("云盘") && (name.contains("配置") || name.contains("设置")))
+                        || (name.contains("网盘") && (name.contains("配置") || name.contains("设置")));
+        if (!matchesConfigPattern) return false;
+        return !PanSearchSupport.isPanSearchSite(site);
     }
 
     static boolean isConfigOrNetdiskSite(Cms.Site site) {
@@ -906,7 +1056,31 @@ final class SourceController {
         }
     }
 
+    static boolean isEphemeralDetailSite(Cms.Site site) {
+        if (site == null) return false;
+        String merged =
+                ((site.key == null ? "" : site.key)
+                                + " "
+                                + (site.name == null ? "" : site.name)
+                                + " "
+                                + (site.api == null ? "" : site.api))
+                        .toLowerCase(java.util.Locale.ROOT);
+        return merged.contains("bili") || merged.contains("哔哩") || merged.contains("b站");
+    }
+
+    static boolean hasEphemeralDetailUrls(String raw) {
+        if (raw == null || raw.isEmpty()) return false;
+        String low = raw.toLowerCase(java.util.Locale.ROOT);
+        return low.contains("/proxy?")
+                || low.contains("proxy://")
+                || low.contains("_mm_token=")
+                || low.contains("bilivideo.")
+                || low.contains("/upgcxcode/")
+                || low.contains("upsig=");
+    }
+
     static DiskCacheHit readDetailDiskCacheWithAge(MainActivity a, Cms.Site site, String id) {
+        if (isEphemeralDetailSite(site)) return null;
         java.io.File f = detailDiskFile(a, site, id);
         if (f == null || !f.isFile() || f.length() < 16 || f.length() > 1024 * 1024) return null;
         long age = System.currentTimeMillis() - f.lastModified();
@@ -917,8 +1091,15 @@ final class SourceController {
             byte[] buf = new byte[4096];
             int n;
             while ((n = in.read(buf)) != -1) out.write(buf, 0, n);
-            return new DiskCacheHit(
-                    new String(out.toByteArray(), java.nio.charset.StandardCharsets.UTF_8), age);
+            String payload = new String(out.toByteArray(), java.nio.charset.StandardCharsets.UTF_8);
+            if (hasEphemeralDetailUrls(payload)) {
+                try {
+                    f.delete();
+                } catch (Throwable ignored) {
+                }
+                return null;
+            }
+            return new DiskCacheHit(payload, age);
         } catch (Throwable ignored) {
             return null;
         }
@@ -931,6 +1112,7 @@ final class SourceController {
 
     private static void writeDetailDiskCache(MainActivity a, Cms.Site site, String id, String raw) {
         if (raw == null || raw.length() < 16 || raw.length() > 1024 * 1024) return;
+        if (isEphemeralDetailSite(site) || hasEphemeralDetailUrls(raw)) return;
         java.io.File f = detailDiskFile(a, site, id);
         if (f == null) return;
         try {
@@ -1046,6 +1228,7 @@ final class SourceController {
                 RequestScope.submit(
                         a.details,
                         () -> {
+                            RequestScope.configureSearchBudget(4_500L, true);
                             try {
                                 if (networkOnlyForHistory
                                         ? a.detailCache.hasFreshNetwork(key)
@@ -1083,7 +1266,9 @@ final class SourceController {
                                                     String fetched =
                                                             SourceGate.measured(
                                                                     phases,
-                                                                    () -> source.detail(id));
+                                                                    () ->
+                                                                            source.detailPrefetch(
+                                                                                    id));
                                                     if (fetched != null
                                                             && prefetchContext.matches(
                                                                     a.config,
@@ -1195,46 +1380,74 @@ final class SourceController {
                                 if (cachedVideo == null) {
                                     final long[] phases = new long[2];
                                     Throwable detailFetchErr = null;
-                                    try {
-                                        raw =
-                                                a.detailFlights.get(
-                                                        refresh ? "manual-refresh:" + key : key,
-                                                        () -> {
-                                                            String cached =
-                                                                    skipDetailCache
-                                                                            ? null
-                                                                            : usableDetailResponse(
-                                                                                    requireFreshNetwork
-                                                                                            ? a
-                                                                                                    .detailCache
-                                                                                                    .getFreshNetwork(
-                                                                                                            key)
-                                                                                            : a
-                                                                                                    .detailCache
-                                                                                                    .get(
-                                                                                                            key));
-                                                            if (cached != null) return cached;
-                                                            SourceEngine source =
-                                                                    engine(a, site, detailContext);
-                                                            timing.engineReady =
-                                                                    SystemClock.elapsedRealtime();
-                                                            String fetched =
-                                                                    SourceGate.measured(
-                                                                            phases,
-                                                                            () ->
-                                                                                    source.detail(
-                                                                                            id));
-                                                            return fetched;
-                                                        });
-                                    } catch (Throwable err) {
-                                        if (err instanceof InterruptedException
-                                                || Thread.currentThread().isInterrupted()) {
-                                            throw err;
+                                    final String flightKey =
+                                            refresh ? "manual-refresh:" + key : key;
+                                    for (int attempt = 0; attempt < 2; attempt++) {
+                                        try {
+                                            raw =
+                                                    a.detailFlights.get(
+                                                            attempt == 0
+                                                                    ? flightKey
+                                                                    : ("retry:" + flightKey),
+                                                            () -> {
+                                                                String cached =
+                                                                        skipDetailCache
+                                                                                ? null
+                                                                                : usableDetailResponse(
+                                                                                        requireFreshNetwork
+                                                                                                ? a
+                                                                                                        .detailCache
+                                                                                                        .getFreshNetwork(
+                                                                                                                key)
+                                                                                                : a
+                                                                                                        .detailCache
+                                                                                                        .get(
+                                                                                                                key));
+                                                                if (cached != null) return cached;
+                                                                SourceEngine source =
+                                                                        engine(
+                                                                                a,
+                                                                                site,
+                                                                                detailContext);
+                                                                timing.engineReady =
+                                                                        SystemClock
+                                                                                .elapsedRealtime();
+                                                                String fetched =
+                                                                        SourceGate.measured(
+                                                                                phases,
+                                                                                () ->
+                                                                                        source
+                                                                                                .detail(
+                                                                                                        id));
+                                                                return fetched;
+                                                            });
+                                            break;
+                                        } catch (Throwable err) {
+                                            boolean cancelledByCoalescedPrefetch =
+                                                    attempt == 0
+                                                            && !Thread.currentThread()
+                                                                    .isInterrupted()
+                                                            && (RequestScope.current() == null
+                                                                    || !RequestScope.current()
+                                                                            .cancelled)
+                                                            && (err instanceof InterruptedException
+                                                                    || err
+                                                                            instanceof
+                                                                            java.io
+                                                                                    .InterruptedIOException);
+                                            if (cancelledByCoalescedPrefetch) {
+                                                continue;
+                                            }
+                                            if (err instanceof InterruptedException
+                                                    || Thread.currentThread().isInterrupted()) {
+                                                throw err;
+                                            }
+                                            if (!PanSearchSupport.isShareOrPushTarget(id)) {
+                                                throw err;
+                                            }
+                                            detailFetchErr = err;
+                                            break;
                                         }
-                                        if (!PanSearchSupport.isShareOrPushTarget(id)) {
-                                            throw err;
-                                        }
-                                        detailFetchErr = err;
                                     }
                                     if (timing.engineReady == 0)
                                         timing.engineReady = SystemClock.elapsedRealtime();
@@ -1504,6 +1717,7 @@ final class SourceController {
     }
 
     static void refreshCurrentConfigCategory(MainActivity a, Cms.Site targetSite) {
+        AccountPanel.notifyLiveRefreshIfShowing();
         if (a == null
                 || a.isFinishing()
                 || a.current == null
@@ -1588,6 +1802,9 @@ final class SourceController {
                                     if (resp == null || resp.trim().isEmpty()) return;
                                     try {
                                         org.json.JSONObject obj = new org.json.JSONObject(resp);
+                                        if (handleStructuredActionJson(a, site, obj)) {
+                                            return;
+                                        }
                                         String msg =
                                                 obj.optString("msg", obj.optString("message", ""));
                                         if (!msg.isEmpty() && !isInternalActionCode(msg, id)) {
@@ -1634,10 +1851,31 @@ final class SourceController {
                             }
                         }
                         CspEngine.syncAllPluginActivities(a);
-                        String actResp;
+                        String actResp = null;
                         boolean detailFallback = false;
                         if (eng.supportsCustomAction()) {
-                            actResp = eng.action(action);
+                            try {
+                                actResp = eng.action(action);
+                            } catch (Throwable actionErr) {
+                                if (preferDetail) {
+                                    actResp = eng.detailAction(action);
+                                    detailFallback = true;
+                                } else {
+                                    throw actionErr;
+                                }
+                            }
+                            if (preferDetail
+                                    && (actResp == null || actResp.trim().isEmpty())
+                                    && !NetdiskQrBubble.isArmedOrShowing()) {
+                                try {
+                                    String alt = eng.detailAction(action);
+                                    if (alt != null && !alt.trim().isEmpty()) {
+                                        actResp = alt;
+                                        detailFallback = true;
+                                    }
+                                } catch (Throwable ignored) {
+                                }
+                            }
                         } else {
                             actResp = eng.detailAction(action);
                             detailFallback = true;
@@ -1653,8 +1891,11 @@ final class SourceController {
                                                     return;
                                                 if (!a.hasWindowFocus()) {
                                                     pendingConfigRefreshOnFocus = true;
-                                                } else if (usedDetailFallback) {
-                                                    refreshCurrentConfigCategory(a, site);
+                                                } else {
+                                                    AccountPanel.notifyLiveRefreshIfShowing();
+                                                    if (usedDetailFallback) {
+                                                        refreshCurrentConfigCategory(a, site);
+                                                    }
                                                 }
                                             },
                                             550);
@@ -1667,53 +1908,79 @@ final class SourceController {
                                             if (usedDetailFallback) {
                                                 if (list.videos.size() == 1) {
                                                     Cms.Video v = list.videos.get(0);
+                                                    Cms.Line pickedLine = null;
                                                     for (Cms.Line line : v.lines) {
-                                                        if ("Config".equalsIgnoreCase(line.name)
+                                                        if (line != null
                                                                 && !line.episodes.isEmpty()) {
-                                                            if (line.episodes.size() == 1) {
-                                                                invokeConfigPlayerAction(
-                                                                        a,
-                                                                        site,
-                                                                        line.name,
-                                                                        line.episodes.get(0).url);
-                                                            } else {
-                                                                String[] epNames =
-                                                                        new String
-                                                                                [line.episodes
-                                                                                        .size()];
-                                                                for (int i = 0;
-                                                                        i < line.episodes.size();
-                                                                        i++) {
-                                                                    epNames[i] =
-                                                                            line.episodes.get(i)
-                                                                                    .name;
-                                                                }
-                                                                new AppDialog.Builder(a)
-                                                                        .setTitle(
-                                                                                v.title != null
-                                                                                                && !v
-                                                                                                        .title
-                                                                                                        .isEmpty()
-                                                                                        ? v.title
-                                                                                        : site.name)
-                                                                        .setItems(
-                                                                                epNames,
-                                                                                (d, idx) ->
-                                                                                        invokeConfigPlayerAction(
-                                                                                                a,
-                                                                                                site,
-                                                                                                line.name,
-                                                                                                line
-                                                                                                        .episodes
-                                                                                                        .get(
-                                                                                                                idx)
-                                                                                                        .url))
-                                                                        .setNegativeButton(
-                                                                                "关闭", null)
-                                                                        .show();
+                                                            if ("Config"
+                                                                    .equalsIgnoreCase(line.name)) {
+                                                                pickedLine = line;
+                                                                break;
                                                             }
-                                                            return;
+                                                            if (pickedLine == null) {
+                                                                pickedLine = line;
+                                                            }
                                                         }
+                                                    }
+                                                    if (pickedLine != null) {
+                                                        final Cms.Line activeLine = pickedLine;
+                                                        if (activeLine.episodes.size() == 1) {
+                                                            dispatchConfigEpisodeAction(
+                                                                    a,
+                                                                    site,
+                                                                    activeLine.name,
+                                                                    activeLine.episodes.get(0).url);
+                                                        } else {
+                                                            String[] epNames =
+                                                                    new String
+                                                                            [activeLine.episodes
+                                                                                    .size()];
+                                                            for (int i = 0;
+                                                                    i < activeLine.episodes.size();
+                                                                    i++) {
+                                                                epNames[i] =
+                                                                        activeLine.episodes.get(i)
+                                                                                .name;
+                                                            }
+                                                            new AppDialog.Builder(a)
+                                                                    .setTitle(
+                                                                            v.title != null
+                                                                                            && !v
+                                                                                                    .title
+                                                                                                    .isEmpty()
+                                                                                    ? v.title
+                                                                                    : site.name)
+                                                                    .setItems(
+                                                                            epNames,
+                                                                            (d, idx) ->
+                                                                                    dispatchConfigEpisodeAction(
+                                                                                            a,
+                                                                                            site,
+                                                                                            activeLine
+                                                                                                    .name,
+                                                                                            activeLine
+                                                                                                    .episodes
+                                                                                                    .get(
+                                                                                                            idx)
+                                                                                                    .url))
+                                                                    .setNegativeButton("关闭", null)
+                                                                    .show();
+                                                        }
+                                                        return;
+                                                    }
+                                                    if (v.remarks != null
+                                                            && !v.remarks.trim().isEmpty()
+                                                            && !isInternalActionCode(
+                                                                    v.remarks, action)) {
+                                                        a.notice(
+                                                                (v.title != null
+                                                                                        && !v.title
+                                                                                                .trim()
+                                                                                                .isEmpty()
+                                                                                ? v.title.trim()
+                                                                                        + "："
+                                                                                : "")
+                                                                        + v.remarks.trim());
                                                     }
                                                 }
                                                 return;
@@ -1769,11 +2036,74 @@ final class SourceController {
                 });
     }
 
+    private static void dispatchConfigEpisodeAction(
+            MainActivity a, Cms.Site site, String lineName, String rawEpUrl) {
+        if (rawEpUrl == null || rawEpUrl.trim().isEmpty()) return;
+        String ep = rawEpUrl.trim();
+        if (ep.startsWith("action://")) {
+            sourceAction(a, site, ep.substring("action://".length()), false);
+            return;
+        }
+        if (ep.startsWith("{") && ep.endsWith("}")) {
+            sourceAction(a, site, ep, false);
+            return;
+        }
+        if (Cms.isHttp(ep) && a.isTvDevice()) {
+            if (TvLanConfigBridge.isLocalProxyConfigUrl(ep)) {
+                a.showLanProxyConfigQr(ep, site != null ? site.name : "配置中心");
+                return;
+            }
+        }
+        invokeConfigPlayerAction(a, site, lineName, ep);
+    }
+
+    static void showExternalWebUrlQrDialog(MainActivity a, String rawUrl, String dialogTitle) {
+        if (a == null || a.isFinishing() || rawUrl == null || rawUrl.trim().isEmpty()) return;
+        String cleanUrl = rawUrl.trim();
+        if (TvLanConfigBridge.isLocalProxyConfigUrl(cleanUrl)) {
+            a.showLanProxyConfigQr(cleanUrl, dialogTitle != null ? dialogTitle : "局域网扫码配置");
+            return;
+        }
+        String title =
+                dialogTitle != null && !dialogTitle.trim().isEmpty()
+                        ? dialogTitle.trim()
+                        : "手机扫码打开网页";
+        android.widget.LinearLayout box = a.vertical();
+        box.setGravity(android.view.Gravity.CENTER_HORIZONTAL);
+        android.widget.TextView tipTv = a.text("电视端无内置外部浏览器，请用手机扫码打开以下网页完成操作：", 13f, 0xffd0d6e2);
+        tipTv.setGravity(android.view.Gravity.CENTER);
+        tipTv.setPadding(0, 0, 0, a.dp(10));
+        box.addView(tipTv);
+        android.widget.ImageView iv = new android.widget.ImageView(a);
+        int sz = a.dp(a.isTvDevice() ? 176 : 196);
+        iv.setScaleType(android.widget.ImageView.ScaleType.FIT_CENTER);
+        android.graphics.drawable.GradientDrawable frame =
+                new android.graphics.drawable.GradientDrawable();
+        frame.setColor(0xffffffff);
+        frame.setCornerRadius(a.dp(14));
+        iv.setBackground(frame);
+        iv.setPadding(a.dp(8), a.dp(8), a.dp(8), a.dp(8));
+        box.addView(iv, new android.widget.LinearLayout.LayoutParams(sz, sz));
+        try {
+            android.graphics.Bitmap bmp = TvQrInputHelper.renderQrBitmap(cleanUrl, sz);
+            if (bmp != null) iv.setImageBitmap(bmp);
+        } catch (Throwable ignored) {
+        }
+        android.widget.TextView urlTv = a.text(cleanUrl, 11.5f, MainActivity.MUTED);
+        urlTv.setGravity(android.view.Gravity.CENTER);
+        urlTv.setMaxLines(2);
+        urlTv.setEllipsize(android.text.TextUtils.TruncateAt.MIDDLE);
+        urlTv.setPadding(0, a.dp(10), 0, 0);
+        box.addView(urlTv);
+        new AppDialog.Builder(a).setTitle(title).setView(box).setPositiveButton("关闭", null).show();
+    }
+
     /**
      * Renders TVBox / FongMi / OK structured JSON action responses ({@code actionId}, {@code type}:
      * {@code input}, {@code edit}, {@code multiInput}, {@code multiInputX}, {@code menu}, {@code
-     * msg}, {@code help}, {@code qrcode}) inside a strictly bounded native {@link AppDialog}
-     * instead of dumping raw JSON text.
+     * select}, {@code list}, {@code msg}, {@code help}, {@code confirm}, {@code button}, {@code
+     * qrcode}, {@code qr}, {@code url}, {@code webview}) inside a strictly bounded native {@link
+     * AppDialog} instead of dumping raw JSON text.
      */
     static boolean isStructuredActionJson(org.json.JSONObject result) {
         if (result == null) return false;
@@ -1783,9 +2113,14 @@ final class SourceController {
                 || "multiinput".equals(type)
                 || "multiinputx".equals(type)
                 || "menu".equals(type)
+                || "select".equals(type)
+                || "list".equals(type)
                 || "msg".equals(type)
                 || "help".equals(type)
+                || "confirm".equals(type)
+                || "button".equals(type)
                 || "qrcode".equals(type)
+                || "qr".equals(type)
                 || "webview".equals(type)
                 || "url".equals(type)) {
             return true;
@@ -1795,7 +2130,12 @@ final class SourceController {
             return true;
         }
         return result.has("actionId")
-                && (result.has("option") || result.has("initValue") || result.has("imageUrl"));
+                && (result.has("option")
+                        || result.has("initValue")
+                        || result.has("imageUrl")
+                        || result.has("qrcode")
+                        || result.has("button")
+                        || result.has("buttons"));
     }
 
     static boolean handleStructuredActionJson(
@@ -1809,18 +2149,94 @@ final class SourceController {
                         : (site != null ? site.name : "配置中心");
         final String msg = result.optString("msg", result.optString("tip", "")).trim();
 
-        if ("msg".equals(type) || "help".equals(type)) {
-            new AppDialog.Builder(a)
-                    .setTitle(title)
-                    .setMessage(msg.isEmpty() ? "操作已完成" : msg)
-                    .setPositiveButton("知道了", null)
-                    .show();
+        org.json.JSONArray btnArr = result.optJSONArray("button");
+        if (btnArr == null) btnArr = result.optJSONArray("buttons");
+
+        if ("msg".equals(type)
+                || "help".equals(type)
+                || "confirm".equals(type)
+                || "button".equals(type)) {
+            if (btnArr != null && btnArr.length() > 0) {
+                final String[] labels = new String[btnArr.length()];
+                final String[] actions = new String[btnArr.length()];
+                final String[] urls = new String[btnArr.length()];
+                for (int i = 0; i < btnArr.length(); i++) {
+                    org.json.JSONObject bo = btnArr.optJSONObject(i);
+                    if (bo != null) {
+                        labels[i] =
+                                bo.optString(
+                                        "name", bo.optString("title", bo.optString("text", "操作")));
+                        actions[i] =
+                                bo.optString(
+                                        "action", bo.optString("id", bo.optString("value", "")));
+                        urls[i] = bo.optString("url", "");
+                    } else {
+                        labels[i] = btnArr.optString(i, "确定");
+                        actions[i] = labels[i];
+                        urls[i] = "";
+                    }
+                }
+                new AppDialog.Builder(a)
+                        .setTitle(title)
+                        .setMessage(msg.isEmpty() ? null : msg)
+                        .setItems(
+                                labels,
+                                (d, idx) -> {
+                                    if (!urls[idx].trim().isEmpty()
+                                            && Cms.isHttp(urls[idx].trim())) {
+                                        showExternalWebUrlQrDialog(
+                                                a, urls[idx].trim(), labels[idx]);
+                                        return;
+                                    }
+                                    String picked = actions[idx];
+                                    if (picked != null && picked.trim().startsWith("{")) {
+                                        sourceAction(a, site, picked);
+                                    } else if (!actionId.isEmpty()
+                                            && picked != null
+                                            && !picked.isEmpty()) {
+                                        try {
+                                            org.json.JSONObject payload = new org.json.JSONObject();
+                                            payload.put("actionId", actionId);
+                                            payload.put("value", picked);
+                                            sourceAction(a, site, payload.toString());
+                                        } catch (Exception ignored) {
+                                        }
+                                    } else if (picked != null && !picked.isEmpty()) {
+                                        sourceAction(a, site, picked);
+                                    }
+                                })
+                        .setNegativeButton("关闭", null)
+                        .show();
+                return true;
+            }
+            AppDialog.Builder b =
+                    new AppDialog.Builder(a)
+                            .setTitle(title)
+                            .setMessage(msg.isEmpty() ? "操作已完成" : msg);
+            if ("confirm".equals(type) && !actionId.isEmpty()) {
+                b.setNegativeButton("取消", null)
+                        .setPositiveButton(
+                                "确定",
+                                (d, w) -> {
+                                    try {
+                                        org.json.JSONObject payload = new org.json.JSONObject();
+                                        payload.put("actionId", actionId);
+                                        payload.put("value", "ok");
+                                        sourceAction(a, site, payload.toString());
+                                    } catch (Exception ignored) {
+                                    }
+                                });
+            } else {
+                b.setPositiveButton("知道了", null);
+            }
+            b.show();
             return true;
         }
 
         if ("webview".equals(type)
                 || "url".equals(type)
                 || (!"qrcode".equals(type)
+                        && !"qr".equals(type)
                         && result.optString("imageUrl", "").trim().isEmpty()
                         && a.isTvDevice()
                         && TvLanConfigBridge.isLocalProxyConfigUrl(
@@ -1830,10 +2246,17 @@ final class SourceController {
                 a.showLanProxyConfigQr(targetUrl, title);
                 return true;
             }
+            if (!targetUrl.isEmpty() && Cms.isHttp(targetUrl)) {
+                showExternalWebUrlQrDialog(a, targetUrl, title);
+                return true;
+            }
             return false;
         }
 
-        if ("qrcode".equals(type) || !result.optString("imageUrl", "").trim().isEmpty()) {
+        if ("qrcode".equals(type)
+                || "qr".equals(type)
+                || !result.optString("imageUrl", "").trim().isEmpty()
+                || !result.optString("qrcode", "").trim().isEmpty()) {
             String qrImgUrl = result.optString("imageUrl", "").trim();
             String qrText = result.optString("url", result.optString("qrcode", "")).trim();
             if (a.isTvDevice()
@@ -1880,8 +2303,10 @@ final class SourceController {
             return true;
         }
 
-        if ("menu".equals(type)) {
+        if ("menu".equals(type) || "select".equals(type) || "list".equals(type)) {
             org.json.JSONArray opts = result.optJSONArray("option");
+            if (opts == null) opts = result.optJSONArray("options");
+            if (opts == null) opts = result.optJSONArray("list");
             if (opts == null || opts.length() == 0) return false;
             final String[] labels = new String[opts.length()];
             final String[] values = new String[opts.length()];
@@ -2720,7 +3145,7 @@ final class SourceController {
                                             a.multiSourceStore.refreshSingleSubscription(
                                                     library,
                                                     sub.id,
-                                                    url -> fetchImport(a, url),
+                                                    url -> fetchFreshImport(a, url),
                                                     now);
                                     if (changed) updated++;
                                     else {
@@ -2757,7 +3182,9 @@ final class SourceController {
                                         .putString(Prefs.SUBSCRIPTION_LAST_AUTO_STATUS, statusText)
                                         .apply();
                             }
-                            if (updated > 0) {
+                            if (updated > 0 || (force && checked > 0 && failed < checked)) {
+                                purgeVolatileRefreshCaches(a);
+                                CspEngine.invalidateHttpJarSelectorsForRefresh(a);
                                 final long postRev = a.multiSourceStore.currentRevision();
                                 final TvMultiSourceStore.EffectiveBuild freshBuild =
                                         a.multiSourceStore.buildEffectiveConfig(
@@ -2765,6 +3192,12 @@ final class SourceController {
                                                 a.prefs.getString(Prefs.PREFERRED_SITE, ""),
                                                 (cfg, site) -> available(a, cfg, site));
                                 final int updCount = updated;
+                                final String toastText =
+                                        updCount > 0
+                                                ? ((force ? "已刷新并更新 " : "已自动更新 ")
+                                                        + updCount
+                                                        + " 个已启用订阅")
+                                                : statusText;
                                 final Runnable applyFreshMulti =
                                         () -> {
                                             if (a.isFinishing()
@@ -2775,11 +3208,7 @@ final class SourceController {
                                                 return;
                                             }
                                             a.applyMultiSourceEffectiveBuild(
-                                                    freshBuild,
-                                                    false,
-                                                    0,
-                                                    0,
-                                                    "已自动更新 " + updCount + " 个已启用订阅");
+                                                    freshBuild, false, 0, 0, toastText);
                                         };
                                 a.ui.post(
                                         () -> {
@@ -2804,7 +3233,7 @@ final class SourceController {
                                         snapshotRaw,
                                         now,
                                         force,
-                                        url -> fetchImport(a, url));
+                                        url -> fetchFreshImport(a, url));
                         String stamp = formatShortTimestamp(now);
                         String statusText;
                         if (summary.checkedCount == 0) {
@@ -2837,8 +3266,10 @@ final class SourceController {
                         }
 
                         if (summary.activeChanged && !summary.updatedActiveRaw.isEmpty()) {
+                            purgeVolatileRefreshCaches(a);
+                            CspEngine.invalidateHttpJarSelectorsForRefresh(a);
                             final Cms.Config fresh =
-                                    Cms.parseConfig(
+                                    Cms.parseFreshConfig(
                                             summary.updatedActiveRaw, summary.updatedActiveOrigin);
                             a.configStore.write(fresh.raw);
                             final Runnable applyFreshSingle =
@@ -2872,17 +3303,31 @@ final class SourceController {
                                                                 || !available(a, fresh, match);
                                             }
                                             closeEngines(a);
+                                            for (MainActivity.Screen s : a.back) {
+                                                if (s != null) {
+                                                    s.retainedHome = null;
+                                                    s.retainedSearch = null;
+                                                }
+                                            }
                                             a.config = fresh;
                                             a.configOrigin = summary.updatedActiveOrigin;
                                             if (a.current != null && a.current.home) {
                                                 if (force) {
+                                                    a.current.retainedHome = null;
                                                     a.refresh();
                                                 } else {
                                                     a.applyBackgroundHomeDataSync(
                                                             "daily_sub", siteInvalidated);
                                                 }
+                                            } else if (force
+                                                    && a.current != null
+                                                    && !a.current.player) {
+                                                a.refresh();
                                             }
-                                            a.toast("已自动更新 " + summary.updatedCount + " 个订阅源");
+                                            a.toast(
+                                                    (force ? "已刷新并更新 " : "已自动更新 ")
+                                                            + summary.updatedCount
+                                                            + " 个订阅源");
                                         } else {
                                             AppLog.i(
                                                     "SourceController",
@@ -2899,6 +3344,13 @@ final class SourceController {
                                                     "daily_sub", applyFreshSingle);
                                     });
                         } else if (force) {
+                            final boolean refreshedPlugins =
+                                    summary.checkedCount > 0
+                                            && summary.failedCount < summary.checkedCount;
+                            if (refreshedPlugins) {
+                                purgeVolatileRefreshCaches(a);
+                                CspEngine.invalidateHttpJarSelectorsForRefresh(a);
+                            }
                             final String msg =
                                     summary.checkedCount == 0
                                             ? "当前没有可在线刷新的 HTTP 订阅源"
@@ -2906,12 +3358,28 @@ final class SourceController {
                                                     ? ("已更新 " + summary.updatedCount + " 个订阅源")
                                                     : summary.failedCount == summary.checkedCount
                                                             ? "订阅刷新失败，原配置已保留"
-                                                            : "全部订阅源已是最新（共检查 "
+                                                            : "已刷新全部订阅源与脚本缓存（共检查 "
                                                                     + summary.checkedCount
                                                                     + " 个）";
                             a.ui.post(
                                     () -> {
                                         if (!a.isFinishing()) {
+                                            boolean playingNow =
+                                                    a.player != null
+                                                            || (a.current != null
+                                                                    && a.current.player);
+                                            if (refreshedPlugins && !playingNow) {
+                                                closeEngines(a);
+                                                for (MainActivity.Screen s : a.back) {
+                                                    if (s != null) {
+                                                        s.retainedHome = null;
+                                                        s.retainedSearch = null;
+                                                    }
+                                                }
+                                                if (a.current != null && a.current.home) {
+                                                    a.current.retainedHome = null;
+                                                }
+                                            }
                                             a.toast(msg);
                                             if (a.current != null && !a.current.player) {
                                                 a.refresh();
@@ -3018,16 +3486,29 @@ final class SourceController {
     }
 
     static void upsertCustomLiveSource(MainActivity a, String name, String url) {
+        upsertCustomLiveSource(a, name, url, "");
+    }
+
+    static void upsertCustomLiveSource(MainActivity a, String name, String url, String userAgent) {
         if (a == null || a.prefs == null || url == null || url.trim().isEmpty()) return;
         java.util.List<LiveQualityPolicy.CustomLiveSource> list =
                 LiveQualityPolicy.parseCustomSources(
                         a.prefs.getString(Prefs.LIVE_SOURCES_JSON, ""),
                         a.prefs.getString(Prefs.LIVE_URL, ""),
                         a.prefs.getString(Prefs.LIVE_NAME, ""));
-        String cleanUrl = url.trim();
+        String[] split = LiveQualityPolicy.splitLiveUrlAndInlineUa(url);
+        String cleanUrl = split[0];
+        String effUa =
+                LiveQualityPolicy.sanitizeCustomUserAgent(
+                        (userAgent == null || userAgent.trim().isEmpty()) ? split[1] : userAgent);
         String cleanName = name == null || name.trim().isEmpty() ? "自定义直播源" : name.trim();
         java.util.List<LiveQualityPolicy.CustomLiveSource> updated = new java.util.ArrayList<>();
-        updated.add(new LiveQualityPolicy.CustomLiveSource(cleanName, cleanUrl));
+        for (LiveQualityPolicy.CustomLiveSource item : list) {
+            if (item.url.equals(cleanUrl) && effUa.isEmpty() && !item.userAgent.isEmpty()) {
+                effUa = item.userAgent;
+            }
+        }
+        updated.add(new LiveQualityPolicy.CustomLiveSource(cleanName, cleanUrl, effUa));
         for (LiveQualityPolicy.CustomLiveSource item : list) {
             if (!item.url.equals(cleanUrl) && updated.size() < 16) {
                 updated.add(item);
@@ -3111,7 +3592,8 @@ final class SourceController {
         if (!a.isTvDevice()) panel.setPadding(a.dp(4), a.dp(6), a.dp(4), a.dp(4));
         TextView tip =
                 a.text(
-                        "填写自定义节目单地址（支持 XMLTV .xml / .xml.gz / .zip 及 DIYP 接口 ?ch={name}&date={date}，留空自动读取订阅声明）：",
+                        "填写自定义节目单地址（支持 XMLTV .xml / .xml.gz / .zip 及 DIYP 接口"
+                                + " ?ch={name}&date={date}，留空自动读取订阅声明）：",
                         13,
                         MainActivity.MUTED);
         panel.addView(tip);
@@ -3560,14 +4042,16 @@ final class SourceController {
             throw new IllegalArgumentException("文件内容为空或无法识别编码");
         }
 
-        // 1. Single HTTP(S) live URL stored inside a .txt file
-        if (!trimmed.contains("\n") && Cms.isHttp(trimmed)) {
-            String norm = Cms.normalizeHttp(trimmed);
+        // 1. Single HTTP(S) live URL stored inside a .txt file (supports url|User-Agent=...)
+        String[] singleSplit = LiveQualityPolicy.splitLiveUrlAndInlineUa(trimmed);
+        if (!trimmed.contains("\n") && Cms.isHttp(singleSplit[0])) {
+            String norm = Cms.normalizeHttp(singleSplit[0]);
+            final String inlineUa = singleSplit[1];
             LiveCatalog.Source src = new LiveCatalog.Source();
             src.name = baseName;
             src.url = norm;
             src.origin = norm;
-            src.headers.put("User-Agent", Cms.USER_AGENT);
+            src.headers.put("User-Agent", inlineUa.isEmpty() ? Cms.USER_AGENT : inlineUa);
             LiveCatalog.Catalog cat = LiveCatalog.load(src);
             int count = cat.channelCount();
             if (count <= 0) {
@@ -3577,7 +4061,7 @@ final class SourceController {
             final String savedUrl = norm;
             a.ui.post(
                     () -> {
-                        upsertCustomLiveSource(a, savedName, savedUrl);
+                        upsertCustomLiveSource(a, savedName, savedUrl, inlineUa);
                         a.toast("已导入 " + safeName + "（共 " + count + " 个频道）");
                         if (!a.isTvDevice()) MobileShell.show(a);
                         else a.refresh();
@@ -3664,14 +4148,18 @@ final class SourceController {
                     try {
                         final String savedUrl;
                         final String savedName;
+                        final String savedUa;
                         final int count;
-                        if (Cms.isHttp(text)) {
-                            String norm = Cms.normalizeHttp(text);
+                        String[] splitInput = LiveQualityPolicy.splitLiveUrlAndInlineUa(text);
+                        if (!text.contains("\n") && Cms.isHttp(splitInput[0])) {
+                            String norm = Cms.normalizeHttp(splitInput[0]);
+                            savedUa = splitInput[1];
                             LiveCatalog.Source src = new LiveCatalog.Source();
                             src.name = "自定义直播源";
                             src.url = norm;
                             src.origin = norm;
-                            src.headers.put("User-Agent", Cms.USER_AGENT);
+                            src.headers.put(
+                                    "User-Agent", savedUa.isEmpty() ? Cms.USER_AGENT : savedUa);
                             LiveCatalog.Catalog cat = LiveCatalog.load(src);
                             count = cat.channelCount();
                             savedUrl = norm;
@@ -3688,6 +4176,7 @@ final class SourceController {
                                             + count
                                             + "台)";
                         } else {
+                            savedUa = "";
                             LiveCatalog.Catalog cat = LiveCatalog.parse(text, "", null);
                             count = cat.channelCount();
                             String suffix = LiveQualityPolicy.metricKey(text);
@@ -3704,7 +4193,7 @@ final class SourceController {
                         }
                         a.ui.post(
                                 () -> {
-                                    upsertCustomLiveSource(a, savedName, savedUrl);
+                                    upsertCustomLiveSource(a, savedName, savedUrl, savedUa);
                                     a.toast("直播源添加成功（共 " + count + " 个频道）");
                                     if (!a.isTvDevice()) MobileShell.show(a);
                                     else a.refresh();

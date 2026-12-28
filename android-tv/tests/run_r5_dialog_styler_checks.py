@@ -753,6 +753,7 @@ public class Window {
 
     public View getDecorView() { return decorView; }
     public void setWindowAnimations(int resId) {}
+    public void setBackgroundBlurRadius(int radius) {}
     public void setBackgroundDrawableResource(int resId) {}
     public void setBackgroundDrawable(Drawable d) {}
     public void setLayout(int w, int h) { attrs.width = w; attrs.height = h; }
@@ -1209,6 +1210,8 @@ public abstract class ViewOutlineProvider {
 
 public final class Outline {
     public void setRect(int l, int t, int r, int b) {}
+    public void setRoundRect(android.graphics.Rect rect, float radius) {}
+    public void setEmpty() {}
     public void setAlpha(float a) {}
 }
 """,
@@ -1406,6 +1409,7 @@ public class TextView extends View {
     public void setAllCaps(boolean allCaps) {}
     public void setIncludeFontPadding(boolean include) {}
     public void setSingleLine(boolean singleLine) {}
+    public void setMinLines(int minLines) {}
     public void setMaxLines(int maxLines) {}
     public void setEllipsize(TextUtils.TruncateAt where) {}
     public void setMinWidth(int minWidth) { setMinimumWidth(minWidth); }

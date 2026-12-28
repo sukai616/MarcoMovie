@@ -1,3 +1,4 @@
+import '../core/windows_gpu_profile.dart';
 import 'dart:io';
 import 'dart:async';
 import 'dart:math' as math;
@@ -86,6 +87,9 @@ import 'series_scrape_sheet.dart';
 import 'source_verification_dialog.dart';
 import 'tv/tv_player_overlay.dart';
 import 'windows_title_bar.dart';
+
+part 'windows_seamless_playback.dart';
+part 'windows_picture_in_picture.dart';
 
 /// Explicit live playback startup phases so early audio/position events cannot
 /// masquerade as audio-only radio before track discovery completes, and
@@ -788,6 +792,14 @@ class _PlayerScreenState extends State<PlayerScreen>
   bool _isSliderDragging = false;
   double _sliderDragPosMs = 0;
   int _playSession = 0;
+  _WindowsNext? _windowsNext;
+  int _windowsPlannedSession = -1;
+  bool _windowsSwitchingEpisode = false;
+  bool _windowsAwaitingState = false;
+  bool _windowsRetryPrepared = false;
+  int _windowsCancelledOutroSession = -1;
+  static const _windowsVodAgent =
+      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
   Completer<void>? _sourceAbort;
   final _cloudMedia = PlayerCloudMediaSession();
   final _localMedia = PlayerLocalMediaSession();
@@ -1367,6 +1379,7 @@ class _PlayerScreenState extends State<PlayerScreen>
           },
           onCancel: () {
             _outroSkippedForSession = true;
+            if (_isWindowsPlayerPlatform) _windowsCancelledOutroSession = _playSession;
             if (mounted) _showHud('已取消跳过片尾');
           },
         );
@@ -1607,6 +1620,26 @@ class _PlayerScreenState extends State<PlayerScreen>
   int _lastKnownPositionMs = 0;
   int _lastKnownDurationMs = 0;
   int _lastPositionUiUpdateMs = 0;
+  Future<void> _checkWindowsUpscaling() async {
+    if (!_isWindowsPlayerPlatform || _videoWidth <= 0 || _videoHeight <= 0 ||
+        !_anime4kController.isAvailableForPlayer(_player)) {
+      return;
+    }
+    final gpu = WindowsGpuProfile.current.value;
+    if (gpu == null) return;
+    final bound = _player;
+    final session = _playSession;
+    final preset = _anime4kController.preset;
+    if (gpu.lock(preset.index,_videoWidth,_videoHeight) == null) return;
+    final cleared = await _anime4kController.applyPreset(
+      bound, Anime4kPreset.off, persist: false,
+    );
+    if (!cleared || !mounted || session != _playSession || !identical(bound,_player)) return;
+    if (_winQualityController.isAvailableForPlayer(bound)) {
+      await _winQualityController.syncHardwareDecoder(bound,anime4kActive:false,playerKernel:_playerKernel);
+    }
+  }
+
   int _videoWidth = 0;
   int _videoHeight = 0;
   String _videoCodec = '';
@@ -1755,6 +1788,7 @@ class _PlayerScreenState extends State<PlayerScreen>
       return;
     }
     _preparedForWindowExit = true;
+    _discardWindowsNext();
     _allowEvents = false;
     _historyTimer?.cancel();
     await _saveProgress(immediate: true, triggerSync: false);
@@ -1951,9 +1985,10 @@ class _PlayerScreenState extends State<PlayerScreen>
     _autoNext = widget.storage.autoNext;
     _repeatMode = widget.storage.repeatMode;
     _playerKernel = widget.storage.playerKernel;
-    _windowsEngine = WindowsPlaybackEngine.fromId(
-      widget.storage.windowsPlaybackEngine,
-    );
+    _windowsEngine = _isWindowsPlayerPlatform && !_isLiveStream &&
+            !BlurayIsoProxy.isIsoTarget(_currentEpisode.url) && widget.debugPlayer == null
+        ? widget.storage.windowsVodEngine
+        : WindowsPlaybackEngine.fromId(widget.storage.windowsPlaybackEngine);
     _iosEngineMode = IosPlaybackEngineMode.fromId(
       widget.storage.iosPlaybackEngineMode,
     );
@@ -2072,7 +2107,8 @@ class _PlayerScreenState extends State<PlayerScreen>
         !_isLiveStream &&
         _iosEngineMode == IosPlaybackEngineMode.mdk &&
         (widget.debugPlayer == null || widget.debugIosKernelFactory != null);
-    _videoKernel = widget.debugWindowsKernelFactory?.call(_windowsEngine) ??
+    VideoKernel createInitialKernel() =>
+        widget.debugWindowsKernelFactory?.call(_windowsEngine) ??
         widget.debugIosKernelFactory?.call(initIosMdk) ??
         VideoKernel.create(
           debugPlayer: widget.debugPlayer,
@@ -2082,6 +2118,18 @@ class _PlayerScreenState extends State<PlayerScreen>
           kernelStrategy: _playerKernel,
           useIosMdk: initIosMdk,
         );
+    try {
+      _videoKernel = createInitialKernel();
+    } catch (error) {
+      if (!_isWindowsPlayerPlatform || _windowsEngine != WindowsPlaybackEngine.mdk) {
+        rethrow;
+      }
+      // Driver/backend initialization can fail before an error stream exists.
+      // Retry locally without changing the user's choice for later sessions.
+      debugPrint('MDK initialization failed, using MPV: $error');
+      _windowsEngine = WindowsPlaybackEngine.mpv;
+      _videoKernel = createInitialKernel();
+    }
     _player = _videoKernel.player;
     _playerDisposed = false;
     // Keep one source lease for this page, including pause and overlapping
@@ -2514,6 +2562,7 @@ class _PlayerScreenState extends State<PlayerScreen>
       setState(() {
         _videoWidth = w;
       });
+      unawaited(_checkWindowsUpscaling());
       if (_isLiveStream) _markLiveVideoTrackDiscovered();
       if (_liveVoConfigured && _videoWidth > 0 && _videoHeight > 0) {
         _confirmLiveVideoOutput();
@@ -2541,6 +2590,7 @@ class _PlayerScreenState extends State<PlayerScreen>
       setState(() {
         _videoHeight = h;
       });
+      unawaited(_checkWindowsUpscaling());
       if (_isLiveStream) _markLiveVideoTrackDiscovered();
       if (_liveVoConfigured && _videoWidth > 0 && _videoHeight > 0) {
         _confirmLiveVideoOutput();
@@ -2650,12 +2700,35 @@ class _PlayerScreenState extends State<PlayerScreen>
       }));
     } catch (_) {}
 
+    late final void Function(Duration) handleDuration;
     _playerSubscriptions.add(boundPlayer.stream.position.listen((pos) {
       if (!mounted ||
           !identical(boundPlayer, _player) ||
           !_allowEvents ||
           !_matchesActiveMedia) {
         return;
+      }
+      // media_kit filters equal dimensions/durations and can report playing
+      // before playlist-pos. Reconcile once on the new item's first progress.
+      if (_windowsAwaitingState && pos > Duration.zero &&
+          !boundPlayer.state.completed && boundPlayer.state.playing) {
+        _windowsAwaitingState = false;
+        final state = boundPlayer.state;
+        _startup.updateState(playing: true, buffering: state.buffering,
+            userPaused: _userPausedPlayback);
+        setState(() {
+          _playing = true;
+          _buffering = state.buffering;
+          _videoWidth = state.width ?? _videoWidth;
+          _videoHeight = state.height ?? _videoHeight;
+          _loading = false;
+        });
+        unawaited(_checkWindowsUpscaling());
+        if (_duration == Duration.zero && state.duration > Duration.zero) {
+          handleDuration(state.duration);
+        }
+        PlaybackWakelock.setEnabled(true);
+        if (!_buffering) _markCurrentEpisodePlaybackConfirmed();
       }
       if (!_isLiveStream ||
           isOhosPlatform ||
@@ -2767,10 +2840,11 @@ class _PlayerScreenState extends State<PlayerScreen>
           pos > Duration.zero) {
         setState(() => _hasStartedVodPlayback = true);
       }
+      if (_isWindowsPlayerPlatform) _planWindowsNext(pos);
       _maybeEvaluateSkipTriggers(positionOverride: pos);
     }));
 
-    _playerSubscriptions.add(boundPlayer.stream.duration.listen((dur) {
+    handleDuration = (dur) {
       if (!mounted ||
           !identical(boundPlayer, _player) ||
           !_allowEvents ||
@@ -2835,7 +2909,8 @@ class _PlayerScreenState extends State<PlayerScreen>
       } else if (!_isLiveStream && dur > Duration.zero) {
         _maybeEvaluateSkipTriggers(durationOverride: dur);
       }
-    }));
+    };
+    _playerSubscriptions.add(boundPlayer.stream.duration.listen(handleDuration));
 
     _playerSubscriptions.add(boundPlayer.stream.playing.listen((playing) {
       if (mounted &&
@@ -2965,7 +3040,7 @@ class _PlayerScreenState extends State<PlayerScreen>
           identical(boundPlayer, _player) &&
           _allowEvents &&
           _matchesActiveMedia &&
-          !_outroSkippedForSession) {
+          (!_outroSkippedForSession || _windowsCancelledOutroSession == _playSession)) {
         _embySession?.stop(_position.inMilliseconds);
         _embySession = null;
         unawaited(
@@ -4489,6 +4564,7 @@ class _PlayerScreenState extends State<PlayerScreen>
 
   void _handleEpisodeEnd() {
     if (_sleepTimer.handleEpisodeCompleted()) {
+      _discardWindowsNext(remove: true);
       return;
     }
     if (_repeatMode == 'one') {
@@ -4505,7 +4581,7 @@ class _PlayerScreenState extends State<PlayerScreen>
     if (_autoNext && !_isMultiVersionMovie) {
       final nextIdx = _adjacentVisibleEpisodeIndex(1);
       if (nextIdx != null) {
-        _stepEpisode(1);
+        _stepEpisode(1, automatic: true);
       } else if (_repeatMode == 'all' && _currentLine.episodes.isNotEmpty) {
         final order = _visibleOrderedEpisodeIndices();
         final firstVisible = order.isNotEmpty ? order.first : 0;
@@ -4669,6 +4745,14 @@ class _PlayerScreenState extends State<PlayerScreen>
 
   void _failPlayback([Object? error]) {
     if (!mounted) return;
+    // A prefetched signed URL may expire while the user pauses the episode.
+    // Retry through ordinary resolution once, without reusing its leases.
+    if (_windowsRetryPrepared && !_currentEpisodePlaybackConfirmed &&
+        !_userPausedPlayback) {
+      _windowsRetryPrepared = false;
+      unawaited(_openCurrentEpisode(resumeMs: _intendedStartPositionMs));
+      return;
+    }
     _startup.cancel();
     _midPlaybackStallTimer?.cancel();
     _midPlaybackStallEpochsMs.clear();
@@ -4841,6 +4925,7 @@ class _PlayerScreenState extends State<PlayerScreen>
     int? resumeMs,
     CmsEpisode? quality,
     CmsEpisode? preResolvedEpisode,
+    _WindowsNext? windowsNext,
     bool userSelectedQuality = false,
     bool bypassLocalProxy = false,
     bool forceLiveLocalProxy = false,
@@ -4849,6 +4934,10 @@ class _PlayerScreenState extends State<PlayerScreen>
     bool armPendingPipForThisSession = false,
     bool isAutoFallback = false,
   }) async {
+    _discardWindowsNext();
+    _windowsAwaitingState = false;
+    _windowsSwitchingEpisode = windowsNext?.queued != null;
+    _windowsRetryPrepared = windowsNext != null && !windowsNext.episode.isLocalFile;
     if (!isAutoFallback) {
       _iosAutoFallbackCountForOpen = 0;
     }
@@ -4920,8 +5009,10 @@ class _PlayerScreenState extends State<PlayerScreen>
     _liveSessionVideoOutputCount = 0;
     _liveVoConfigured = false;
     _liveStartSpecTriggered = false;
-    _videoWidth = 0;
-    _videoHeight = 0;
+    if (!_windowsSwitchingEpisode) {
+      _videoWidth = 0;
+      _videoHeight = 0;
+    }
     if (!bypassLocalProxy &&
         !forceLiveLocalProxy &&
         !useAlternateLiveUa &&
@@ -4948,8 +5039,15 @@ class _PlayerScreenState extends State<PlayerScreen>
     if (!keepsLease && _sourceAbort?.isCompleted == false) _sourceAbort!.complete();
     final sourceAbort = keepsLease && _sourceAbort != null
         ? _sourceAbort!
-        : (_sourceAbort = Completer<void>());
+        : (_sourceAbort = windowsNext?.abort ?? Completer<void>());
     final session = ++_playSession;
+    if (_windowsSwitchingEpisode) {
+      Future<void>.delayed(const Duration(milliseconds: 550), () {
+        if (mounted && _playSession == session && _windowsSwitchingEpisode) {
+          setState(() => _windowsSwitchingEpisode = false);
+        }
+      });
+    }
     if (armPendingPipForThisSession) {
       _armPendingAutoStartPip(session: session, mediaId: null);
     }
@@ -4981,7 +5079,7 @@ class _PlayerScreenState extends State<PlayerScreen>
           await _iosAvPlayerController?.stop();
           _usingAvPlayer = false;
         }
-        await _player.stop();
+        if (windowsNext?.queued == null) await _player.stop();
         await _cloudMedia.releaseUnless(qualityLease);
         await _localMedia.releaseUnless(null);
         await previousIsoLease?.close();
@@ -5067,8 +5165,10 @@ class _PlayerScreenState extends State<PlayerScreen>
     if (mounted) {
       setState(() {
         _loading = true;
-        _videoWidth = 0;
-        _videoHeight = 0;
+        if (!_windowsSwitchingEpisode) {
+          _videoWidth = 0;
+          _videoHeight = 0;
+        }
         _videoCodec = '';
         _audioCodec = '';
         _extraTrackSpecInfo = '';
@@ -5187,7 +5287,7 @@ class _PlayerScreenState extends State<PlayerScreen>
         // first connect, falling back to desktop Chrome UA on retry.
         headers['User-Agent'] = _isLiveStream
             ? 'okhttp/4.12.0'
-            : 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+            : _windowsVodAgent;
       }
       final parsedTargetUri = Uri.tryParse(safePlayUrl);
       _activeEpisodeUsedLocalProxy = false;
@@ -5218,7 +5318,10 @@ class _PlayerScreenState extends State<PlayerScreen>
       final isAlreadyLoopbackProxied = parsedTargetUri != null &&
           (parsedTargetUri.host == '127.0.0.1' ||
               parsedTargetUri.host == 'localhost');
-      if (pendingBlurayLease == null &&
+      if (windowsNext?.local != null) {
+        pendingLocalLease = windowsNext!.local;
+        _activeEpisodeUsedLocalProxy = true;
+      } else if (pendingBlurayLease == null &&
           (!bypassLocalProxy && !preferDirectLive || forceProxyForWindowsHttps) &&
           (pendingLease == null ||
               (forceProxyForWindowsHttps && !isAlreadyLoopbackProxied)) &&
@@ -5284,6 +5387,7 @@ class _PlayerScreenState extends State<PlayerScreen>
       await _changeMedia(session, () async {
         _cloudMedia.adopt(pendingLease);
         _localMedia.adopt(pendingLocalLease);
+        windowsNext?.adopted = true;
         _blurayIsoLease = pendingBlurayLease;
         _smbStreamProxy = pendingSmbProxy;
         _offlineHlsLease = pendingOfflineHlsLease;
@@ -5387,17 +5491,23 @@ class _PlayerScreenState extends State<PlayerScreen>
           if (platform is OhosPlatformPlayer) {
             _ohosExpectedFrameGeneration = platform.mediaGeneration + 1;
           }
-          await _player.open(
-            Media(
-              effectiveOpenUrl,
-              httpHeaders: _isNonHttpStreamUrl(effectiveOpenUrl)
-                  ? const <String, String>{}
-                  : effectiveOpenHeaders,
-              start: baseMedia.start,
-            ),
-            play: !_castController.isCasting &&
-                (!_usesOhosAvPlayer || _ohosBackgroundSession != session),
-          );
+          final advanced = windowsNext?.queued != null &&
+              await _advanceWindowsQueue(windowsNext!, effectiveOpenUrl);
+          if (!mounted || session != _playSession) return;
+          _windowsAwaitingState = advanced;
+          if (!advanced) {
+            await _player.open(
+              Media(
+                effectiveOpenUrl,
+                httpHeaders: _isNonHttpStreamUrl(effectiveOpenUrl)
+                    ? const <String, String>{}
+                    : effectiveOpenHeaders,
+                start: baseMedia.start,
+              ),
+              play: !_castController.isCasting &&
+                  (!_usesOhosAvPlayer || _ohosBackgroundSession != session),
+            );
+          }
           if (effectiveAudioUrl.isNotEmpty) {
             if (_usesOhosAvPlayer) {
               _showHud('此播放线路使用独立音频，请切换含内嵌音轨的线路');
@@ -5831,6 +5941,17 @@ class _PlayerScreenState extends State<PlayerScreen>
     if (mounted) setState(() {});
   }
 
+  void _toggleWindowsPip() {
+    if (_desktopWindow == null || !_isWindowsPlayerPlatform || _screenLocked) return;
+    _cancelTransientInteractions(GestureInterruptReason.pipEntered);
+    setState(() => _windowsMoreControls = false);
+    _desktopWindow!.togglePictureInPicture().then((_) {
+      if (!mounted) return;
+      _restorePlayerFocusIfCurrent();
+      _scheduleHide();
+    }).catchError(_windowError);
+  }
+
   void _windowError(Object error) {
     debugPrint('Player fullscreen failed: $error');
     if (mounted) _showHud('窗口切换失败，请重试');
@@ -6253,7 +6374,7 @@ class _PlayerScreenState extends State<PlayerScreen>
     _switchLiveChannel(channels[safeNext], lineIdx: 0);
   }
 
-  void _stepEpisode(int delta) {
+  void _stepEpisode(int delta, {bool automatic = false}) {
     final next = _adjacentVisibleEpisodeIndex(delta);
     if (next == null || next < 0 || next >= _currentLine.episodes.length) {
       return;
@@ -6262,8 +6383,16 @@ class _PlayerScreenState extends State<PlayerScreen>
     _saveProgress(immediate: true, syncImmediate: false);
     _failedLinesForEpisode.clear();
     _failedLiveEpisodes.clear();
+    final prepared = delta == 1 ? _takeWindowsNext(next) : null;
     setState(() => _episodeIndex = next);
-    _openCurrentEpisode(resumeMs: 0);
+    final opening = _openCurrentEpisode(
+      resumeMs: automatic && _windowsCanQueue ? null : 0,
+      preResolvedEpisode: prepared?.resolved,
+      windowsNext: prepared,
+    );
+    if (prepared != null) {
+      unawaited(opening.whenComplete(() => prepared.release(_cloudMedia)));
+    }
   }
 
   void _seekRelative(int seconds) {
@@ -6388,6 +6517,12 @@ class _PlayerScreenState extends State<PlayerScreen>
         if (_anime4kController.isAvailableForPlayer(_player) &&
             _anime4kController.preset != Anime4kPreset.off) {
           await _anime4kController.reapplyActivePreset(_player);
+          if (_anime4kController.preset == Anime4kPreset.off &&
+              _winQualityController.isAvailableForPlayer(_player)) {
+            await _winQualityController.syncHardwareDecoder(
+              _player, anime4kActive: false, playerKernel: kernel,
+            );
+          }
         }
       }
       await dyn.setProperty('vid', 'auto');
@@ -6620,6 +6755,7 @@ class _PlayerScreenState extends State<PlayerScreen>
 
   @override
   void dispose() {
+    _discardWindowsNext();
     _releaseRootTabSuppression?.call();
     _releaseRootTabSuppression = null;
     WindowsTrayService.hideToTrayRevision.removeListener(_onHideToTray);
@@ -7315,7 +7451,7 @@ class _PlayerScreenState extends State<PlayerScreen>
               _winQualityController.isAvailableForPlayer(_player)) {
             await _winQualityController.syncHardwareDecoder(
               _player,
-              anime4kActive: true,
+              anime4kActive: _anime4kController.preset != Anime4kPreset.off,
               playerKernel: _playerKernel,
             );
           }
@@ -7458,8 +7594,9 @@ class _PlayerScreenState extends State<PlayerScreen>
       final serverChanged = next.serverUrls != _danmuSettings.serverUrls ||
           next.appId != _danmuSettings.appId ||
           next.appSecret != _danmuSettings.appSecret ||
-          next.authorizedCredentialOrigins !=
-              _danmuSettings.authorizedCredentialOrigins;
+          !setEquals(next.authorizedCredentialOrigins,
+              _danmuSettings.authorizedCredentialOrigins);
+      if (!serverChanged) return;
       setState(() {
         _danmuSettings = next;
       });
@@ -7937,6 +8074,11 @@ class _PlayerScreenState extends State<PlayerScreen>
   void _manualBindDanmuCandidate(DanmuCandidate candidate) {
     final boundId = candidate.boundEpisodeId.trim();
     if (boundId.isEmpty) return;
+    if (widget.debugDanmuProvider == null &&
+        !_danmuSettings.normalizedOrigins.contains(candidate.sourceOrigin)) {
+      _showHud('弹幕源已变更，请重新搜索');
+      return;
+    }
     if (_danmuProvider == null || _danmuCache == null) {
       _rebuildDanmuPipeline();
     }
@@ -7944,12 +8086,19 @@ class _PlayerScreenState extends State<PlayerScreen>
     if (cache == null) return;
     _danmuMatchToken?.cancel();
     final gen = ++_danmuSessionGen;
-    _matchedDanmuCandidate = candidate;
-    _pendingDanmuCandidates = const <DanmuCandidate>[];
+    _danmuBoundForEpisode = false;
+    _matchedDanmuCandidate = null;
     unawaited(() async {
       try {
         await cache.bindSession(boundId);
         if (!mounted || gen != _danmuSessionGen) return;
+        if (cache.currentSession == null) {
+          _showHud('弹幕加载失败，请检查弹幕源后重试');
+          return;
+        }
+        _matchedDanmuCandidate = candidate;
+        _pendingDanmuCandidates = const <DanmuCandidate>[];
+        _rememberDanmuCandidate(candidate, boundId);
         _danmuBoundForEpisode = true;
         final tickMs = _position.inMilliseconds > 0
             ? _position.inMilliseconds
@@ -7960,6 +8109,9 @@ class _PlayerScreenState extends State<PlayerScreen>
         );
       } catch (_) {}
     }());
+  }
+
+  void _rememberDanmuCandidate(DanmuCandidate candidate, String boundId) {
     // Persist BOTH the per-episode manually chosen danmu binding (source +
     // boundEpisodeId) keyed by stable file/item identity AND the series-level
     // anime binding so saving, refreshing, or resuming keeps this exact choice.
@@ -7994,7 +8146,7 @@ class _PlayerScreenState extends State<PlayerScreen>
             ? candidate.sourceOrigin
             : existing.danmuOrigin,
         danmuTitleOverride: candidate.animeTitle.isNotEmpty
-            ? candidate.animeTitle
+            ? DandanplayProvider.workTitle(candidate.animeTitle)
             : existing.danmuTitleOverride,
         episodeCalibrations: nextCalibs,
       );
@@ -8099,6 +8251,7 @@ class _PlayerScreenState extends State<PlayerScreen>
               if (!mounted || gen != _danmuSessionGen || token.isCancelled) {
                 return;
               }
+              if (cache.currentSession == null) return;
               _matchedDanmuCandidate = manualCand;
               _pendingDanmuCandidates = const <DanmuCandidate>[];
               _danmuBoundForEpisode = true;
@@ -8157,6 +8310,7 @@ class _PlayerScreenState extends State<PlayerScreen>
         }
         await cache.bindSession(best.boundEpisodeId);
         if (!mounted || gen != _danmuSessionGen || token.isCancelled) return;
+        if (cache.currentSession == null) return;
         _matchedDanmuCandidate = best;
         _pendingDanmuCandidates = const <DanmuCandidate>[];
         _danmuBoundForEpisode = true;
@@ -8173,7 +8327,8 @@ class _PlayerScreenState extends State<PlayerScreen>
     final prev = _danmuSettings;
     final serverChanged = prev.serverUrls != next.serverUrls ||
         prev.appId != next.appId ||
-        prev.appSecret != next.appSecret;
+        prev.appSecret != next.appSecret ||
+        !setEquals(prev.authorizedCredentialOrigins, next.authorizedCredentialOrigins);
     setState(() {
       _danmuSettings = next;
     });
@@ -8184,19 +8339,24 @@ class _PlayerScreenState extends State<PlayerScreen>
     }
     if (serverChanged && widget.debugDanmuProvider == null) {
       _rebuildDanmuPipeline();
-    } else {
-      _danmuCache?.setTimeOffsetMs(next.timeOffsetMs);
-      _danmuCache?.setBlockFilter(next.buildBlockFilter());
     }
+    // The mounted layer updates the offset/filter only when they change.
+    // A style edit must not invalidate windows or restart an in-flight search.
+    if (!serverChanged && prev.enabled == next.enabled) return;
     if (next.effectiveEnabled && !_isLiveStream) {
       if (!_danmuBoundForEpisode || serverChanged) {
-        _bindDanmuForCurrentEpisode();
+        // A manual choice may enable the layer and bind in the same event.
+        final gen = _danmuSessionGen;
+        scheduleMicrotask(() {
+          if (mounted && gen == _danmuSessionGen) _bindDanmuForCurrentEpisode();
+        });
       } else {
         _danmuCache?.onPlaybackTick(_position.inMilliseconds, playing: _playing);
       }
     } else {
       _danmuMatchToken?.cancel();
       _danmuMatchToken = null;
+      _danmuSessionGen++;
       _danmuCache?.cancelPendingRequests();
     }
   }
@@ -8209,7 +8369,13 @@ class _PlayerScreenState extends State<PlayerScreen>
     }
     final next = _danmuSettings.copyWith(enabled: !_danmuSettings.enabled);
     _applyDanmuSettings(next, persist: true);
-    _showHud(next.enabled ? '弹幕已开启' : '弹幕已关闭');
+    if (next.enabled && next.normalizedOrigins.isEmpty &&
+        widget.debugDanmuProvider == null && isWindowsDesktopUi) {
+      _handleDanmuSettingsTap();
+      _showHud('请先添加弹幕服务地址');
+    } else {
+      _showHud(next.enabled ? '弹幕已开启' : '弹幕已关闭');
+    }
   }
 
   void _handleDanmuSettingsTap({Rect? anchorRect}) {
@@ -8236,7 +8402,7 @@ class _PlayerScreenState extends State<PlayerScreen>
             initialSettings: _danmuSettings,
             currentMatchSummary: matchSummary,
             episodeOffset: matchCtx?.episodeOffset ?? _activeDanmuEpisodeOffset,
-            initialSearchKeyword: matchCtx?.effectiveTitle ?? _activeVideo.title,
+            initialSearchKeyword: DandanplayProvider.workTitle(matchCtx?.effectiveTitle ?? _activeVideo.title),
             initialEpisodeNumber: matchCtx?.scrapedEpisodeNumber,
             onOpenAiMatch: (!_isLiveStream &&
                     _canUsePlayerAi &&
@@ -8274,9 +8440,10 @@ class _PlayerScreenState extends State<PlayerScreen>
       DanmuSettingsSheet.show(
         context,
         initialSettings: _danmuSettings,
+        initialCandidates: _pendingDanmuCandidates,
         currentMatchSummary: matchSummary,
         episodeOffset: matchCtx?.episodeOffset ?? _activeDanmuEpisodeOffset,
-        initialSearchKeyword: matchCtx?.effectiveTitle ?? _activeVideo.title,
+        initialSearchKeyword: DandanplayProvider.workTitle(matchCtx?.effectiveTitle ?? _activeVideo.title),
         initialEpisodeNumber: matchCtx?.scrapedEpisodeNumber,
         onOpenAiMatch: (!_isLiveStream &&
                 _canUsePlayerAi &&
@@ -8364,6 +8531,7 @@ class _PlayerScreenState extends State<PlayerScreen>
             footer: '基于开源 MIT 协议 bloc97/Anime4K v4.0.1，实时热切换不中断当前播放进度。',
             children: Anime4kPreset.values.map((preset) {
               final selected = _anime4kController.preset == preset;
+              final reason = _isWindowsPlayerPlatform ? WindowsGpuProfile.current.value?.lock(preset.index, _videoWidth, _videoHeight) : null;
               return AppleGroupedTile(
                 key: ValueKey('anime4k-preset-${preset.id}'),
                 icon: CupertinoIcons.wand_stars,
@@ -8371,15 +8539,15 @@ class _PlayerScreenState extends State<PlayerScreen>
                     ? AppleColors.systemBlue
                     : AppleColors.groupedTertiary,
                 title: preset.labelZh,
-                subtitle: preset.descriptionZh,
-                trailing: selected
+                subtitle: reason ?? preset.descriptionZh,
+                trailing: reason != null ? const Icon(CupertinoIcons.lock,size:17) : selected
                     ? const Icon(
                         CupertinoIcons.checkmark_alt,
                         color: AppleColors.systemBlue,
                         size: 18,
                       )
                     : null,
-                onTap: () {
+                onTap: reason != null ? null : () {
                   Navigator.of(ctx).pop();
                   unawaited(() async {
                     if (!mounted || session != _playSession) return;
@@ -8589,7 +8757,8 @@ class _PlayerScreenState extends State<PlayerScreen>
         : math.max(16.0, effectiveTopOverlaySafe + 16.0);
 
     final reduceMotion = MediaQuery.disableAnimationsOf(context);
-    final subtitleBottomPadding = _computeSubtitleBottomPadding(viewPadding);
+    final mini = _desktopWindow?.pictureInPicture == true;
+    final subtitleBottomPadding = mini ? 10.0 : _computeSubtitleBottomPadding(viewPadding);
     final subtitleAnimDuration =
         reduceMotion ? Duration.zero : const Duration(milliseconds: 200);
     final showFlutterTextSubtitles = !_isMacosPlayerPlatform ||
@@ -8906,7 +9075,7 @@ class _PlayerScreenState extends State<PlayerScreen>
               ),
             ),
           )
-        else if (_loading || _buffering)
+        else if ((_loading || _buffering) && !_windowsSwitchingEpisode)
           Positioned.fill(
             child: IgnorePointer(
               child: Center(
@@ -9454,6 +9623,11 @@ class _PlayerScreenState extends State<PlayerScreen>
           }
           final isCtrlOrCmd = HardwareKeyboard.instance.isControlPressed ||
               HardwareKeyboard.instance.isMetaPressed;
+          if (_isWindowsPlayerPlatform && !widget.embedded && isCtrlOrCmd &&
+              event.logicalKey == LogicalKeyboardKey.keyP) {
+            if (event is KeyDownEvent) _toggleWindowsPip();
+            return KeyEventResult.handled;
+          }
           if (isCtrlOrCmd && event.logicalKey == LogicalKeyboardKey.keyW) {
             unawaited(
               _saveProgress(immediate: true).whenComplete(() {
@@ -9599,7 +9773,21 @@ class _PlayerScreenState extends State<PlayerScreen>
           }
           return KeyEventResult.ignored;
         },
-        child: MouseRegion(
+        child: mini ? _WindowsPictureInPicture(
+          video: videoStack,
+          playing: _playing,
+          progress: _isLiveStream || effectiveDurMs <= 0 ? null :
+              (_position.inMilliseconds / effectiveDurMs).clamp(0.0, 1.0),
+          onDrag: () => _desktopWindow!.dragPictureInPicture().catchError(_windowError),
+          onRestore: _toggleWindowsPip,
+          onClose: () async {
+            await _desktopWindow!.togglePictureInPicture().catchError(_windowError);
+            if (mounted) _exitPlayer();
+          },
+          onPlay: _enginePlayOrPause,
+          onNext: !_isLiveStream && _adjacentVisibleEpisodeIndex(1) != null
+              ? () => _stepEpisode(1) : null,
+        ) : MouseRegion(
           cursor: _desktop &&
                   (_screenLocked ? !_lockButtonVisible : !_controlsVisible) &&
                   _playing
@@ -12516,10 +12704,10 @@ class _PlayerScreenState extends State<PlayerScreen>
                     overlayShape: const RoundSliderOverlayShape(
                       overlayRadius: 13.0,
                     ),
-                    activeTrackColor: const Color(0xFF4C9AFF),
+                    activeTrackColor: isWindowsDesktopUi ? const Color(0xFFE8C892) : const Color(0xFF4C9AFF),
                     inactiveTrackColor: const Color(0x42FFFFFF),
                     thumbColor: Colors.white,
-                    overlayColor: const Color(0x284C9AFF),
+                    overlayColor: isWindowsDesktopUi ? const Color(0x28E8C892) : const Color(0x284C9AFF),
                   ),
                   child: Slider(
                     focusNode: _desktop ? _desktopSliderFocusNode : null,
@@ -12675,6 +12863,13 @@ class _PlayerScreenState extends State<PlayerScreen>
           valueText: danmuEnabled ? '已开启' : '已关闭',
           active: danmuEnabled,
           onTap: () => _handleDanmuToggle(),
+        ),
+      if (!live && !OhosRuntime.isOhos)
+        DesktopMoreMenuRow(
+          icon: CupertinoIcons.slider_horizontal_3,
+          label: '弹幕设置与手动匹配',
+          valueText: '${_danmuSettings.speedMultiplier}×',
+          onTap: () => closeAndRun(_handleDanmuSettingsTap),
         ),
       if (!live && !visibility.showSubtitles)
         DesktopMoreMenuRow(
@@ -13079,6 +13274,8 @@ class _PlayerScreenState extends State<PlayerScreen>
         _scheduleHide();
       },
       onToggleExpand: _toggleOrientation,
+      onPictureInPicture: !widget.embedded && _isWindowsPlayerPlatform
+          ? _toggleWindowsPip : null,
       onBottomControlsHeightChanged: _handleDesktopBottomControlsHeightChanged,
     );
   }
@@ -13529,13 +13726,13 @@ class _PlayerScreenState extends State<PlayerScreen>
                   : const Color(0x28FFF7EB),
               width: 1.0,
             ),
-            boxShadow: const [
-              BoxShadow(
-                color: Color(0x66000000),
-                blurRadius: 18,
-                offset: Offset(0, 6),
-              ),
-            ],
+            gradient: LinearGradient(
+              begin: Alignment.topCenter,
+              end: Alignment.bottomCenter,
+              colors: hero
+                  ? const [Color(0xFFFFFDF9), Color(0xFFF0E9DE)]
+                  : const [Color(0xEC292521), Color(0xF0171513)],
+            ),
           ),
           alignment: Alignment.center,
           child: Icon(
@@ -14129,6 +14326,7 @@ class _PlayerScreenState extends State<PlayerScreen>
   void _toggleAutoNext() {
     final next = !_autoNext;
     setState(() => _autoNext = next);
+    if (!next) _discardWindowsNext(remove: true);
     widget.storage.setAutoNext(next);
     _showHud('自动连播：${next ? "已开启" : "已关闭"}');
   }
@@ -14137,6 +14335,7 @@ class _PlayerScreenState extends State<PlayerScreen>
     final next = _repeatMode == 'off'
         ? 'one'
         : (_repeatMode == 'one' ? 'all' : 'off');
+    if (next == 'one') _discardWindowsNext(remove: true);
     setState(() => _repeatMode = next);
     widget.storage.setRepeatMode(next);
     _showHud('循环模式：$_repeatLabel');
@@ -15190,11 +15389,15 @@ class _PlayerScreenState extends State<PlayerScreen>
     final alreadyTarget =
         _windowsEngine == next &&
         _videoKernel.isMdk == (next == WindowsPlaybackEngine.mdk);
-    if (alreadyTarget) return;
+    if (alreadyTarget) {
+      if (persist) await widget.storage.setWindowsPlaybackEngine(next.id);
+      return;
+    }
     _switchingWindowsEngine = true;
     _userNavigationGen++;
     final keepPos = resumeMsOverride ?? _resolveFallbackResumePositionMs();
     final keepVolume = _engineVolume100;
+    _discardWindowsNext();
     final session = ++_playSession;
     final activePlatform = _player.platform;
     if (activePlatform is MdkPlatformPlayer) {

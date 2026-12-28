@@ -108,6 +108,7 @@ public final class Cms {
     public static final class Parse {
         public String name = "", url = "";
         public int type;
+        public final List<String> flags = new ArrayList<>();
         public final Map<String, String> headers = new LinkedHashMap<>();
     }
 
@@ -149,6 +150,7 @@ public final class Cms {
     public static final class Config {
         public final List<Site> sites = new ArrayList<>();
         public final List<Parse> parses = new ArrayList<>();
+        public final List<String> flags = new ArrayList<>();
         public final List<SniffRule> rules = new ArrayList<>();
         public final List<String> ads = new ArrayList<>();
         public final List<String> danmakuUrls = new ArrayList<>();
@@ -214,7 +216,8 @@ public final class Cms {
                 try {
                     java.security.MessageDigest md =
                             java.security.MessageDigest.getInstance("SHA-256");
-                    byte[] dig = md.digest(trimmed.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                    byte[] dig =
+                            md.digest(trimmed.getBytes(java.nio.charset.StandardCharsets.UTF_8));
                     StringBuilder sb = new StringBuilder(72);
                     sb.append("sha256:");
                     for (byte b : dig) {
@@ -281,7 +284,12 @@ public final class Cms {
                             || lowerName.contains("木偶")
                             || lowerName.contains("网盘")
                             || lowerName.contains("云盘")
-                            || lowerName.contains("夸克");
+                            || lowerName.contains("夸克")
+                            || lowerName.contains("夸父")
+                            || lowerName.contains("优汐")
+                            || lowerName.contains("阿狸")
+                            || lowerName.contains("嘟嘟")
+                            || lowerName.contains("光鸭");
             if (lowerName.contains("秒播")
                     || (lowerApi.startsWith("csp_wex") && !explicitNetdisk)
                     || lowerApi.contains("ikanbot")
@@ -317,8 +325,13 @@ public final class Cms {
                     || lowerName.contains("盘搜")
                     || lowerName.contains("搜盘")
                     || lowerName.contains("夸克")
+                    || lowerName.contains("夸父")
+                    || lowerName.contains("优汐")
                     || lowerName.contains("阿里")
+                    || lowerName.contains("阿狸")
                     || lowerName.contains("百度")
+                    || lowerName.contains("嘟嘟")
+                    || lowerName.contains("光鸭")
                     || lowerName.contains("迅雷")
                     || lowerName.contains("天翼")
                     || lowerName.contains("移动云")
@@ -469,8 +482,10 @@ public final class Cms {
 
     public static final class Line {
         public String name;
+
         /** Optional playback-engine override when a share line was expanded via {@code push_agent}. */
         public Cms.Site playbackSite;
+
         public final List<Episode> episodes = new ArrayList<>();
     }
 
@@ -1183,12 +1198,27 @@ public final class Cms {
     }
 
     public static Config parseConfig(String text, String origin) throws Exception {
-        return parseConfig(text, origin, null);
+        return parseConfig(text, origin, null, null);
+    }
+
+    public static Config parseFreshConfig(String text, String origin) throws Exception {
+        return parseConfig(text, origin, null, Cms::fetchFreshImport);
+    }
+
+    static Config parseConfigWithFetcher(
+            String text, String origin, Warehouse.Reader warehouseReader) throws Exception {
+        return parseConfig(text, origin, null, warehouseReader);
     }
 
     // A merge consumes both the typed config and its decoded source object. Return that same
     // object for this one call without retaining multi-megabyte arbitrary fields in Cms.Config.
     static Config parseConfig(String text, String origin, JSONObject[] sourceObject)
+            throws Exception {
+        return parseConfig(text, origin, sourceObject, null);
+    }
+
+    static Config parseConfig(
+            String text, String origin, JSONObject[] sourceObject, Warehouse.Reader warehouseReader)
             throws Exception {
         if (configExceedsLimit(text)) {
             throw new IOException("配置超过 16 MB 限制");
@@ -1320,14 +1350,16 @@ public final class Cms {
             sites = new JSONArray().put(root);
         }
         if (Warehouse.isCatalog(root)) {
+            final Warehouse.Reader wf =
+                    warehouseReader != null ? warehouseReader : Cms::fetchImport;
             String resolved =
                     Warehouse.resolve(
                             text,
                             origin,
-                            Cms::fetchImport,
+                            wf,
                             raw -> new JSONObject(withoutComments(raw)),
-                            (raw, base) -> parseConfig(raw, base));
-            return parseConfig(resolved, origin, sourceObject);
+                            (raw, base) -> parseConfig(raw, base, null, wf));
+            return parseConfig(resolved, origin, sourceObject, wf);
         }
         if ((sites == null || sites.length() == 0)
                 && root.optJSONArray("lives") != null
@@ -1396,14 +1428,19 @@ public final class Cms {
                 p.headers.put("User-Agent", USER_AGENT);
                 copySafeHeaders(p.headers, pj.opt("header"));
                 copySafeHeaders(p.headers, pj.opt("headers"));
+                appendStringList(p.flags, pj.opt("flag"));
+                appendStringList(p.flags, pj.opt("flags"));
                 JSONObject pExt = pj.optJSONObject("ext");
                 if (pExt != null) {
                     copySafeHeaders(p.headers, pExt.opt("header"));
                     copySafeHeaders(p.headers, pExt.opt("headers"));
+                    appendStringList(p.flags, pExt.opt("flag"));
+                    appendStringList(p.flags, pExt.opt("flags"));
                 }
                 out.parses.add(p);
             }
         }
+        appendStringList(out.flags, root.opt("flags"));
         JSONArray rulesArr = root.optJSONArray("rules");
         if (rulesArr != null) {
             for (int i = 0; i < Math.min(200, rulesArr.length()); i++) {
@@ -2180,11 +2217,7 @@ public final class Cms {
             Class<?> cls = Class.forName("com.pilipala.marcomovie.TvDualStackHttp");
             java.lang.reflect.Method m =
                     cls.getDeclaredMethod(
-                            "openConnection",
-                            URL.class,
-                            List.class,
-                            boolean.class,
-                            boolean.class);
+                            "openConnection", URL.class, List.class, boolean.class, boolean.class);
             m.setAccessible(true);
             return m;
         } catch (Throwable ignored) {
@@ -2277,8 +2310,7 @@ public final class Cms {
 
     static String sanitizeEndpointForLog(URL url) {
         if (url == null) return "<unknown>";
-        String scheme =
-                url.getProtocol() == null ? "" : url.getProtocol().toLowerCase(Locale.ROOT);
+        String scheme = url.getProtocol() == null ? "" : url.getProtocol().toLowerCase(Locale.ROOT);
         String host = url.getHost() == null ? "" : url.getHost().toLowerCase(Locale.ROOT);
         if (scheme.isEmpty() || host.isEmpty()) return "<unknown>";
         int port = url.getPort();
@@ -2426,7 +2458,8 @@ public final class Cms {
                 java.security.cert.X509Certificate isrgCert =
                         (java.security.cert.X509Certificate)
                                 cf.generateCertificate(
-                                        new ByteArrayInputStream(ISRG_ROOT_X1_PEM.getBytes("UTF-8")));
+                                        new ByteArrayInputStream(
+                                                ISRG_ROOT_X1_PEM.getBytes("UTF-8")));
                 java.security.KeyStore ks =
                         java.security.KeyStore.getInstance(java.security.KeyStore.getDefaultType());
                 ks.load(null, null);
@@ -2610,9 +2643,26 @@ public final class Cms {
     }
 
     public static String fetchImport(String address) throws Exception {
+        return fetchImportInternal(address, false);
+    }
+
+    /**
+     * Fetches a subscription or warehouse manifest bypassing HTTP response caches and instructing
+     * upstream CDNs / proxies to revalidate.
+     */
+    public static String fetchFreshImport(String address) throws Exception {
+        return fetchImportInternal(address, true);
+    }
+
+    private static String fetchImportInternal(String address, boolean bypassCache)
+            throws Exception {
         if (!isHttp(address)) throw new IOException("只支持 HTTP(S) 地址");
         URL initialUrl = new URL(normalizeHttp(address));
         Map<String, String> headers = new LinkedHashMap<>();
+        if (bypassCache) {
+            headers.put("Cache-Control", "no-cache, no-store, max-age=0");
+            headers.put("Pragma", "no-cache");
+        }
         if (initialUrl.getUserInfo() != null) {
             String credentials =
                     URLDecoder.decode(initialUrl.getUserInfo().replace("+", "%2B"), "UTF-8");
@@ -3012,6 +3062,11 @@ public final class Cms {
             c.setRequestProperty("User-Agent", effectiveUa != null ? effectiveUa : USER_AGENT);
             for (Map.Entry<String, String> e : forwarded.entrySet()) {
                 c.setRequestProperty(e.getKey(), e.getValue());
+                if ("Cache-Control".equalsIgnoreCase(e.getKey())
+                        && e.getValue() != null
+                        && e.getValue().toLowerCase(Locale.ROOT).contains("no-cache")) {
+                    c.setUseCaches(false);
+                }
             }
             if (forceUaOverride && effectiveUa != null) {
                 c.setRequestProperty("User-Agent", effectiveUa);
@@ -3302,9 +3357,7 @@ public final class Cms {
                             }));
         }
         long dohBudgetMs =
-                RequestScope.isSearchFastFail()
-                        ? RequestScope.boundedTimeoutMs(1800, 600)
-                        : 4000L;
+                RequestScope.isSearchFastFail() ? RequestScope.boundedTimeoutMs(1800, 600) : 4000L;
         long deadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(dohBudgetMs);
         IndexedDohQueryResult[] collected = new IndexedDohQueryResult[endpoints.length];
         boolean[] finished = new boolean[endpoints.length];
@@ -4079,7 +4132,9 @@ public final class Cms {
                 Object rawId = embyOrderArr.opt(i);
                 if (rawId instanceof String) {
                     String idVal = ((String) rawId).trim();
-                    if (!idVal.isEmpty() && !"null".equalsIgnoreCase(idVal) && seenOrder.add(idVal)) {
+                    if (!idVal.isEmpty()
+                            && !"null".equalsIgnoreCase(idVal)
+                            && seenOrder.add(idVal)) {
                         v.embyItemOrder.add(idVal);
                     }
                 }

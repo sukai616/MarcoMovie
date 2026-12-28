@@ -1141,7 +1141,6 @@ public final class ConfigCenterViewController: UIViewController, UIDocumentPicke
 
     private let store: AppStateStore
     private let initialDriveFilter: NetdiskProvider?
-    private let focusSourceConfigCenters: Bool
     private var activeTab: MarcoWalletHubTab
 
     /// Keep the iPad settings sidebar aligned when the card category changes in place.
@@ -1247,7 +1246,6 @@ public final class ConfigCenterViewController: UIViewController, UIDocumentPicke
     private var immediateQrPollTask: Task<Void, Never>?
     private var isImmediateQrPollInFlight = false
     private var didScrollToInitialDrive = false
-    private var didFocusSourceCenters = false
 
     private let autoOpenBrowserOnLogin: Bool
     private var didAutoOpenBrowserAfterLogin = false
@@ -1271,14 +1269,12 @@ public final class ConfigCenterViewController: UIViewController, UIDocumentPicke
         store: AppStateStore = .shared,
         initialDriveFilter: NetdiskProvider? = nil,
         autoOpenBrowserOnLogin: Bool = false,
-        focusSourceConfigCenters: Bool = false,
         initialTab: MarcoWalletHubTab = .netdisk
     ) {
         self.store = store
         self.initialDriveFilter = initialDriveFilter
         self.autoOpenBrowserOnLogin = autoOpenBrowserOnLogin
-        self.focusSourceConfigCenters = focusSourceConfigCenters
-        self.activeTab = (initialDriveFilter != nil || focusSourceConfigCenters) ? .netdisk : initialTab
+        self.activeTab = initialDriveFilter != nil ? .netdisk : initialTab
         super.init(nibName: nil, bundle: nil)
         if let initial = initialDriveFilter {
             expandedProviders.insert(initial)
@@ -1303,14 +1299,12 @@ public final class ConfigCenterViewController: UIViewController, UIDocumentPicke
         store: AppStateStore = .shared,
         initialDriveFilter: NetdiskProvider? = nil,
         autoOpenBrowserOnLogin: Bool = false,
-        focusSourceConfigCenters: Bool = false,
         initialTab: MarcoWalletHubTab = .netdisk
     ) {
         let vc = ConfigCenterViewController(
             store: store,
             initialDriveFilter: initialDriveFilter,
             autoOpenBrowserOnLogin: autoOpenBrowserOnLogin,
-            focusSourceConfigCenters: focusSourceConfigCenters,
             initialTab: initialTab
         )
         vc.presentsModalCloseButton = true
@@ -1467,10 +1461,6 @@ public final class ConfigCenterViewController: UIViewController, UIDocumentPicke
             didScrollToInitialDrive = true
             selectTab(.netdisk, animated: false)
             presentDriveActionPopup(for: target)
-        } else if focusSourceConfigCenters, !didFocusSourceCenters {
-            didFocusSourceCenters = true
-            selectTab(.netdisk, animated: false)
-            walletDeck.resetScrollToTop(animated: true)
         }
     }
 
@@ -1600,11 +1590,12 @@ public final class ConfigCenterViewController: UIViewController, UIDocumentPicke
         moreManageNavButton.showsMenuAsPrimaryAction = true
     }
 
-    /// Build the individual source choices only if the user opens this submenu.
-    /// Reuse the existing detail card so edits follow the same path as a direct tap.
+    /// Build the individual source choices only if the user opens this submenu,
+    /// invoking the target action (such as opening the overwrite editor directly).
     private func sourcePickerMenu(
-        title: String, symbol: String,
-        choices: @escaping (ConfigCenterViewController) -> [(name: String, id: String)]
+        title: String,
+        symbol: String,
+        choices: @escaping (ConfigCenterViewController) -> [(name: String, handler: () -> Void)]
     ) -> UIMenu {
         let deferred = UIDeferredMenuElement { [weak self] completion in
             guard let self = self else {
@@ -1612,8 +1603,8 @@ public final class ConfigCenterViewController: UIViewController, UIDocumentPicke
                 return
             }
             let actions = choices(self).enumerated().map { index, entry in
-                UIAction(title: entry.name.isEmpty ? "未命名源 \(index + 1)" : entry.name) { [weak self] _ in
-                    _ = self?.walletDeck.liftCard(withId: entry.id, animated: true)
+                UIAction(title: entry.name.isEmpty ? "未命名源 \(index + 1)" : entry.name) { _ in
+                    entry.handler()
                 }
             }
             completion(actions)
@@ -1756,28 +1747,40 @@ public final class ConfigCenterViewController: UIViewController, UIDocumentPicke
         switch activeTab {
         case .subscriptions:
             if !subscriptions.isEmpty {
-                sections.append(sourcePickerMenu(title: "编辑订阅源", symbol: "pencil") { controller in
-                    var counts: [String: Int] = [:]
-                    for s in controller.subscriptions {
-                        let clean = s.id.trimmingCharacters(in: .whitespacesAndNewlines)
-                        if !clean.isEmpty { counts[clean, default: 0] += 1 }
-                    }
-                    return controller.subscriptions.enumerated().map { idx, s in
+                sections.append(sourcePickerMenu(title: "编辑订阅源", symbol: "square.and.pencil") { controller in
+                    controller.subscriptions.map { s in
                         let title = s.name.isEmpty ? "未命名订阅" : s.name
-                        return (title, Self.subscriptionCardID(s, at: idx, idOccurrences: counts))
+                        return (title, { [weak controller] in
+                            controller?.presentSubscriptionOverwriteEditor(for: s)
+                        })
                     }
                 })
             }
         case .live:
             if !standaloneLives.isEmpty {
-                sections.append(sourcePickerMenu(title: "编辑独立直播源", symbol: "pencil") { controller in
-                    controller.standaloneLives.map { ($0.name, "live_standalone_\($0.id)") }
+                sections.append(sourcePickerMenu(title: "编辑独立直播源", symbol: "square.and.pencil") { controller in
+                    controller.standaloneLives.map { live in
+                        let title = live.name.isEmpty ? "独立直播源" : live.name
+                        return (title, { [weak controller] in
+                            controller?.promptStandaloneLiveEditor(existing: live)
+                        })
+                    }
                 })
             }
             if !bundledLives.isEmpty {
-                sections.append(sourcePickerMenu(title: "查看订阅内置直播源", symbol: "tv") { controller in
-                    controller.bundledLives.enumerated().map { index, source in
-                        (source.name, Self.bundledCardID(source, at: index))
+                sections.append(sourcePickerMenu(title: "编辑订阅内置直播源", symbol: "square.and.pencil") { controller in
+                    let ownersById = Dictionary(grouping: controller.subscriptions, by: \.id).compactMapValues { entries -> SubscriptionEntry? in
+                        guard entries.count == 1, let entry = entries.first,
+                              !entry.id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+                        return entry
+                    }
+                    return controller.bundledLives.map { source in
+                        let origin = source.origin.isEmpty || Self.isEmbeddedPlaylist(source.origin) ? "订阅内置" : source.origin
+                        let ownerName = ownersById[source.subscriptionId]?.name ?? origin
+                        let title = source.name.isEmpty ? "订阅直播源" : source.name
+                        return (title, { [weak controller] in
+                            controller?.presentBundledLiveOverwriteEditor(for: source, ownerName: ownerName)
+                        })
                     }
                 })
             }
@@ -2014,9 +2017,13 @@ public final class ConfigCenterViewController: UIViewController, UIDocumentPicke
     // the entire URL, which can itself be a multi-megabyte base64 playlist.
     private static func bundledCardID(_ live: LiveSource, at index: Int) -> String {
         var identity = Hasher()
-        identity.combine(live.subscriptionId)
-        identity.combine(live.name)
-        identity.combine(live.url)
+        if !live.overrideIdentityKey.isEmpty {
+            identity.combine(live.overrideIdentityKey)
+        } else {
+            identity.combine(live.subscriptionId)
+            identity.combine(live.name)
+            identity.combine(live.url)
+        }
         return "live_bundled_\(index)_\(identity.finalize())"
     }
 
@@ -2223,20 +2230,9 @@ public final class ConfigCenterViewController: UIViewController, UIDocumentPicke
     private func deduplicatedAndOrderedSourceCenters(_ raw: [SourceConfigCenterStatus]) -> [SourceConfigCenterStatus] {
         guard raw.count > 1 else { return raw }
         let activeSubId = resolvedActiveSubscriptionId(in: subscriptions)
-        var deduped: [SourceConfigCenterStatus] = []
-        var seenSignatures: [String: Int] = [:]
-        for status in raw {
-            let apiNorm = status.site.api.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            let nameNorm = status.site.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            let sig = (!apiNorm.isEmpty || !nameNorm.isEmpty) ? "\(apiNorm)|\(nameNorm)" : status.site.key
-            if let existIdx = seenSignatures[sig] {
-                if let activeSubId, status.site.subscriptionId == activeSubId, deduped[existIdx].site.subscriptionId != activeSubId {
-                    deduped[existIdx] = status
-                }
-            } else {
-                seenSignatures[sig] = deduped.count
-                deduped.append(status)
-            }
+        var seen = Set<[String]>()
+        var deduped = raw.filter {
+            seen.insert([$0.site.subscriptionId, $0.site.key, String($0.site.isEffectivelyPrivate)]).inserted
         }
         if let activeSubId,
            let activeIdx = deduped.firstIndex(where: { $0.site.subscriptionId == activeSubId }),
@@ -2373,6 +2369,18 @@ public final class ConfigCenterViewController: UIViewController, UIDocumentPicke
                     }
                 )
             }
+            quickActions.append(
+                MarcoWalletQuickActionSpec(
+                    title: "编辑",
+                    symbolName: "square.and.pencil",
+                    tint: MarcoColors.accentTint,
+                    accessibilityIdentifier: "marco.settings.sources.sub_floating.edit"
+                ) { [weak self] in
+                    guard let self = self else { return }
+                    self.walletDeck.putBackLiftedCard(animated: false)
+                    self.presentSubscriptionOverwriteEditor(for: sub)
+                }
+            )
             if hasRemoteUrl {
                 quickActions.append(
                     MarcoWalletQuickActionSpec(
@@ -2384,26 +2392,6 @@ public final class ConfigCenterViewController: UIViewController, UIDocumentPicke
                     }
                 )
             }
-            quickActions.append(
-                MarcoWalletQuickActionSpec(
-                    title: "改备注",
-                    symbolName: "pencil",
-                    tint: MarcoColors.primaryText,
-                    accessibilityIdentifier: "marco.settings.sources.sub_floating.edit_remark"
-                ) { [weak self] in
-                    self?.promptRenameSubscription(sub)
-                }
-            )
-            quickActions.append(
-                MarcoWalletQuickActionSpec(
-                    title: "改分组",
-                    symbolName: "folder.fill",
-                    tint: MarcoColors.primaryText,
-                    accessibilityIdentifier: "marco.settings.sources.sub_floating.edit_group"
-                ) { [weak self] in
-                    self?.promptEditSubscriptionGroup(sub)
-                }
-            )
             if let center = detectedCenter {
                 quickActions.append(
                     MarcoWalletQuickActionSpec(
@@ -2430,7 +2418,20 @@ public final class ConfigCenterViewController: UIViewController, UIDocumentPicke
                         self?.openMultiDepotPicker(for: sub)
                     }
                 )
-            } else if hasRemoteUrl && quickActions.count < 4 {
+            }
+            if quickActions.count < 4 {
+                quickActions.append(
+                    MarcoWalletQuickActionSpec(
+                        title: "改分组",
+                        symbolName: "folder.fill",
+                        tint: MarcoColors.primaryText,
+                        accessibilityIdentifier: "marco.settings.sources.sub_floating.edit_group"
+                    ) { [weak self] in
+                        self?.promptEditSubscriptionGroup(sub)
+                    }
+                )
+            }
+            if hasRemoteUrl && quickActions.count < 4 {
                 quickActions.append(
                     MarcoWalletQuickActionSpec(
                         title: "复制",
@@ -2500,7 +2501,12 @@ public final class ConfigCenterViewController: UIViewController, UIDocumentPicke
                     self.refreshAllUI(refreshSourceCenters: false, animatedDeck: false)
                     self.showSyncReceiptBanner("直播源「\(next.name)」已\(next.enabled ? "启用" : "停用")")
                 },
-                MarcoWalletQuickActionSpec(title: "编辑", symbolName: "pencil", tint: MarcoColors.accentTint) { [weak self] in
+                MarcoWalletQuickActionSpec(
+                    title: "编辑",
+                    symbolName: "square.and.pencil",
+                    tint: MarcoColors.accentTint,
+                    accessibilityIdentifier: "marco.settings.sources.live_floating.edit_standalone"
+                ) { [weak self] in
                     guard let self = self else { return }
                     self.walletDeck.putBackLiftedCard(animated: false)
                     self.promptStandaloneLiveEditor(existing: live)
@@ -2555,6 +2561,7 @@ public final class ConfigCenterViewController: UIViewController, UIDocumentPicke
         for (idx, live) in bundledLives.enumerated() {
             let pattern = patterns[specs.count % patterns.count]
             let isEnabled = store.storage.isBundledLiveSourceEnabled(live, isPrivate: isPrivate)
+            let hasOverride = store.storage.bundledLiveOverride(for: live, isPrivate: live.isEffectivelyPrivate) != nil
 
             let ownerSub = owners[live.subscriptionId]
             let origin = live.origin.isEmpty || Self.isEmbeddedPlaylist(live.origin) ? "订阅内置" : live.origin
@@ -2581,10 +2588,20 @@ public final class ConfigCenterViewController: UIViewController, UIDocumentPicke
                     let displayTitle = live.name.isEmpty ? "订阅直播源" : live.name
                     self.showSyncReceiptBanner("直播源「\(displayTitle)」已\(nextEnabled ? "启用" : "停用")")
                 },
+                MarcoWalletQuickActionSpec(
+                    title: "编辑",
+                    symbolName: "square.and.pencil",
+                    tint: MarcoColors.accentTint,
+                    accessibilityIdentifier: "marco.settings.sources.live_floating.edit_bundled"
+                ) { [weak self] in
+                    guard let self = self else { return }
+                    self.walletDeck.putBackLiftedCard(animated: false)
+                    self.presentBundledLiveOverwriteEditor(for: live, ownerName: ownerName)
+                },
             ]
             if !live.url.isEmpty && !Self.isEmbeddedPlaylist(live.url) {
                 quickActions.append(
-                    MarcoWalletQuickActionSpec(title: "复制地址", symbolName: "doc.on.doc", tint: MarcoColors.accentTint) { [weak self] in
+                    MarcoWalletQuickActionSpec(title: "复制地址", symbolName: "doc.on.doc", tint: MarcoColors.primaryText) { [weak self] in
                         UIPasteboard.general.string = live.url
                         MarcoHaptics.success()
                         self?.showSyncReceiptBanner("已复制直播源地址")
@@ -2605,7 +2622,7 @@ public final class ConfigCenterViewController: UIViewController, UIDocumentPicke
                 MarcoWalletCardSpec(
                     id: Self.bundledCardID(live, at: idx),
                     title: live.name.isEmpty ? "订阅直播源" : live.name,
-                    tag: "订阅内置",
+                    tag: hasOverride ? "订阅内置 · 已编辑" : "订阅内置",
                     subtitle: subtitle,
                     statusText: statusText,
                     monogramText: "IPTV",
@@ -2673,9 +2690,9 @@ public final class ConfigCenterViewController: UIViewController, UIDocumentPicke
                     self?.syncAllNetdiskCredentialsTapped()
                 },
                 MarcoWalletQuickActionSpec(
-                    title: "改备注",
-                    symbolName: "pencil",
-                    tint: MarcoColors.primaryText,
+                    title: "编辑",
+                    symbolName: "square.and.pencil",
+                    tint: MarcoColors.accentTint,
                     accessibilityIdentifier: "marco.config_center.floating.edit_remark.\(status.site.key)"
                 ) { [weak self] in
                     self?.promptEditSourceCenterRemark(for: status)
@@ -2684,7 +2701,7 @@ public final class ConfigCenterViewController: UIViewController, UIDocumentPicke
 
             specs.append(
                 MarcoWalletCardSpec(
-                    id: "source_center_\(status.site.key)",
+                    id: "source_center_\(status.site.subscriptionId)_\(status.site.key)",
                     title: status.site.name.isEmpty ? status.kind.displayTitle : status.site.name,
                     tag: "源配置中心 · \(status.kind.badgeTitle)",
                     subtitle: bodySubtitle,
@@ -3031,6 +3048,20 @@ public final class ConfigCenterViewController: UIViewController, UIDocumentPicke
             root.addArrangedSubview(setActiveBtn)
         }
 
+        let editSubBtn = makeDetailActionButton(
+            title: "编辑订阅源（修改地址 / 内容并覆盖保存）",
+            symbol: "square.and.pencil",
+            primary: isActive && currentSub.depots.isEmpty && detectedCenter == nil
+        )
+        editSubBtn.accessibilityIdentifier = "marco.settings.sources.sub_detail.edit"
+        editSubBtn.addAction(UIAction { [weak self] _ in
+            guard let self = self else { return }
+            MarcoHaptics.selection()
+            self.walletDeck.putBackLiftedCard(animated: false)
+            self.presentSubscriptionOverwriteEditor(for: currentSub)
+        }, for: .touchUpInside)
+        root.addArrangedSubview(editSubBtn)
+
         // 2. Multi-depot switch button (when multi-depot)
         if !currentSub.depots.isEmpty {
             let depotBtn = makeDetailActionButton(
@@ -3119,7 +3150,30 @@ public final class ConfigCenterViewController: UIViewController, UIDocumentPicke
         if !currentLive.logoTemplate.isEmpty {
             rows.append(makeKeyValueRow(label: "台标模板", value: currentLive.logoTemplate, monospaced: true))
         }
+        if !currentLive.userAgent.isEmpty {
+            rows.append(makeKeyValueRow(label: "User-Agent", value: currentLive.userAgent, monospaced: true))
+        }
         root.addArrangedSubview(makeGroupedDetailCard(title: "直播源信息", arrangedSubviews: rows))
+
+        let editBtn = makeDetailActionButton(
+            title: "编辑此直播源（修改并覆盖保存）",
+            symbol: "square.and.pencil",
+            primary: true
+        )
+        editBtn.accessibilityIdentifier = "marco.settings.sources.standalone_live.edit"
+        editBtn.addAction(UIAction { [weak self] _ in
+            guard let self = self else { return }
+            MarcoHaptics.selection()
+            self.walletDeck.putBackLiftedCard(animated: false)
+            self.promptStandaloneLiveEditor(existing: currentLive)
+        }, for: .touchUpInside)
+        root.addArrangedSubview(editBtn)
+
+        let deleteBtn = makeDetailActionButton(title: "删除此直播源", symbol: "trash", destructive: true)
+        deleteBtn.addAction(UIAction { [weak self] _ in
+            self?.confirmDeleteStandaloneLive(currentLive)
+        }, for: .touchUpInside)
+        root.addArrangedSubview(deleteBtn)
 
         return root
     }
@@ -3134,6 +3188,7 @@ public final class ConfigCenterViewController: UIViewController, UIDocumentPicke
         root.spacing = 14
         root.alignment = .fill
         let isPrivate = store.isPrivacySpaceUnlocked
+        let hasOverride = store.storage.bundledLiveOverride(for: live, isPrivate: live.isEffectivelyPrivate) != nil
 
         let toggleRow = UIStackView()
         toggleRow.axis = .horizontal
@@ -3156,26 +3211,56 @@ public final class ConfigCenterViewController: UIViewController, UIDocumentPicke
         toggleRow.addArrangedSubview(toggleLbl)
         toggleRow.addArrangedSubview(sw)
 
-        let rows: [UIView] = [
+        let liveAddressSummary: String = {
+            if !live.inlineContent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && live.url.isEmpty {
+                return "自定义内联频道列表（约 \(max(1, live.inlineContent.utf8.count / 1024)) KB）"
+            }
+            if live.url.isEmpty || Self.isEmbeddedPlaylist(live.url) {
+                return "订阅内嵌直播源"
+            }
+            return live.url
+        }()
+
+        var rows: [UIView] = [
             toggleRow,
             makeKeyValueRow(label: "所属订阅源", value: ownerName),
-            makeKeyValueRow(
-                label: "直播源地址",
-                value: live.url.isEmpty || Self.isEmbeddedPlaylist(live.url) ? "订阅内嵌直播源" : live.url,
-                monospaced: true
-            ),
-            makeKeyValueRow(
-                label: "独立启停说明",
-                value: "可在此单独开启或停用该订阅内置直播源，无需关闭整条影视订阅源。"
-            ),
+            makeKeyValueRow(label: "直播源地址", value: liveAddressSummary, monospaced: true),
         ]
+        if hasOverride {
+            rows.append(
+                makeKeyValueRow(
+                    label: "自定义覆盖状态",
+                    value: "已编辑覆盖保存（可在编辑器中随时恢复订阅源默认直播配置）"
+                )
+            )
+        }
+        rows.append(
+            makeKeyValueRow(
+                label: "独立启停与编辑",
+                value: "可单独启停或编辑覆盖此直播源的名称、地址、频道列表与台标，无需关闭整条影视订阅源。"
+            )
+        )
         root.addArrangedSubview(makeGroupedDetailCard(title: "订阅内置直播源", arrangedSubviews: rows))
+
+        let editBtn = makeDetailActionButton(
+            title: "编辑此直播源（修改并覆盖保存）",
+            symbol: "square.and.pencil",
+            primary: true
+        )
+        editBtn.accessibilityIdentifier = "marco.settings.sources.bundled_live.edit"
+        editBtn.addAction(UIAction { [weak self] _ in
+            guard let self = self else { return }
+            MarcoHaptics.selection()
+            self.walletDeck.putBackLiftedCard(animated: false)
+            self.presentBundledLiveOverwriteEditor(for: live, ownerName: ownerName)
+        }, for: .touchUpInside)
+        root.addArrangedSubview(editBtn)
 
         if let sub = ownerSub {
             let jumpBtn = makeDetailActionButton(
                 title: "前往所属订阅「\(sub.name)」",
                 symbol: "rectangle.stack.fill",
-                primary: true
+                primary: false
             )
             jumpBtn.addAction(UIAction { [weak self] _ in
                 guard let self = self else { return }
@@ -3282,6 +3367,36 @@ public final class ConfigCenterViewController: UIViewController, UIDocumentPicke
             SourceConfigCenterDetailViewController.presentOrPush(from: self, store: self.store, site: status.site)
         }, for: .touchUpInside)
         root.addArrangedSubview(openFullBtn)
+
+        let editRemarkBtn = makeDetailActionButton(
+            title: "编辑此配置中心备注名称",
+            symbol: "square.and.pencil",
+            primary: false
+        )
+        editRemarkBtn.accessibilityIdentifier = "marco.config_center.source_center_detail.edit_remark"
+        editRemarkBtn.addAction(UIAction { [weak self] _ in
+            self?.promptEditSourceCenterRemark(for: status)
+        }, for: .touchUpInside)
+        root.addArrangedSubview(editRemarkBtn)
+
+        let cleanSubId = status.site.subscriptionId.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleanSubId.isEmpty,
+           let ownerSub = subscriptions.first(where: { $0.id == cleanSubId }) ?? store.storage.subscriptions().first(where: { $0.id == cleanSubId })
+        {
+            let editOwnerSubBtn = makeDetailActionButton(
+                title: "编辑所属订阅源「\(ownerSub.name)」并覆盖保存",
+                symbol: "rectangle.and.pencil.and.ellipsis",
+                primary: false
+            )
+            editOwnerSubBtn.accessibilityIdentifier = "marco.config_center.source_center_detail.edit_subscription"
+            editOwnerSubBtn.addAction(UIAction { [weak self] _ in
+                guard let self = self else { return }
+                MarcoHaptics.selection()
+                self.walletDeck.putBackLiftedCard(animated: false)
+                self.presentSubscriptionOverwriteEditor(for: ownerSub)
+            }, for: .touchUpInside)
+            root.addArrangedSubview(editOwnerSubBtn)
+        }
 
         return root
     }
@@ -3550,69 +3665,49 @@ public final class ConfigCenterViewController: UIViewController, UIDocumentPicke
         present(alert, animated: true)
     }
 
+    private func presentSubscriptionOverwriteEditor(for sub: SubscriptionEntry) {
+        let latestSub = store.storage.subscriptions().first(where: { $0.id == sub.id }) ?? sub
+        SourceCardOverwriteEditorViewController.presentSheet(
+            from: self,
+            store: store,
+            target: .subscription(latestSub)
+        ) { [weak self] receipt in
+            guard let self = self else { return }
+            self.refreshAllUI(refreshSourceCenters: true, animatedDeck: false)
+            self.showSyncReceiptBanner(receipt)
+        }
+    }
+
+    private func presentBundledLiveOverwriteEditor(for live: LiveSource, ownerName: String) {
+        SourceCardOverwriteEditorViewController.presentSheet(
+            from: self,
+            store: store,
+            target: .bundledLive(live, ownerName: ownerName)
+        ) { [weak self] receipt in
+            guard let self = self else { return }
+            self.selectTab(.live, animated: false)
+            self.refreshAllUI(refreshSourceCenters: false, animatedDeck: false)
+            self.showSyncReceiptBanner(receipt)
+        }
+    }
+
     private func promptStandaloneLiveEditor(existing: StandaloneLiveSource?) {
-        let baseMsg = "支持填写 M3U / M3U8 / TXT 直播频道列表地址。"
-        let alertMsg = store.isPrivacySpaceUnlocked
-            ? "当前处于隐私空间 · 直播源仅保存在隐私空间内。\n\n\(baseMsg)"
-            : baseMsg
-        let alert = UIAlertController(
-            title: existing == nil ? "添加独立直播源" : "编辑独立直播源",
-            message: alertMsg,
-            preferredStyle: .alert
-        )
-        alert.addTextField {
-            $0.placeholder = "直播源名称（例如：客厅电视源）"
-            $0.text = existing?.name
+        let latest = existing.flatMap { cur in
+            store.storage.standaloneLiveSources(isPrivate: cur.isPrivate).first(where: { $0.id == cur.id }) ?? cur
         }
-        alert.addTextField {
-            $0.placeholder = "https://iptv.example/playlist.m3u"
-            $0.text = existing?.url
-            $0.keyboardType = .URL
-            $0.autocapitalizationType = .none
-            $0.autocorrectionType = .no
-        }
-        alert.addTextField {
-            $0.placeholder = "自定义台标模板（选填，如 https://logo.example/{name}.png）"
-            $0.text = existing?.logoTemplate
-            $0.keyboardType = .URL
-            $0.autocapitalizationType = .none
-            $0.autocorrectionType = .no
-        }
-        alert.addAction(UIAlertAction(title: "取消", style: .cancel))
-        alert.addAction(UIAlertAction(title: "保存", style: .default) { [weak self, weak alert] _ in
-            guard let self = self, let fields = alert?.textFields, fields.count >= 2 else { return }
-            let name = fields[0].text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            let url = fields[1].text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            let logoTpl = fields.count >= 3 ? (fields[2].text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "") : ""
-            guard !url.isEmpty || !(existing?.inlineContent.isEmpty ?? true) else { return }
-            let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
-            if var updated = existing {
-                updated.name = name.isEmpty ? "自建直播源" : name
-                updated.url = url
-                updated.logoTemplate = logoTpl
-                updated.updatedAt = nowMs
-                self.store.storage.upsertStandaloneLiveSource(updated)
-            } else {
-                let created = StandaloneLiveSource(
-                    id: UUID().uuidString,
-                    name: name.isEmpty ? "自建直播源" : name,
-                    url: url,
-                    logoTemplate: logoTpl,
-                    enabled: true,
-                    updatedAt: nowMs,
-                    isPrivate: self.store.isPrivacySpaceUnlocked
-                )
-                self.store.storage.upsertStandaloneLiveSource(created)
+        SourceCardOverwriteEditorViewController.presentSheet(
+            from: self,
+            store: store,
+            target: .standaloneLive(latest),
+            onImportLocalFileRequested: { [weak self] in
+                self?.presentLocalLiveFilePicker()
             }
-            self.store.reloadConfig()
-            if !self.store.isPrivacySpaceUnlocked {
-                self.store.scheduleAutoSyncIfEnabled(delaySeconds: 2.5)
-            }
-            MarcoHaptics.success()
+        ) { [weak self] receipt in
+            guard let self = self else { return }
             self.selectTab(.live, animated: false)
             self.refreshAllUI(refreshSourceCenters: false, animatedDeck: true)
-        })
-        present(alert, animated: true)
+            self.showSyncReceiptBanner(receipt)
+        }
     }
 
     private func presentLocalLiveFilePicker() {
@@ -4787,6 +4882,12 @@ public final class ConfigCenterViewController: UIViewController, UIDocumentPicke
 public final class SourceConfigCenterDetailViewController: UIViewController {
     private let store: AppStateStore
     private var site: CmsSite
+    private var initialItem: CmsVideo?
+    private var openedInitialItem = false
+    private var parentCategories: [String] = []
+    private var hasRootItems = false
+    private var menuGeneration = 0
+    private var actionGeneration = 0
 
     private let scrollView = UIScrollView()
     private let contentStack = UIStackView()
@@ -4857,14 +4958,58 @@ public final class SourceConfigCenterDetailViewController: UIViewController {
         NotificationCenter.default.removeObserver(self)
     }
 
+    /// A source entry must never navigate through the global drive wallet.
+    static func chooseSource(
+        from presenter: UIViewController, store: AppStateStore, sites: [CmsSite]? = nil,
+        anchor: UIView? = nil, includeGlobal: Bool = false
+    ) {
+        let centers = (sites ?? store.visibleConfigCenterSites()).filter {
+            $0.isEffectivelyPrivate == store.isPrivacySpaceUnlocked
+        }
+        if centers.isEmpty {
+            if includeGlobal { ConfigCenterViewController.presentSheet(from: presenter, store: store) }
+            return
+        }
+        if !includeGlobal, centers.count == 1, let site = centers.first {
+            presentOrPush(from: presenter, store: store, site: site)
+            return
+        }
+        let subs = store.storage.subscriptions()
+        let sheet = UIAlertController(title: "选择源配置中心", message: nil, preferredStyle: .actionSheet)
+        for site in centers {
+            let owner = subs.first { $0.id == site.subscriptionId }?.name ?? ""
+            let name = site.name.isEmpty ? site.key : site.name
+            let title = owner.isEmpty ? name : "\(name) · \(owner)"
+            sheet.addAction(UIAlertAction(title: title, style: .default) { [weak presenter] _ in
+                guard let presenter, site.isEffectivelyPrivate == store.isPrivacySpaceUnlocked else { return }
+                presentOrPush(from: presenter, store: store, site: site)
+            })
+        }
+        if includeGlobal {
+            sheet.addAction(UIAlertAction(title: "网盘与全局配置中心", style: .default) { [weak presenter] _ in
+                if let presenter { ConfigCenterViewController.presentSheet(from: presenter, store: store) }
+            })
+        }
+        sheet.addAction(UIAlertAction(title: "取消", style: .cancel))
+        if let pop = sheet.popoverPresentationController {
+            pop.sourceView = anchor ?? presenter.view
+            pop.sourceRect = anchor?.bounds ?? CGRect(x: presenter.view.bounds.midX, y: presenter.view.bounds.midY, width: 1, height: 1)
+        }
+        presenter.present(sheet, animated: true)
+    }
+
     /// Presents or pushes the dedicated per-source Config Center cleanly from any screen.
     public static func presentOrPush(
         from presenter: UIViewController,
         store: AppStateStore = .shared,
-        site: CmsSite
+        site: CmsSite,
+        initialItem: CmsVideo? = nil
     ) {
         let vc = SourceConfigCenterDetailViewController(store: store, site: site)
+        vc.initialItem = initialItem
         if let nav = presenter.navigationController {
+            if let current = nav.topViewController as? SourceConfigCenterDetailViewController,
+               SourceConfigRoute.sameSite(current.site, site), current.initialItem == initialItem { return }
             nav.pushViewController(vc, animated: true)
             return
         }
@@ -4905,14 +5050,21 @@ public final class SourceConfigCenterDetailViewController: UIViewController {
         navigationItem.rightBarButtonItems = [allDrivesItem, editRemarkItem]
 
         setupLayout()
+        buildLiveItemsCard()
         buildHeaderCard()
         buildCookieMatrixCard()
-        buildLiveItemsCard()
         buildDiagnosticsCard()
         titleLabel.text = site.name.isEmpty ? "源配置中心" : site.name
         apiLabel.text = "API：\(site.api.isEmpty ? site.key : site.api)"
         refreshAuditUI()
-        loadLiveSourceConfigItems()
+        if let initialItem {
+            liveItems = [initialItem]
+            hasRootItems = true
+            renderLiveCategoryTabs()
+            renderLiveItems()
+        } else {
+            loadLiveSourceConfigItems()
+        }
 
         NotificationCenter.default.addObserver(
             self,
@@ -4920,6 +5072,28 @@ public final class SourceConfigCenterDetailViewController: UIViewController {
             name: .marcoStateDidChange,
             object: nil
         )
+    }
+
+    public override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        guard !openedInitialItem, let initialItem else { return }
+        openedInitialItem = true
+        // UIKit finishes committing the push after viewDidAppear returns.
+        // Avoid nesting the menu presentation inside that transition.
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.viewIfLoaded?.window != nil,
+                  self.presentedViewController == nil, !self.isMovingFromParent,
+                  self.navigationController?.topViewController === self else { return }
+            self.handleTapConfigItem(initialItem, sourceView: self.liveItemsCard)
+        }
+    }
+
+    public override func viewDidDisappear(_ animated: Bool) {
+        super.viewDidDisappear(animated)
+        if isMovingFromParent || isBeingDismissed || navigationController?.isBeingDismissed == true {
+            liveLoadTask?.cancel()
+            liveActionTask?.cancel()
+        }
     }
 
     public override func viewWillAppear(_ animated: Bool) {
@@ -5339,7 +5513,7 @@ public final class SourceConfigCenterDetailViewController: UIViewController {
         let generation = auditLoadGeneration
 
         // Re-resolve latest site definition from merged config so injected `ext` reflects recent syncs
-        if let latest = store.config.sites.first(where: { $0.key == site.key }) {
+        if let latest = store.config.sites.first(where: { SourceConfigRoute.sameSite($0, site) }) {
             site = latest
         }
         let targetSite = site
@@ -5365,7 +5539,7 @@ public final class SourceConfigCenterDetailViewController: UIViewController {
         auditLoadGeneration &+= 1
         let generation = auditLoadGeneration
 
-        if let latest = store.config.sites.first(where: { $0.key == site.key }) {
+        if let latest = store.config.sites.first(where: { SourceConfigRoute.sameSite($0, site) }) {
             site = latest
         }
         let targetSite = site
@@ -5543,8 +5717,20 @@ public final class SourceConfigCenterDetailViewController: UIViewController {
 
     private func loadLiveSourceConfigItems(categoryId: String? = nil) {
         liveLoadTask?.cancel()
+        liveActionTask?.cancel()
+        menuGeneration &+= 1
+        let generation = menuGeneration
+        if categoryId == nil, let initialItem {
+            liveItemsSpinner.stopAnimating()
+            selectedLiveCategoryId = ""
+            liveItems = [initialItem]
+            renderLiveCategoryTabs()
+            renderLiveItems()
+            return
+        }
         liveItemsSpinner.startAnimating()
         liveItemsStatusLabel.isHidden = false
+        selectedLiveCategoryId = categoryId ?? ""
         liveItemsStatusLabel.text = categoryId == nil ? "正在读取该源配置中心菜单项…" : "正在切换该源配置分类…"
         let targetSite = site
         let client = store.cmsClient
@@ -5552,7 +5738,7 @@ public final class SourceConfigCenterDetailViewController: UIViewController {
 
         liveLoadTask = Task { @MainActor [weak self] in
             guard let self = self else { return }
-            defer { self.liveItemsSpinner.stopAnimating() }
+            defer { if self.menuGeneration == generation { self.liveItemsSpinner.stopAnimating() } }
             do {
                 if let explicitCat = categoryId, !explicitCat.isEmpty {
                     let listing = try await marcoWithHardTimeout(
@@ -5582,8 +5768,18 @@ public final class SourceConfigCenterDetailViewController: UIViewController {
                     try await client.fetchHome(site: targetSite, storage: storage)
                 }
                 guard !Task.isCancelled else { return }
-                self.liveCategories = payload.categories
-                if !payload.listing.videos.isEmpty {
+                let cards = payload.listing.videos
+                let onlyLocalCards = payload.categories.first?.id == "qr_config"
+                    && !cards.isEmpty && cards.allSatisfy { $0.id.hasPrefix("netdisk_qr:") }
+                self.liveCategories = onlyLocalCards ? [] : payload.categories
+                self.hasRootItems = !cards.isEmpty && !onlyLocalCards
+                if onlyLocalCards {
+                    self.liveItems = []
+                    self.renderLiveCategoryTabs()
+                    self.renderLiveItems(fallbackNote: "此源仅返回应用内的扫码入口，未提供独立菜单。依赖 Android 插件的源需要兼容模块。")
+                    return
+                }
+                if !cards.isEmpty {
                     self.selectedLiveCategoryId = ""
                     self.liveItems = payload.listing.videos
                     self.renderLiveCategoryTabs()
@@ -5619,7 +5815,7 @@ public final class SourceConfigCenterDetailViewController: UIViewController {
                 guard !Task.isCancelled else { return }
                 self.liveItems = []
                 self.renderLiveCategoryTabs()
-                self.renderLiveItems(fallbackNote: "该源未返回在线配置菜单，已由原生配置中心接管网盘 Cookie 与沙盒同步。")
+                self.renderLiveItems(fallbackNote: "读取源配置失败，请检查该源的连接或运行模块后点刷新重试。")
             }
         }
     }
@@ -5629,7 +5825,7 @@ public final class SourceConfigCenterDetailViewController: UIViewController {
             liveCategoriesStack.removeArrangedSubview(sub)
             sub.removeFromSuperview()
         }
-        guard !liveCategories.isEmpty else {
+        guard !liveCategories.isEmpty || !parentCategories.isEmpty else {
             liveCategoriesScroll.isHidden = true
             return
         }
@@ -5652,16 +5848,22 @@ public final class SourceConfigCenterDetailViewController: UIViewController {
             btn.addAction(UIAction { [weak self] _ in
                 guard let self = self else { return }
                 MarcoHaptics.selection()
-                if catId.isEmpty {
-                    self.loadLiveSourceConfigItems(categoryId: nil)
-                } else {
-                    self.loadLiveSourceConfigItems(categoryId: catId)
-                }
+                self.parentCategories.removeAll()
+                self.loadLiveSourceConfigItems(categoryId: catId.isEmpty ? nil : catId)
             }, for: .touchUpInside)
             return btn
         }
 
-        if selectedLiveCategoryId.isEmpty && !liveItems.isEmpty {
+        if !parentCategories.isEmpty {
+            let back = UIButton(type: .system)
+            back.setTitle("‹ 上一级", for: .normal)
+            back.addAction(UIAction { [weak self] _ in
+                guard let self, let parent = self.parentCategories.popLast() else { return }
+                self.loadLiveSourceConfigItems(categoryId: parent.isEmpty ? nil : parent)
+            }, for: .touchUpInside)
+            liveCategoriesStack.addArrangedSubview(back)
+        }
+        if hasRootItems {
             liveCategoriesStack.addArrangedSubview(makeCatPill(title: "推荐配置", catId: ""))
         }
         for cat in liveCategories {
@@ -5674,20 +5876,20 @@ public final class SourceConfigCenterDetailViewController: UIViewController {
             liveItemsStack.removeArrangedSubview(sub)
             sub.removeFromSuperview()
         }
-        guard !liveItems.isEmpty else {
+        var visibleItems = liveItems
+        if selectedLiveCategoryId.isEmpty, let panel = SourceConfigRoute.panel(in: site),
+           !visibleItems.contains(where: { $0.id == panel.absoluteString }) {
+            visibleItems.insert(CmsVideo(id: panel.absoluteString, title: "打开此源的网页配置", remarks: panel.host ?? ""), at: 0)
+        }
+        guard !visibleItems.isEmpty else {
             liveItemsStatusLabel.isHidden = false
-            liveItemsStatusLabel.text = fallbackNote ?? "此源未提供额外菜单项，上方 11 大网盘 Cookie 同步状态已生效。"
+            liveItemsStatusLabel.text = fallbackNote ?? "此源未返回配置菜单，可切换分类或点刷新重试。"
             return
         }
         liveItemsStatusLabel.isHidden = false
-        liveItemsStatusLabel.text = "共检测到 \(liveItems.count) 个源配置项 · 点击直接以原生配置交互方式执行"
+        liveItemsStatusLabel.text = fallbackNote ?? "共 \(visibleItems.count) 个源配置项"
 
-        let statusByDrive: [NetdiskProvider: SourceDriveCookieSyncEntry] = {
-            guard let entries = currentStatus?.driveEntries else { return [:] }
-            return Dictionary(uniqueKeysWithValues: entries.map { ($0.provider, $0) })
-        }()
-
-        for item in liveItems {
+        for item in visibleItems {
             let row = UIControl()
             row.translatesAutoresizingMaskIntoConstraints = false
             row.backgroundColor = MarcoColors.subtleFill
@@ -5702,18 +5904,15 @@ public final class SourceConfigCenterDetailViewController: UIViewController {
             hStack.isUserInteractionEnabled = false
             row.addSubview(hStack)
 
-            let matchedProvider = NetdiskCredentialSyncBridge.detectDriveProvider(
-                forConfigItemTitle: item.title,
-                id: item.id,
-                description: item.description
-            )
-            let isJsonAction = Self.parseConfigActionJson(item.id) != nil
-
-            let iconName: String = {
-                if matchedProvider != nil { return "key.fill" }
-                if isJsonAction { return "wand.and.stars" }
-                return "slider.horizontal.3"
-            }()
+            let route = SourceConfigRoute.resolve(item)
+            let iconName: String
+            switch route {
+            case .category: iconName = "folder"
+            case .web: iconName = "safari"
+            case .dialog, .action: iconName = "wand.and.stars"
+            case .nativeLogin: iconName = "key.fill"
+            default: iconName = "slider.horizontal.3"
+            }
             let icon = UIImageView(image: MarcoSymbols.image(
                 iconName,
                 pointSize: 15,
@@ -5737,19 +5936,12 @@ public final class SourceConfigCenterDetailViewController: UIViewController {
             subLbl.font = MarcoTypography.caption
             subLbl.textColor = MarcoColors.secondaryText
             subLbl.numberOfLines = 2
-            if let provider = matchedProvider, let entry = statusByDrive[provider] {
-                let stateText = entry.isSyncedToSource
-                    ? "✓ \(provider.displayName)已同步（\(entry.channel.shortLabel)）"
-                    : (entry.isLoggedInGlobally ? "\(provider.displayName)待同步 · 点击立即处理" : "\(provider.displayName)未登录 · 点击前往授权")
-                subLbl.text = stateText
-                subLbl.textColor = entry.isSyncedToSource ? MarcoColors.success : MarcoColors.secondaryText
-            } else {
-                let parts = [item.remarks, item.description]
-                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-                    .filter { !$0.isEmpty }
-                subLbl.text = parts.isEmpty
-                    ? (isJsonAction ? "交互式配置项 · 点击弹出输入/选择窗口" : "源内置配置项 · 点击读取该项可执行配置")
-                    : parts.joined(separator: " · ")
+            let hint = item.remarks.isEmpty ? item.description : item.remarks
+            switch route {
+            case .web(let url): subLbl.text = url.host
+            case .category: subLbl.text = "进入源内目录"
+            case .nativeLogin: subLbl.text = "应用内扫码授权"
+            default: subLbl.text = hint.isEmpty ? "打开此源提供的配置项" : hint
             }
 
             textStack.addArrangedSubview(titleLbl)
@@ -5775,8 +5967,8 @@ public final class SourceConfigCenterDetailViewController: UIViewController {
                 hStack.bottomAnchor.constraint(equalTo: row.bottomAnchor, constant: -10),
             ])
 
-            row.addAction(UIAction { [weak self] _ in
-                self?.handleTapConfigItem(item, matchedProvider: matchedProvider, sourceView: row)
+            row.addAction(UIAction { [weak self, weak row] _ in
+                self?.handleTapConfigItem(item, sourceView: row)
             }, for: .touchUpInside)
 
             liveItemsStack.addArrangedSubview(row)
@@ -5840,7 +6032,7 @@ public final class SourceConfigCenterDetailViewController: UIViewController {
                     self.store.updateSubscriptionName(subRemark, for: sub.id)
                 }
             }
-            if let refreshed = self.store.config.sites.first(where: { $0.key == self.site.key }) {
+            if let refreshed = self.store.config.sites.first(where: { SourceConfigRoute.sameSite($0, self.site) }) {
                 self.site = refreshed
             }
             let displayTitle = self.site.name.isEmpty ? "源配置中心" : self.site.name
@@ -5896,127 +6088,83 @@ public final class SourceConfigCenterDetailViewController: UIViewController {
         syncReceiptBanner.isHidden = false
     }
 
-    private static func parseConfigActionJson(_ raw: String) -> [String: Any]? {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.hasPrefix("{"), trimmed.hasSuffix("}"),
-              let data = trimmed.data(using: .utf8),
-              let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-        else {
-            return nil
-        }
-        if dict["actionId"] != nil || dict["type"] != nil || dict["option"] != nil || dict["msg"] != nil {
-            return dict
-        }
-        return nil
-    }
-
-    private static func firstHttpUrl(in candidates: [String]) -> URL? {
-        for raw in candidates {
-            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty else { continue }
-            if let direct = URL(string: trimmed),
-               let scheme = direct.scheme?.lowercased(),
-               scheme == "http" || scheme == "https",
-               direct.host != nil
-            {
-                return direct
+    private func offerSourcePanel(_ url: URL, title: String) {
+        let alert = UIAlertController(title: title, message: "打开此源提供的网页配置？\n\(url.host ?? "")", preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "打开网页配置", style: .default) { [weak self] _ in
+            UIApplication.shared.open(url, options: [:]) { success in
+                if !success { self?.showInlineActionReceipt("无法打开此源的网页地址") }
             }
-        }
-        return nil
+        })
+        alert.addAction(UIAlertAction(title: "复制链接", style: .default) { [weak self] _ in
+            UIPasteboard.general.string = url.absoluteString
+            self?.showInlineActionReceipt("已复制源配置链接")
+        })
+        alert.addAction(UIAlertAction(title: "取消", style: .cancel))
+        present(alert, animated: true)
     }
 
-    private func handleTapConfigItem(
-        _ item: CmsVideo,
-        matchedProvider: NetdiskProvider?,
-        sourceView: UIView? = nil
-    ) {
-        MarcoHaptics.selection()
-        if let provider = matchedProvider {
+    private func handleTapConfigItem(_ item: CmsVideo, sourceView: UIView? = nil, resolved: Bool = false) {
+        guard site.isEffectivelyPrivate == store.isPrivacySpaceUnlocked else { return }
+        if !resolved {
+            MarcoHaptics.selection()
+            liveActionTask?.cancel()
+            liveLoadTask?.cancel()
+            menuGeneration &+= 1
+            liveItemsSpinner.stopAnimating()
+        }
+        switch SourceConfigRoute.resolve(item) {
+        case .nativeLogin(let provider):
             openGlobalConfigCenter(focusing: provider)
-            return
-        }
-
-        // 1. Handle TVBox / WEX / CatVod interactive JSON Action items directly
-        if let actionDict = Self.parseConfigActionJson(item.id) {
-            presentInteractiveActionDialog(title: item.title, actionDict: actionDict, sourceView: sourceView)
-            return
-        }
-
-        // 2. Direct HTTP/HTTPS local or remote web configuration URL
-        if let webUrl = Self.firstHttpUrl(in: [item.id, item.description]) {
-            let alert = UIAlertController(
-                title: item.title,
-                message: "检测到该源提供网页配置面板：\n\(webUrl.absoluteString)",
-                preferredStyle: .alert
-            )
-            alert.addAction(UIAlertAction(title: "在浏览器打开配置", style: .default) { _ in
-                UIApplication.shared.open(webUrl)
-            })
-            alert.addAction(UIAlertAction(title: "复制链接", style: .default) { [weak self] _ in
-                UIPasteboard.general.string = webUrl.absoluteString
-                self?.showInlineActionReceipt("已复制源配置链接")
-            })
-            alert.addAction(UIAlertAction(title: "取消", style: .cancel))
-            present(alert, animated: true)
-            return
-        }
-
-        let combined = "\(item.title) \(item.remarks) \(item.description)".lowercased()
-        if combined.contains("排序") || combined.contains("优先") {
-            IOSDrivePrioritySheetViewController.presentSheet(from: self, store: store)
-            return
-        }
-        if combined.contains("快传") || combined.contains("局域网") || combined.contains("推送") || combined.contains("lan") {
-            let vc = CloudSyncAndLanSettingsViewController(store: store)
-            if let nav = navigationController {
-                nav.pushViewController(vc, animated: true)
-            } else {
-                MarcoModalPresenter.present(
-                    vc,
-                    from: self,
-                    options: MarcoModalOptions(detents: [.large], wrapInNavigationController: true)
-                )
+        case .web(let url):
+            offerSourcePanel(url, title: item.title)
+        case .dialog(let command):
+            guard let fields = try? JSONSerialization.jsonObject(with: Data(command.utf8)) as? [String: Any] else { return }
+            presentInteractiveActionDialog(title: item.title, actionDict: fields, sourceView: sourceView)
+        case .category(let id):
+            guard id != selectedLiveCategoryId, !parentCategories.contains(id), parentCategories.count < 24 else {
+                showInlineActionReceipt("源返回了重复或过深的目录，请返回上一级。")
+                return
             }
-            return
-        }
-
-        // 3. Query `fetchDetail` on the source to expose interactive config lines / episodes / switches
-        guard !item.id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            parentCategories.append(selectedLiveCategoryId)
+            loadLiveSourceConfigItems(categoryId: id)
+        case .options:
+            let options = item.lines.flatMap { line in line.episodes.map { (line.name, $0) } }
+            presentSourceConfigOptionsSheet(
+                title: item.title, subtitle: item.description, options: options, sourceView: sourceView
+            )
+        case .action(let command):
+            guard !resolved else { presentConfigInfoFallbackAlert(for: item); return }
+            runSourceAction(command, title: item.title, fallbackItem: item)
+        case .detail:
+            if resolved { presentConfigInfoFallbackAlert(for: item) }
+            else { loadSourceDetail(item, sourceView: sourceView) }
+        case .info:
             presentConfigInfoFallbackAlert(for: item)
-            return
         }
+    }
 
+    private func loadSourceDetail(_ item: CmsVideo, sourceView: UIView?) {
         liveActionTask?.cancel()
+        actionGeneration &+= 1
+        let generation = actionGeneration
         liveItemsSpinner.startAnimating()
         let targetSite = site
         let client = store.cmsClient
         let storage = store.storage
         liveActionTask = Task { @MainActor [weak self] in
-            guard let self = self else { return }
-            defer { self.liveItemsSpinner.stopAnimating() }
+            guard let self else { return }
+            defer { if self.actionGeneration == generation { self.liveItemsSpinner.stopAnimating() } }
             do {
                 let detailed = try await marcoWithHardTimeout(
-                    seconds: 5.5,
+                    seconds: 8.0,
                     timeoutError: MarcoError.networkFailure("读取源配置详情超时")
                 ) {
                     try await client.fetchDetail(site: targetSite, video: item, storage: storage, forceRefresh: true)
                 }
-                guard !Task.isCancelled else { return }
-                let allOptions: [(lineName: String, episode: CmsEpisode)] = detailed.lines.flatMap { line in
-                    line.episodes.map { (line.name, $0) }
-                }
-                if !allOptions.isEmpty {
-                    self.presentSourceConfigOptionsSheet(
-                        title: detailed.title.isEmpty ? item.title : detailed.title,
-                        subtitle: detailed.description.isEmpty ? item.description : detailed.description,
-                        options: allOptions,
-                        sourceView: sourceView
-                    )
-                    return
-                }
-                self.presentConfigInfoFallbackAlert(for: detailed)
+                guard !Task.isCancelled, self.view.window != nil else { return }
+                self.handleTapConfigItem(detailed, sourceView: sourceView, resolved: true)
             } catch {
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, self.view.window != nil else { return }
                 self.presentConfigInfoFallbackAlert(for: item)
             }
         }
@@ -6035,7 +6183,7 @@ public final class SourceConfigCenterDetailViewController: UIViewController {
             preferredStyle: .actionSheet
         )
         let showLinePrefix = Set(options.map(\.lineName)).count > 1
-        for pair in options.prefix(24) {
+        for pair in options {
             let label = showLinePrefix && !pair.lineName.isEmpty
                 ? "[\(pair.lineName)] \(pair.episode.name)"
                 : pair.episode.name
@@ -6052,23 +6200,21 @@ public final class SourceConfigCenterDetailViewController: UIViewController {
     }
 
     private func executeSourceConfigOption(lineName: String, episode: CmsEpisode, sourceView: UIView?) {
-        if let actionDict = Self.parseConfigActionJson(episode.url) {
-            presentInteractiveActionDialog(title: episode.name, actionDict: actionDict, sourceView: sourceView)
-            return
-        }
-        if let webUrl = Self.firstHttpUrl(in: [episode.url]) {
-            UIApplication.shared.open(webUrl)
-            showInlineActionReceipt("已打开源配置页面：\(episode.name)")
+        let item = CmsVideo(id: episode.url, title: episode.name)
+        if SourceConfigRoute.resolve(item) != .detail {
+            handleTapConfigItem(item, sourceView: sourceView)
             return
         }
         liveActionTask?.cancel()
+        actionGeneration &+= 1
+        let generation = actionGeneration
         liveItemsSpinner.startAnimating()
         let targetSite = site
         let client = store.cmsClient
         let storage = store.storage
         liveActionTask = Task { @MainActor [weak self] in
             guard let self = self else { return }
-            defer { self.liveItemsSpinner.stopAnimating() }
+            defer { if self.actionGeneration == generation { self.liveItemsSpinner.stopAnimating() } }
             do {
                 let resolved = try await marcoWithHardTimeout(
                     seconds: 6.0,
@@ -6086,19 +6232,9 @@ public final class SourceConfigCenterDetailViewController: UIViewController {
                 let resolvedUrlText = !resolved.originalUrl.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                     ? resolved.originalUrl
                     : resolved.playableUrl.absoluteString
-                if let webUrl = Self.firstHttpUrl(in: [resolvedUrlText, resolved.playableUrl.absoluteString]),
-                   resolvedUrlText.lowercased().contains("config") || resolvedUrlText.lowercased().contains("127.0.0.1") || resolvedUrlText.lowercased().contains("localhost")
+                if let webUrl = SourceConfigRoute.webURL(resolvedUrlText) ?? SourceConfigRoute.webURL(resolved.playableUrl.absoluteString)
                 {
-                    let alert = UIAlertController(
-                        title: episode.name,
-                        message: "源返回了配置地址：\n\(webUrl.absoluteString)",
-                        preferredStyle: .alert
-                    )
-                    alert.addAction(UIAlertAction(title: "浏览器打开", style: .default) { _ in
-                        UIApplication.shared.open(webUrl)
-                    })
-                    alert.addAction(UIAlertAction(title: "好", style: .cancel))
-                    self.present(alert, animated: true)
+                    self.offerSourcePanel(webUrl, title: episode.name)
                 } else {
                     self.showInlineActionReceipt("已执行配置「\(episode.name)」")
                 }
@@ -6106,8 +6242,7 @@ public final class SourceConfigCenterDetailViewController: UIViewController {
                 self.loadLiveSourceConfigItems(categoryId: self.selectedLiveCategoryId.isEmpty ? nil : self.selectedLiveCategoryId)
             } catch {
                 guard !Task.isCancelled else { return }
-                let msg = error.localizedDescription.trimmingCharacters(in: .whitespacesAndNewlines)
-                self.showInlineActionReceipt("「\(episode.name)」执行完成" + (msg.isEmpty ? "" : "（\(msg)）"))
+                self.showInlineActionReceipt("未能确认源配置操作结果，请刷新当前菜单查看。")
                 self.refreshAuditUI()
             }
         }
@@ -6123,17 +6258,25 @@ public final class SourceConfigCenterDetailViewController: UIViewController {
         let msg = (actionDict["msg"] as? String) ?? (actionDict["tip"] as? String) ?? (actionDict["desc"] as? String) ?? ""
 
         // Menu action with selectable option array
-        if let options = actionDict["option"] as? [[String: Any]], !options.isEmpty {
+        let rawOptions = actionDict["option"] ?? actionDict["button"] ?? actionDict["buttons"]
+        if let options = rawOptions as? [[String: Any]], !options.isEmpty {
             let sheet = UIAlertController(
                 title: dialogTitle,
                 message: msg.isEmpty ? "请选择配置项" : msg,
                 preferredStyle: .actionSheet
             )
-            for opt in options.prefix(20) {
-                let optName = (opt["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "选项"
-                let optAction = (opt["action"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            for opt in options {
+                let optName = (opt["name"] ?? opt["text"] ?? opt["title"]) as? String ?? "选项"
+                let optAction = (opt["action"] ?? opt["id"] ?? opt["value"]) as? String ?? optName
                 sheet.addAction(UIAlertAction(title: optName, style: .default) { [weak self] _ in
-                    self?.submitInteractiveActionPayload(actionId: optAction.isEmpty ? optName : optAction, value: optName)
+                    let option = CmsVideo(id: optAction, title: optName)
+                    if SourceConfigRoute.resolve(option) != .detail {
+                        self?.handleTapConfigItem(option)
+                    } else if let actionId = actionDict["actionId"] as? String, !actionId.isEmpty {
+                        self?.submitInteractiveActionPayload(actionId: actionId, fields: ["value": optAction])
+                    } else {
+                        self?.runSourceAction(optAction, title: optName)
+                    }
                 })
             }
             sheet.addAction(UIAlertAction(title: "取消", style: .cancel))
@@ -6182,15 +6325,7 @@ public final class SourceConfigCenterDetailViewController: UIViewController {
                     let key = (field["id"] as? String) ?? (field["name"] as? String) ?? "field_\(idx)"
                     payloadDict[key] = alert.textFields?[idx].text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                 }
-                let encoded: String = {
-                    if let data = try? JSONSerialization.data(withJSONObject: payloadDict),
-                       let str = String(data: data, encoding: .utf8)
-                    {
-                        return str
-                    }
-                    return payloadDict.values.joined(separator: "|")
-                }()
-                self?.submitInteractiveActionPayload(actionId: actionId, value: encoded)
+                self?.submitInteractiveActionPayload(actionId: actionId, fields: payloadDict)
             })
         } else {
             let initVal = (actionDict["value"] as? String) ?? (actionDict["initValue"] as? String) ?? ""
@@ -6204,69 +6339,86 @@ public final class SourceConfigCenterDetailViewController: UIViewController {
             alert.addAction(UIAlertAction(title: "取消", style: .cancel))
             alert.addAction(UIAlertAction(title: "提交保存", style: .default) { [weak self] _ in
                 let value = alert.textFields?.first?.text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                self?.submitInteractiveActionPayload(actionId: actionId, value: value)
+                var fields = ["value": value]
+                if let key = actionDict["id"] as? String, !key.isEmpty { fields[key] = value }
+                self?.submitInteractiveActionPayload(actionId: actionId, fields: fields)
             })
         }
         present(alert, animated: true)
     }
 
-    private func submitInteractiveActionPayload(actionId: String, value: String) {
+    private func submitInteractiveActionPayload(actionId: String, fields: [String: String]) {
+        var body = fields
+        body["actionId"] = actionId
+        guard let data = try? JSONSerialization.data(withJSONObject: body),
+              let payload = String(data: data, encoding: .utf8) else { return }
+        runSourceAction(payload, title: "配置结果")
+    }
+
+    private func runSourceAction(_ payload: String, title: String, fallbackItem: CmsVideo? = nil) {
+        guard site.isEffectivelyPrivate == store.isPrivacySpaceUnlocked else { return }
         liveActionTask?.cancel()
-        liveItemsSpinner.startAnimating()
-        let targetSite = site
+        actionGeneration &+= 1
+        let generation = actionGeneration
         let client = store.cmsClient
         let storage = store.storage
-        let syntheticEpisode = CmsEpisode(name: actionId, url: "\(actionId)$\(value)")
+        let target = site
+        liveItemsSpinner.startAnimating()
         liveActionTask = Task { @MainActor [weak self] in
-            guard let self = self else { return }
-            defer { self.liveItemsSpinner.stopAnimating() }
-            _ = try? await marcoWithHardTimeout(
-                seconds: 5.0,
-                timeoutError: MarcoError.networkFailure("提交源配置超时")
-            ) {
-                try await client.resolvePlayableStream(
-                    site: targetSite,
-                    lineName: actionId,
-                    episode: syntheticEpisode,
-                    storage: storage
-                )
+            guard let self else { return }
+            defer { if self.actionGeneration == generation { self.liveItemsSpinner.stopAnimating() } }
+            do {
+                let response = try await marcoWithHardTimeout(
+                    seconds: 12, timeoutError: MarcoError.networkFailure("源配置响应超时")
+                ) {
+                    try await client.performSourceAction(site: target, payload: payload, storage: storage)
+                }
+                guard !Task.isCancelled, self.view.window != nil,
+                      target.isEffectivelyPrivate == self.store.isPrivacySpaceUnlocked else { return }
+                let raw = response.trimmingCharacters(in: .whitespacesAndNewlines)
+                let item = CmsVideo(id: raw, title: title)
+                if let dict = try? JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [String: Any],
+                   let link = dict["url"] as? String, let url = SourceConfigRoute.webURL(link) {
+                    self.offerSourcePanel(url, title: title)
+                } else if case .dialog = SourceConfigRoute.resolve(item) {
+                    self.handleTapConfigItem(item, resolved: true)
+                } else if let url = SourceConfigRoute.webURL(raw) {
+                    self.offerSourcePanel(url, title: title)
+                } else if let listing = try? CmsParser.parseListing(raw), !listing.videos.isEmpty {
+                    self.liveItems = listing.videos
+                    self.renderLiveItems()
+                } else if raw.isEmpty || raw == "{}" || raw == "null" {
+                    self.showInlineActionReceipt("源未返回确认，请刷新菜单核对结果。")
+                } else {
+                    self.showInlineActionReceipt("已收到源响应，刷新菜单可查看最新状态。")
+                }
+                self.refreshAuditUI()
+            } catch {
+                guard !Task.isCancelled, self.view.window != nil else { return }
+                // Only a public menu ID may use detail fallback. Never replay user input.
+                if let fallbackItem, case MarcoError.unsupportedSite = error {
+                    self.loadSourceDetail(fallbackItem, sourceView: self.liveItemsCard)
+                } else {
+                    self.showInlineActionReceipt("此源未能完成交互，请检查源模块或刷新菜单后重试。")
+                }
             }
-            guard !Task.isCancelled else { return }
-            MarcoHaptics.success()
-            self.showInlineActionReceipt("已向源配置中心提交「\(actionId)」")
-            self.refreshAuditUI()
-            self.loadLiveSourceConfigItems(categoryId: self.selectedLiveCategoryId.isEmpty ? nil : self.selectedLiveCategoryId)
         }
     }
 
     private func showInlineActionReceipt(_ message: String) {
-        syncReceiptLabel.text = message
-        syncReceiptBanner.isHidden = false
+        liveItemsStatusLabel.text = message
+        liveItemsStatusLabel.isHidden = false
     }
 
     private func presentConfigInfoFallbackAlert(for item: CmsVideo) {
-        var lines: [String] = []
-        if !item.remarks.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            lines.append("说明：\(item.remarks)")
-        }
-        if !item.description.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            lines.append(item.description)
-        }
-        if !item.id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            lines.append("配置标识：\(item.id)")
-        }
-        lines.append("提示：网盘账号与 Cookie 统一由配置中心加密保存并自动同步至此源。")
-
+        let text = [item.remarks, item.description].filter { !$0.isEmpty }.joined(separator: "\n")
         let alert = UIAlertController(
             title: item.title,
-            message: lines.joined(separator: "\n"),
+            message: text.isEmpty ? "此源未返回可打开的菜单，请刷新或检查源运行模块。" : text,
             preferredStyle: .alert
         )
-        alert.addAction(UIAlertAction(title: "前往网盘卡包", style: .default) { [weak self] _ in
-            self?.openGlobalConfigCenter(focusing: nil)
-        })
-        alert.addAction(UIAlertAction(title: "立即同步 Cookie", style: .default) { [weak self] _ in
-            self?.syncThisSourceTapped()
+        alert.addAction(UIAlertAction(title: "刷新当前菜单", style: .default) { [weak self] _ in
+            self?.refreshLiveItemsTapped()
         })
         alert.addAction(UIAlertAction(title: "关闭", style: .cancel))
         present(alert, animated: true)

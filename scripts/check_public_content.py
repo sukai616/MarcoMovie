@@ -42,6 +42,35 @@ TEST_AUTHORITIES = {
     'android-tv/tests/TvPanSearchAdversarialChecks.java': {
         'h5.cloud.189.cn',
     },
+    'android-tv/tests/TvCatTvArchAndGlassChecks.java': {
+        '10.0.1.10',
+        '192.168.1.10',
+        'a.com.cn',
+        'b.com.cn',
+        'cdn.example.com',
+        'user:pass@127.0.0.1:41351',
+    },
+    'android-tv/tests/TvMergedBranchFourItemsChecks.java': {
+        'example.com',
+        'fastly.jsdelivr.net',
+        'pypi.tuna.tsinghua.edu.cn',
+    },
+    'android-tv/tests/TvSevenDeliverablesChecks.java': {
+        'cn-hbwh-fx-01-02.bilivideo.cn',
+        'upos-sz-mirrorcos.bilivideo.com',
+    },
+    'android-tv/tests/TvUserFeedbacks2026Checks.java': {
+        'api.example.com',
+        'c1.example.com',
+        'c2.example.com',
+        'c3.example.com',
+        'cdn.example.com',
+        'duocang.example.com',
+        'example.com',
+        'upos-sz-mirrorali.bilivideo.com',
+        'upos-sz-mirrorcos.bilivideo.com',
+        'vod.example.com',
+    },
     'android-tv/tests/TvNetdiskMkvPlaybackChecks.java': {
         'cdn.anxia.com',
         'dl-pc.quark.cn',
@@ -139,6 +168,29 @@ TEST_AUTHORITIES = {
         'user:pass@public.example',
         'user:pass@evil.invalid:8080',
     },
+    'android-mobile/tests/MobileAdversarialRedTeamChecks.java': {
+        'backup.example.com',
+        'cdn.example.com',
+        'edge.example.com',
+        'origin.example.com',
+        'parser.example.com',
+        'sub.adtrack.example.net',
+    },
+    'android-mobile/tests/MobileCrashAndAutoNextChecks.java': {'cdn.example.com'},
+    'android-mobile/tests/MobileFiveDeliverablesChecks.java': {
+        'cn-hbwh-fx-01-02.bilivideo.cn',
+        'upos-sz-mirrorcos.bilivideo.com',
+    },
+    'android-mobile/tests/MobileUserFeedbacks2026Checks.java': {
+        'c1.example.com',
+        'c2.example.com',
+        'c3.example.com',
+        'cdn.example.com',
+        'cn-gdgz-fx-01-01.bilivideo.com',
+        'duocang.example.com',
+        'example.com',
+        'vod.example.com',
+    },
 }
 
 # Exact SHA-256 hashes of reviewed binary/text conformance inputs under shared/conformance/.
@@ -167,6 +219,7 @@ CONFORMANCE_INPUT_SHA256 = {
 
 # Only these reviewed SSRF/LAN boundary unit tests may assert 192.168.x.x matching.
 LAN_IP_TEST_FILES = {
+    'android-tv/tests/TvCatTvArchAndGlassChecks.java',
     'flutter/test/adversarial_f8_test.dart',
     'flutter/test/security_hardening_test.dart',
     'flutter/test/windows_optimization_20261219_test.dart',
@@ -195,6 +248,15 @@ EXPERIMENT_HOSTS = {
     'scripts/prepare_windows_python_runtime.py': {'files.pythonhosted.org', 'www.python.org'},
     'scripts/test_windows_python_packaging.py': {'files.pythonhosted.org', 'www.python.org'},
     'flutter/windows_native/marco_webview2_plugin.cpp': {'marco.localhost'},
+    'android-tv/src/main/java/com/pilipala/marcomovie/TvModuleCatalog.java': {
+        'cdn.jsdelivr.net',
+        'fastly.jsdelivr.net',
+        'files.pythonhosted.org',
+        'gcore.jsdelivr.net',
+        'mirrors.aliyun.com',
+        'pypi.mirrors.ustc.edu.cn',
+        'pypi.tuna.tsinghua.edu.cn',
+    },
     '.github/workflows/build-multiplatform.yml': {'gitcode.com'},
 }
 

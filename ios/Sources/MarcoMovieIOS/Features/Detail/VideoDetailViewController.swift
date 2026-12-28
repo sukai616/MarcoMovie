@@ -834,6 +834,11 @@ internal final class DetailCompactActionButton: UIButton, UIPointerInteractionDe
         rebuildStyle()
     }
 
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        applyPillCorners()
+    }
+
     override var isHighlighted: Bool {
         didSet {
             alpha = isHighlighted ? 0.72 : 1.0
@@ -848,14 +853,25 @@ internal final class DetailCompactActionButton: UIButton, UIPointerInteractionDe
     }
 
     private func rebuildStyle() {
-        let fg: UIColor = isActiveHighlight ? MarcoColors.destructive : MarcoColors.primaryText
-        let bg: UIColor = isActiveHighlight
-            ? MarcoColors.destructive.withAlphaComponent(0.12)
-            : MarcoColors.cardSurface
+        let activeFill = MarcoColors.dynamic(
+            light: UIColor(red: 0.86, green: 0.16, blue: 0.30, alpha: 1.0),
+            dark: UIColor(red: 0.90, green: 0.20, blue: 0.34, alpha: 0.92)
+        ).resolvedColor(with: traitCollection)
+        let normalFill = MarcoColors.dynamic(
+            light: UIColor(red: 0.08, green: 0.09, blue: 0.14, alpha: 0.09),
+            dark: UIColor(red: 0.13, green: 0.15, blue: 0.20, alpha: 1.0)
+        ).resolvedColor(with: traitCollection)
+        let fg: UIColor = isActiveHighlight
+            ? .white
+            : MarcoColors.primaryText.resolvedColor(with: traitCollection)
+        let bg: UIColor = isActiveHighlight ? activeFill : normalFill
         let border: UIColor = isActiveHighlight
-            ? MarcoColors.destructive.withAlphaComponent(0.35)
-            : MarcoColors.hairlineBorder
-        let icon = MarcoSymbols.image(symbolName, pointSize: 13, weight: .semibold, hierarchicalColor: fg)
+            ? UIColor(red: 0.86, green: 0.16, blue: 0.30, alpha: 0.40)
+            : MarcoColors.dynamic(
+                light: UIColor(red: 0.07, green: 0.08, blue: 0.12, alpha: 0.14),
+                dark: UIColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 0.14)
+            )
+        let icon = MarcoSymbols.image(symbolName, pointSize: 13, weight: .semibold)?.withRenderingMode(.alwaysTemplate)
 
         backgroundColor = bg
         applyHairlineBorder(color: border)
@@ -864,14 +880,25 @@ internal final class DetailCompactActionButton: UIButton, UIPointerInteractionDe
         if #available(iOS 15.0, *) {
             var attr = AttributedString(titleText)
             attr.font = UIFont.systemFont(ofSize: 12.5, weight: .semibold)
+            attr.foregroundColor = fg
+            var clearBg = UIBackgroundConfiguration.clear()
+            clearBg.backgroundColor = .clear
+            clearBg.backgroundColorTransformer = UIConfigurationColorTransformer { _ in .clear }
             var cfg = UIButton.Configuration.plain()
+            cfg.automaticallyUpdateForSelection = false
+            cfg.cornerStyle = .capsule
+            cfg.background = clearBg
             cfg.attributedTitle = attr
             cfg.titleLineBreakMode = .byClipping
             cfg.image = icon
             cfg.imagePadding = 4
             cfg.baseForegroundColor = fg
+            cfg.imageColorTransformer = UIConfigurationColorTransformer { _ in fg }
             cfg.contentInsets = NSDirectionalEdgeInsets(top: 0, leading: 10, bottom: 0, trailing: 10)
+            self.automaticallyUpdatesConfiguration = true
             self.configuration = cfg
+            self.updateConfiguration()
+            self.automaticallyUpdatesConfiguration = false
         } else {
             setTitle(titleText, for: .normal)
             setTitleColor(fg, for: .normal)
@@ -980,18 +1007,25 @@ private final class FloatingGlassActionCapsule: UIView, UIPointerInteractionDele
     func setOverDarkBackdrop(_ overDark: Bool) {
         guard isOverDarkBackdrop != overDark else { return }
         isOverDarkBackdrop = overDark
-        glassSurface.overrideUserInterfaceStyle = overDark ? .dark : .unspecified
         applyVisualStyle()
     }
 
     private func applyVisualStyle() {
-        let activeColor = UIColor(red: 1.0, green: 0.271, blue: 0.349, alpha: 1.0)
-        let normalColor: UIColor = isOverDarkBackdrop ? .white : MarcoColors.primaryText
-        let iconTint = isActiveHighlight ? activeColor : normalColor
+        glassSurface.overrideUserInterfaceStyle = .dark
+        if isActiveHighlight {
+            glassSurface.contentView.backgroundColor = UIColor(red: 0.86, green: 0.16, blue: 0.30, alpha: 0.88)
+        } else {
+            glassSurface.contentView.backgroundColor = UIColor(
+                red: 0.06,
+                green: 0.07,
+                blue: 0.11,
+                alpha: isOverDarkBackdrop ? 0.48 : 0.78
+            )
+        }
         iconView.image = MarcoSymbols.image(currentSymbolName, pointSize: 13.5, weight: .semibold)?
             .withRenderingMode(.alwaysTemplate)
-        iconView.tintColor = iconTint
-        titleLabel.textColor = isActiveHighlight && !isOverDarkBackdrop ? MarcoColors.destructive : normalColor
+        iconView.tintColor = .white
+        titleLabel.textColor = .white
     }
 
     @objc private func handleTapped() {
@@ -1038,6 +1072,7 @@ public final class VideoDetailViewController: UIViewController,
     private let store: AppStateStore
     private var activeSite: CmsSite
     private var video: CmsVideo
+    private var workMetadata: DetailWorkMetadata
     private var aggregatedSources: [WorkSourceRef]
     private var activeSourceId: String
     private let autoResumeHistory: WatchHistoryItem?
@@ -1068,7 +1103,10 @@ public final class VideoDetailViewController: UIViewController,
     private var currentPosterImage: UIImage?
     private var currentRawHeroImage: UIImage?
     private var hasLoadedRealPosterImage: Bool = false
-    private var activeSeriesOverride: SeriesScrapeOverride?
+    private var activeSeriesOverride: SeriesScrapeOverride? {
+        get { workMetadata.seriesOverride }
+        set { workMetadata.seriesOverride = newValue }
+    }
     private var activeEpisodeOverride: EpisodeScrapeOverride?
 
     private var selectedDepotOptionId: String = ""
@@ -1187,7 +1225,7 @@ public final class VideoDetailViewController: UIViewController,
     private let heroContainer = UIView()
     private let heroArtworkContainer = UIView()
     private var heroStageHeightConstraint: NSLayoutConstraint?
-    private let heroPosterImageView = UIImageView()
+    private let heroPosterImageView = SpatialPosterImageView()
     private let heroArtworkAlphaMaskLayer = CAGradientLayer()
     private let heroTopVignetteLayer = CAGradientLayer()
     private let heroReadabilityScrimLayer = CAGradientLayer()
@@ -1266,6 +1304,13 @@ public final class VideoDetailViewController: UIViewController,
     private let episodesCountLabel = UILabel()
     private let sortOrderButton = DetailCapsulePillButton()
     private let scrapeTriggerButton = DetailCapsulePillButton()
+    private let aiDetailAssistantButton = DetailCapsulePillButton()
+    private let aiInlineInsightCard = MarcoGlassSurfaceView(style: .chrome, cornerRadius: 14, isInteractive: true)
+    private let aiInlineInsightTitleLabel = UILabel()
+    private let aiInlineInsightBodyLabel = UILabel()
+    private let aiInlineInsightCloseButton = UIButton(type: .custom)
+    private var aiInlineInsightWrapper: UIView?
+    private var detailAiTask: Task<Void, Never>?
     private let paginationScroll = UIScrollView()
     private let paginationStack = UIStackView()
     private let expandingEpisodesPlaceholderCard = UIView()
@@ -1292,6 +1337,7 @@ public final class VideoDetailViewController: UIViewController,
         self.store = store
         self.activeSite = site
         self.video = video
+        self.workMetadata = DetailWorkMetadata(video: video, site: site)
         self.autoResumeHistory = autoResumeHistory
         self.onActorSearch = onActorSearch
         self.pendingLegacySharedSession = existingSharedSession
@@ -1366,6 +1412,7 @@ public final class VideoDetailViewController: UIViewController,
 
     deinit {
         detailTask?.cancel()
+        detailAiTask?.cancel()
         firstPaintWatchdogTask?.cancel()
         aggregationTask?.cancel()
         metadataScrapeTask?.cancel()
@@ -1423,7 +1470,7 @@ public final class VideoDetailViewController: UIViewController,
 
     public func injectSynopsisForTesting(_ text: String, expanded: Bool = false) {
         loadViewIfNeeded()
-        video.description = text
+        workMetadata.video.description = text
         if var ov = activeSeriesOverride {
             ov.synopsis = text
             activeSeriesOverride = ov
@@ -1776,6 +1823,7 @@ public final class VideoDetailViewController: UIViewController,
             onActorSearch: onActorSearch
         )
 
+        stage2VC.shareWorkMetadata(workMetadata)
         if let nav = navigationController {
             nav.pushViewController(stage2VC, animated: animated)
         } else {
@@ -1881,7 +1929,7 @@ public final class VideoDetailViewController: UIViewController,
             guard !Task.isCancelled, let self = self, self.isViewLoaded, self.view.window != nil else {
                 return
             }
-            StylizedTitleLogoService.shared.clearMissCache(for: self.video, override: self.activeSeriesOverride)
+            StylizedTitleLogoService.shared.clearMissCache(for: self.workMetadata.catalogueVideo, override: self.activeSeriesOverride)
             let needsDetailRecovery = self.video.lines.isEmpty
                 || self.orderedEpisodeIndices.isEmpty
                 || self.curatedResolutionFailed
@@ -1936,16 +1984,16 @@ public final class VideoDetailViewController: UIViewController,
             enterStage2MiniPlayer(animated: false)
         }
 
-        let driverId = tiltDriverId
         isRegisteredWithTiltDriver = true
-        DeviceTiltParallaxDriver.shared.register(id: driverId) { @MainActor [weak self] tilt in
-            guard let self = self else { return }
+        DeviceTiltParallaxDriver.shared.register(id: tiltDriverId, in: view) { [weak self] tilt in
+            guard let self = self, !self.isRotationTransitionInFlight else { return }
             self.currentTiltOffset = tilt
-            guard !self.isRotationTransitionInFlight else { return }
-            self.applyDetailThreePlaneParallax(
-                verticalScrollOffset: self.currentDetailScrollY,
-                tilt: tilt
-            )
+            if UIAccessibility.isReduceMotionEnabled {
+                self.applyDetailThreePlaneParallax(verticalScrollOffset: self.currentDetailScrollY, tilt: .zero)
+            } else if self.currentDetailScrollY <= self.currentHeroStageHeight || tilt == .zero {
+                self.heroPosterImageView.applyDepth(tilt.titleOffset)
+                self.depthTitleView.applyTitleTilt(tilt)
+            }
         }
     }
 
@@ -1956,6 +2004,7 @@ public final class VideoDetailViewController: UIViewController,
             DeviceTiltParallaxDriver.shared.unregister(id: tiltDriverId)
         }
         currentTiltOffset = .zero
+        heroPosterImageView.applyDepth(.zero)
         if let popGesture = navigationController?.interactivePopGestureRecognizer,
            popGesture.delegate === self
         {
@@ -1970,6 +2019,7 @@ public final class VideoDetailViewController: UIViewController,
         super.viewWillTransition(to: size, with: coordinator)
         guard isViewLoaded else { return }
         isRotationTransitionInFlight = true
+        currentTiltOffset = .zero
         coordinator.animate(alongsideTransition: { [weak self] _ in
             guard let self = self, self.isViewLoaded else { return }
             self.syncHeroHeightForCurrentBounds(targetSize: size)
@@ -2281,7 +2331,7 @@ public final class VideoDetailViewController: UIViewController,
         CATransaction.setDisableActions(true)
         defer { CATransaction.commit() }
 
-        heroPosterImageView.layer.transform = CATransform3DIdentity
+        heroPosterImageView.applyDepth(.zero, over: CATransform3DIdentity)
         mediaBadgeRow.layer.transform = CATransform3DIdentity
         heroMetaLabel.layer.transform = CATransform3DIdentity
         synopsisLabel.layer.transform = CATransform3DIdentity
@@ -2344,7 +2394,7 @@ public final class VideoDetailViewController: UIViewController,
         applyDetailThreePlaneParallax(verticalScrollOffset: offsetY, tilt: currentTiltOffset)
     }
 
-    /// Pure-GPU 120Hz 3-plane CATransform3D vertical parallax + gyro tilt (ZERO Auto Layout mutation).
+    /// Pure-GPU 120Hz 3-plane CATransform3D vertical parallax + gravity (ZERO Auto Layout mutation).
     private func applyDetailThreePlaneParallax(
         verticalScrollOffset offsetY: CGFloat,
         tilt: DeviceTiltParallaxDriver.TiltOffset
@@ -2365,7 +2415,7 @@ public final class VideoDetailViewController: UIViewController,
         )
 
         if UIAccessibility.isReduceMotionEnabled || isRotationTransitionInFlight {
-            heroPosterImageView.layer.transform = CATransform3DIdentity
+            heroPosterImageView.applyDepth(.zero, over: CATransform3DIdentity)
             mediaBadgeRow.layer.transform = CATransform3DIdentity
             heroMetaLabel.layer.transform = CATransform3DIdentity
             synopsisLabel.layer.transform = CATransform3DIdentity
@@ -2393,7 +2443,7 @@ public final class VideoDetailViewController: UIViewController,
         }
         let scaleTransform = CATransform3DMakeScale(scale, scale, 1.0)
         let translateTransform = CATransform3DMakeTranslation(0, ty, 0)
-        heroPosterImageView.layer.transform = CATransform3DConcat(scaleTransform, translateTransform)
+        heroPosterImageView.applyDepth(tilt.titleOffset, over: CATransform3DConcat(scaleTransform, translateTransform))
 
         // Plane 1 (midground metadata: mediaBadgeRow, heroMetaLabel, synopsisLabel, synopsisToggleHintLabel, z = +18)
         let midTy: CGFloat = offsetY < 0 ? (-offsetY * 0.06) : (-offsetY * 0.14)
@@ -4138,6 +4188,25 @@ public final class VideoDetailViewController: UIViewController,
         scrapeTriggerButton.titleEdgeInsets = UIEdgeInsets(top: 0, left: 2, bottom: 0, right: -2)
         scrapeTriggerButton.addTarget(self, action: #selector(handleOpenScrapeSheet), for: .touchUpInside)
 
+        aiDetailAssistantButton.setTitle("AI 导览", for: .normal)
+        aiDetailAssistantButton.setTitleColor(MarcoColors.accentTint, for: .normal)
+        aiDetailAssistantButton.setImage(
+            MarcoSymbols.image("wand.and.stars", pointSize: 11, weight: .semibold)?.withRenderingMode(.alwaysTemplate),
+            for: .normal
+        )
+        aiDetailAssistantButton.titleLabel?.font = UIFont.systemFont(ofSize: 12.0, weight: .semibold)
+        aiDetailAssistantButton.tintColor = MarcoColors.accentTint
+        aiDetailAssistantButton.backgroundColor = MarcoColors.accentTint.withAlphaComponent(0.16)
+        aiDetailAssistantButton.applyHairlineBorder(color: MarcoColors.accentTint.withAlphaComponent(0.45))
+        aiDetailAssistantButton.clipsToBounds = true
+        aiDetailAssistantButton.contentEdgeInsets = UIEdgeInsets(top: 6, left: 10, bottom: 6, right: 11)
+        aiDetailAssistantButton.imageEdgeInsets = UIEdgeInsets(top: 0, left: -2, bottom: 0, right: 2)
+        aiDetailAssistantButton.titleEdgeInsets = UIEdgeInsets(top: 0, left: 2, bottom: 0, right: -2)
+        aiDetailAssistantButton.accessibilityIdentifier = "marco.detail.ai_assistant_button"
+        aiDetailAssistantButton.isHidden = activeSite.isEffectivelyPrivate || store.isPrivacySpaceUnlocked
+        aiDetailAssistantButton.showsMenuAsPrimaryAction = true
+        aiDetailAssistantButton.menu = makeDetailAiAssistantMenu()
+
         let titleGroup = UIStackView(arrangedSubviews: [episodesHeaderLabel, episodesCountLabel])
         titleGroup.axis = .horizontal
         titleGroup.spacing = 6
@@ -4147,10 +4216,56 @@ public final class VideoDetailViewController: UIViewController,
         controlsSpacer.translatesAutoresizingMaskIntoConstraints = false
         controlsSpacer.heightAnchor.constraint(equalToConstant: 1).isActive = true
 
-        let controlsRow = UIStackView(arrangedSubviews: [titleGroup, controlsSpacer, scrapeTriggerButton, sortOrderButton])
+        let controlsRow = UIStackView(arrangedSubviews: [
+            titleGroup,
+            controlsSpacer,
+            aiDetailAssistantButton,
+            scrapeTriggerButton,
+            sortOrderButton,
+        ])
         controlsRow.axis = .horizontal
         controlsRow.spacing = 8
         controlsRow.alignment = .center
+
+        // Inline Collapsible AI Watch Brief & Episode Curation Result Card (non-modal!)
+        aiInlineInsightTitleLabel.translatesAutoresizingMaskIntoConstraints = false
+        aiInlineInsightTitleLabel.font = UIFont.systemFont(ofSize: 13, weight: .bold)
+        aiInlineInsightTitleLabel.textColor = .white
+        aiInlineInsightTitleLabel.numberOfLines = 1
+
+        aiInlineInsightCloseButton.translatesAutoresizingMaskIntoConstraints = false
+        aiInlineInsightCloseButton.setImage(MarcoSymbols.image("xmark", pointSize: 11, weight: .bold), for: .normal)
+        aiInlineInsightCloseButton.tintColor = UIColor.white.withAlphaComponent(0.75)
+        aiInlineInsightCloseButton.backgroundColor = UIColor.white.withAlphaComponent(0.10)
+        aiInlineInsightCloseButton.layer.cornerRadius = 11
+        aiInlineInsightCloseButton.addTarget(self, action: #selector(handleCloseInlineAiInsightTapped), for: .touchUpInside)
+
+        aiInlineInsightBodyLabel.translatesAutoresizingMaskIntoConstraints = false
+        aiInlineInsightBodyLabel.font = UIFont.systemFont(ofSize: 12.5, weight: .regular)
+        aiInlineInsightBodyLabel.textColor = UIColor.white.withAlphaComponent(0.88)
+        aiInlineInsightBodyLabel.numberOfLines = 0
+
+        aiInlineInsightCard.contentView.addSubview(aiInlineInsightTitleLabel)
+        aiInlineInsightCard.contentView.addSubview(aiInlineInsightCloseButton)
+        aiInlineInsightCard.contentView.addSubview(aiInlineInsightBodyLabel)
+        NSLayoutConstraint.activate([
+            aiInlineInsightCloseButton.topAnchor.constraint(equalTo: aiInlineInsightCard.contentView.topAnchor, constant: 10),
+            aiInlineInsightCloseButton.trailingAnchor.constraint(equalTo: aiInlineInsightCard.contentView.trailingAnchor, constant: -10),
+            aiInlineInsightCloseButton.widthAnchor.constraint(equalToConstant: 22),
+            aiInlineInsightCloseButton.heightAnchor.constraint(equalToConstant: 22),
+
+            aiInlineInsightTitleLabel.centerYAnchor.constraint(equalTo: aiInlineInsightCloseButton.centerYAnchor),
+            aiInlineInsightTitleLabel.leadingAnchor.constraint(equalTo: aiInlineInsightCard.contentView.leadingAnchor, constant: 12),
+            aiInlineInsightTitleLabel.trailingAnchor.constraint(lessThanOrEqualTo: aiInlineInsightCloseButton.leadingAnchor, constant: -8),
+
+            aiInlineInsightBodyLabel.topAnchor.constraint(equalTo: aiInlineInsightTitleLabel.bottomAnchor, constant: 6),
+            aiInlineInsightBodyLabel.leadingAnchor.constraint(equalTo: aiInlineInsightCard.contentView.leadingAnchor, constant: 12),
+            aiInlineInsightBodyLabel.trailingAnchor.constraint(equalTo: aiInlineInsightCard.contentView.trailingAnchor, constant: -12),
+            aiInlineInsightBodyLabel.bottomAnchor.constraint(equalTo: aiInlineInsightCard.contentView.bottomAnchor, constant: -11),
+        ])
+        let aiWrapper = wrapWithMargins(aiInlineInsightCard)
+        aiWrapper.isHidden = true
+        aiInlineInsightWrapper = aiWrapper
 
         // Multi-season pills row
         seasonSection.translatesAutoresizingMaskIntoConstraints = false
@@ -4258,6 +4373,7 @@ public final class VideoDetailViewController: UIViewController,
 
         let stack = UIStackView(arrangedSubviews: [
             wrapWithMargins(controlsRow),
+            aiWrapper,
             seasonSection,
             phWrapper,
             paginationScroll,
@@ -4333,7 +4449,7 @@ public final class VideoDetailViewController: UIViewController,
 
     private var isLiveRoomDetail: Bool {
         if activeSite.isLiveRoomSource { return true }
-        let displayVideo = effectiveVideoForDisplay
+        let displayVideo = workMetadata.catalogueVideo
         if displayVideo.remarks.contains("直播") { return true }
         let lines = video.lines
         guard !lines.isEmpty else { return false }
@@ -4441,6 +4557,8 @@ public final class VideoDetailViewController: UIViewController,
         renderEpisodesSection()
         startFirstPaintWatchdog()
 
+        let targetWork = workMetadata
+        let generation = detailFetchGeneration
         let targetVideo = video
         let sitesPool = store.visibleAvailableSites().filter {
             $0.isEffectivelyPrivate == store.isPrivacySpaceUnlocked
@@ -4456,13 +4574,14 @@ public final class VideoDetailViewController: UIViewController,
                 storage: storage,
                 onFirstMatchedCard: { [weak self] matchedSite, matchedCard in
                     Task { @MainActor [weak self] in
-                        guard let self = self, !self.hasReceivedFirstPlayableDetail else { return }
+                        guard let self, self.workMetadata === targetWork, self.detailFetchGeneration == generation,
+                              !self.hasReceivedFirstPlayableDetail else { return }
                         self.handleFirstMatchedCard(site: matchedSite, card: matchedCard)
                     }
                 },
                 onFirstPlayable: { [weak self] hitSite, hitDetail in
                     Task { @MainActor [weak self] in
-                        guard let self = self else { return }
+                        guard let self, self.workMetadata === targetWork, self.detailFetchGeneration == generation else { return }
                         self.firstPaintWatchdogTask?.cancel()
                         self.hasReceivedFirstPlayableDetail = true
                         self.isResolvingCurated = false
@@ -4491,7 +4610,7 @@ public final class VideoDetailViewController: UIViewController,
                 },
                 onAdditionalSource: { [weak self] extraRef in
                     Task { @MainActor [weak self] in
-                        guard let self = self else { return }
+                        guard let self, self.workMetadata === targetWork else { return }
                         guard !Self.isGuidePlaceholderSite(extraRef.site),
                               extraRef.site.isEffectivelyPrivate == self.store.isPrivacySpaceUnlocked
                         else { return }
@@ -4503,7 +4622,7 @@ public final class VideoDetailViewController: UIViewController,
             )
             guard !Task.isCancelled else { return }
             await MainActor.run { [weak self] in
-                guard let self = self else { return }
+                guard let self, self.workMetadata === targetWork, self.detailFetchGeneration == generation else { return }
                 self.firstPaintWatchdogTask?.cancel()
                 self.isResolvingCurated = false
                 if winner == nil && self.video.lines.isEmpty {
@@ -4531,45 +4650,7 @@ public final class VideoDetailViewController: UIViewController,
         removeGuidePlaceholderSources()
         _ = recordSourceIntoDepotPools(ref, insertAtFront: true)
 
-        // Hydrate any richer metadata from matchedCard without discarding curated poster/synopsis
-        var updatedPoster = false
-        if video.poster.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !matchedCard.poster.isEmpty {
-            video.poster = matchedCard.poster
-            updatedPoster = true
-        }
-        if video.backdropUrl.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !matchedCard.backdropUrl.isEmpty {
-            video.backdropUrl = matchedCard.backdropUrl
-            updatedPoster = true
-        }
-        if video.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !matchedCard.title.isEmpty {
-            video.title = matchedCard.title
-        }
-        if video.remarks.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !matchedCard.remarks.isEmpty {
-            video.remarks = matchedCard.remarks
-        }
-        if video.year.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !matchedCard.year.isEmpty {
-            video.year = matchedCard.year
-        }
-        if video.area.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !matchedCard.area.isEmpty {
-            video.area = matchedCard.area
-        }
-        if video.tag.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !matchedCard.tag.isEmpty {
-            video.tag = matchedCard.tag
-        }
-        if video.actor.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !matchedCard.actor.isEmpty {
-            video.actor = matchedCard.actor
-        }
-        if video.director.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !matchedCard.director.isEmpty {
-            video.director = matchedCard.director
-        }
-        if video.description.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !matchedCard.description.isEmpty {
-            video.description = matchedCard.description
-        }
-
         isExpandingPlaceholder = video.lines.isEmpty
-        if updatedPoster {
-            renderHeroPosterArtwork()
-        }
         renderHeroContent()
         renderCastSection()
         refreshRouteControlCard()
@@ -4674,29 +4755,11 @@ public final class VideoDetailViewController: UIViewController,
                     self.trySilentFallbackToNextCandidateSourceIfNeeded()
                     return
                 }
-                var mergedHydrated = hydrated
-                if mergedHydrated.description.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-                   !self.video.description.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                {
-                    mergedHydrated.description = self.video.description
-                }
-                if mergedHydrated.year.isEmpty, !self.video.year.isEmpty { mergedHydrated.year = self.video.year }
-                if mergedHydrated.area.isEmpty, !self.video.area.isEmpty { mergedHydrated.area = self.video.area }
-                if mergedHydrated.tag.isEmpty, !self.video.tag.isEmpty { mergedHydrated.tag = self.video.tag }
-                if (mergedHydrated.doubanScore ?? 0) <= 0 { mergedHydrated.doubanScore = self.video.doubanScore }
-                if (mergedHydrated.tmdbScore ?? 0) <= 0 { mergedHydrated.tmdbScore = self.video.tmdbScore }
-                if (mergedHydrated.rtScore ?? 0) <= 0 { mergedHydrated.rtScore = self.video.rtScore }
-                if (mergedHydrated.rtAudienceScore ?? 0) <= 0 { mergedHydrated.rtAudienceScore = self.video.rtAudienceScore }
-                if (mergedHydrated.imdbScore ?? 0) <= 0 { mergedHydrated.imdbScore = self.video.imdbScore }
-                if (mergedHydrated.metacriticScore ?? 0) <= 0 { mergedHydrated.metacriticScore = self.video.metacriticScore }
-                if (mergedHydrated.traktScore ?? 0) <= 0 { mergedHydrated.traktScore = self.video.traktScore }
-                if (mergedHydrated.letterboxdScore ?? 0) <= 0 { mergedHydrated.letterboxdScore = self.video.letterboxdScore }
-
-                let hasPlayableEpisodes = mergedHydrated.lines.contains(where: { !$0.episodes.isEmpty })
+                let hasPlayableEpisodes = hydrated.lines.contains(where: { !$0.episodes.isEmpty })
                 self.hasReceivedFirstPlayableDetail = hasPlayableEpisodes
                 self.isExpandingPlaceholder = false
-                self.video = mergedHydrated
-                self.sourceDetailCache[targetSourceId] = mergedHydrated
+                self.video = hydrated
+                self.sourceDetailCache[targetSourceId] = hydrated
                 if !self.hasUserExplicitlySelectedLine {
                     self.selectedLineIndex = 0
                 }
@@ -4750,7 +4813,8 @@ public final class VideoDetailViewController: UIViewController,
             historyLineId: hist?.lineId,
             historyLineName: hist?.line,
             preferredLineKeyword: prefs.preferredLine,
-            loggedInDrives: loggedIn
+            loggedInDrives: loggedIn,
+            routeCosts: PlaybackRouteMonitor.costs(site: activeSite, depot: selectedDepotOptionId, lines: video.lines)
         )
         if hasUserExplicitlySelectedLine {
             userSelectedLineSnapshot = SelectedLineSnapshot.capture(from: video.lines, index: selectedLineIndex)
@@ -4921,21 +4985,15 @@ public final class VideoDetailViewController: UIViewController,
         let isPriv = activeSite.isEffectivelyPrivate || store.isPrivacySpaceUnlocked
         guard !isPriv else { return }
 
-        let displayVideo = effectiveVideoForDisplay
+        let displayVideo = workMetadata.catalogueVideo
         let parsed = CanonicalTitleCleaner.parse(displayVideo.title, year: displayVideo.year)
         let lookupTitle = parsed.cleanedTitle.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !lookupTitle.isEmpty else { return }
         let lookupYear = parsed.extractedYear ?? (displayVideo.year.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : displayVideo.year)
 
-        let hasSynopsis = !displayVideo.description.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        let hasRatings = (displayVideo.doubanScore ?? 0) > 0 || (displayVideo.tmdbScore ?? 0) > 0 || (displayVideo.rtScore ?? 0) > 0
-        let dedupKey = "\(lookupTitle.lowercased())|\(lookupYear ?? "")"
-        if enrichedDetailHeroKey == dedupKey && hasSynopsis && hasRatings {
-            return
-        }
-        if enrichedDetailHeroKey == dedupKey && detailHeroEnrichmentTask != nil {
-            return
-        }
+        let metadata = workMetadata
+        let dedupKey = "\(metadata.video.id)|\(lookupTitle.lowercased())|\(lookupYear ?? "")"
+        guard enrichedDetailHeroKey != dedupKey else { return }
         enrichedDetailHeroKey = dedupKey
 
         let prefs = store.storage.preferences()
@@ -4951,8 +5009,8 @@ public final class VideoDetailViewController: UIViewController,
         let storage = store.storage
         let preferAnime = AnimeContextResolver.resolve(video: displayVideo, override: activeSeriesOverride).isAnime
         let subjectIdHint: String? = {
-            if displayVideo.id.hasPrefix("curated:") {
-                let tail = displayVideo.id.components(separatedBy: ":").last ?? ""
+            if metadata.video.id.hasPrefix("curated:") {
+                let tail = metadata.video.id.components(separatedBy: ":").last ?? ""
                 if !tail.isEmpty && tail.allSatisfy(\.isNumber) { return tail }
             }
             return nil
@@ -4960,11 +5018,6 @@ public final class VideoDetailViewController: UIViewController,
 
         detailHeroEnrichmentTask?.cancel()
         detailHeroEnrichmentTask = Task { [weak self] in
-            defer {
-                Task { @MainActor [weak self] in
-                    self?.detailHeroEnrichmentTask = nil
-                }
-            }
             let session = URLSession.shared
             async let doubanTask = StylizedTitleLogoService.resolveDoubanFastMetadata(
                 title: displayVideo.title,
@@ -5009,59 +5062,68 @@ public final class VideoDetailViewController: UIViewController,
                 Double?, Double?, Int?, Int?, Double?, Int?, Double?, Double?,
                 String?
             ) -> Void = { [weak self] synopsis, year, area, tag, douban, tmdb, rt, rtAud, imdb, mc, trakt, lb, backdrop in
-                guard let self = self else { return }
+                guard let self, !Task.isCancelled, self.workMetadata === metadata,
+                      self.enrichedDetailHeroKey == dedupKey, !self.store.isPrivacySpaceUnlocked,
+                      !self.activeSite.isEffectivelyPrivate else { return }
                 var changed = false
                 if let s = synopsis?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty,
-                   self.video.description.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                   metadata.video.description.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 {
-                    self.video.description = s
+                    metadata.video.description = s
                     changed = true
                 }
                 if let y = year?.trimmingCharacters(in: .whitespacesAndNewlines), !y.isEmpty,
-                   self.video.year.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                   metadata.video.year.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 {
-                    self.video.year = y
+                    metadata.video.year = y
                     changed = true
                 }
                 if let a = area?.trimmingCharacters(in: .whitespacesAndNewlines), !a.isEmpty,
-                   self.video.area.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                   metadata.video.area.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 {
-                    self.video.area = a
+                    metadata.video.area = a
                     changed = true
                 }
                 if let t = tag?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty,
-                   self.video.tag.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                   metadata.video.tag.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 {
-                    self.video.tag = t
+                    metadata.video.tag = t
                     changed = true
                 }
                 if let b = backdrop?.trimmingCharacters(in: .whitespacesAndNewlines), !b.isEmpty,
-                   self.video.backdropUrl.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                   metadata.video.backdropUrl.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 {
-                    self.video.backdropUrl = b
+                    metadata.video.backdropUrl = b
                     changed = true
                 }
-                if let d = douban, d > 0, (self.video.doubanScore ?? 0) <= 0 { self.video.doubanScore = d; changed = true }
-                if let tm = tmdb, tm > 0, (self.video.tmdbScore ?? 0) <= 0 { self.video.tmdbScore = tm; changed = true }
-                if let r = rt, r > 0, (self.video.rtScore ?? 0) <= 0 { self.video.rtScore = r; changed = true }
-                if let ra = rtAud, ra > 0, (self.video.rtAudienceScore ?? 0) <= 0 { self.video.rtAudienceScore = ra; changed = true }
-                if let im = imdb, im > 0, (self.video.imdbScore ?? 0) <= 0 { self.video.imdbScore = im; changed = true }
-                if let m = mc, m > 0, (self.video.metacriticScore ?? 0) <= 0 { self.video.metacriticScore = m; changed = true }
-                if let tr = trakt, tr > 0, (self.video.traktScore ?? 0) <= 0 { self.video.traktScore = tr; changed = true }
-                if let l = lb, l > 0, (self.video.letterboxdScore ?? 0) <= 0 { self.video.letterboxdScore = l; changed = true }
+                if let d = douban, d > 0, (metadata.video.doubanScore ?? 0) <= 0 { metadata.video.doubanScore = d; changed = true }
+                if let tm = tmdb, tm > 0, (metadata.video.tmdbScore ?? 0) <= 0 { metadata.video.tmdbScore = tm; changed = true }
+                if let r = rt, r > 0, (metadata.video.rtScore ?? 0) <= 0 { metadata.video.rtScore = r; changed = true }
+                if let ra = rtAud, ra > 0, (metadata.video.rtAudienceScore ?? 0) <= 0 { metadata.video.rtAudienceScore = ra; changed = true }
+                if let im = imdb, im > 0, (metadata.video.imdbScore ?? 0) <= 0 { metadata.video.imdbScore = im; changed = true }
+                if let m = mc, m > 0, (metadata.video.metacriticScore ?? 0) <= 0 { metadata.video.metacriticScore = m; changed = true }
+                if let tr = trakt, tr > 0, (metadata.video.traktScore ?? 0) <= 0 { metadata.video.traktScore = tr; changed = true }
+                if let l = lb, l > 0, (metadata.video.letterboxdScore ?? 0) <= 0 { metadata.video.letterboxdScore = l; changed = true }
+                if let dm = doubanMeta {
+                    if metadata.video.actor.isEmpty && !dm.actors.isEmpty { metadata.video.actor = dm.actors; changed = true }
+                    if metadata.video.director.isEmpty && !dm.directors.isEmpty { metadata.video.director = dm.directors; changed = true }
+                }
                 if changed {
                     self.renderHeroContent()
+                    self.renderCastSection()
+                    metadata.onEnriched?()
                 }
             }
 
-            let stage1Synopsis = (doubanMeta?.intro.isEmpty == false ? doubanMeta?.intro : resolvedTmdbMeta?.overview)
-            let stage1Year = (doubanMeta?.year.isEmpty == false ? doubanMeta?.year : resolvedTmdbMeta?.year)
-            let stage1Area = (doubanMeta?.area.isEmpty == false ? doubanMeta?.area : resolvedTmdbMeta?.area)
-            let stage1Tag: String? = {
-                if let g = doubanMeta?.genres, !g.isEmpty { return g }
-                if let g = resolvedTmdbMeta?.genres, !g.isEmpty { return g }
-                return nil
-            }()
+            let editorial = HeroEditorialMetadataResolver.resolve(
+                video: metadata.video, doubanMeta: doubanMeta, tmdbMeta: resolvedTmdbMeta,
+                curatedGenreFallback: CuratedDiscoveryService.genreFor(metadata.video)
+            )
+            let stage1Synopsis = [doubanMeta?.intro, resolvedTmdbMeta?.overview]
+                .compactMap { $0 }.map(HeroEditorialMetadataResolver.meaningfulText).first { !$0.isEmpty }
+            let stage1Year: String? = editorial.year
+            let stage1Area = editorial.countryArea
+            let stage1Tag = editorial.genres.joined(separator: " · ")
             await applyPatch(
                 stage1Synopsis,
                 stage1Year,
@@ -5189,9 +5251,9 @@ public final class VideoDetailViewController: UIViewController,
         guard !isPriv else { return }
         guard let line = currentActiveLine, !line.episodes.isEmpty else { return }
 
-        let displayVideo = effectiveVideoForDisplay
+        let displayVideo = workMetadata.catalogueVideo
         let lookupTitle = effectiveDisplayTitle
-        let lookupYear = activeSeriesOverride?.matchedYear.isEmpty == false ? activeSeriesOverride!.matchedYear : displayVideo.year
+        let lookupYear = displayVideo.year
         let lookupArea = displayVideo.area
         let lookupTag = displayVideo.tag
         let wantMotionComic = SeriesScraperService.isMotionComic(
@@ -5246,6 +5308,8 @@ public final class VideoDetailViewController: UIViewController,
                     }
                 }
                 self.episodeMetaByNumber = map
+                SeriesCalendar.shared.record(store: self.store, site: self.activeSite, video: self.effectiveVideoForDisplay,
+                                             season: seasonNum, episodes: map, series: epCount > 1)
                 if !stills.isEmpty {
                     self.fallbackStillUrls = stills
                 }
@@ -5292,12 +5356,13 @@ public final class VideoDetailViewController: UIViewController,
 
     // MARK: - Line Sorting, Overrides & Episode Ordering
 
-    private func loadScrapeOverrides() {
-        activeSeriesOverride = SeriesScrapeSheetViewController.loadSeriesOverride(
-            storage: store.storage,
-            site: activeSite,
-            video: video
-        )
+    private func loadScrapeOverrides(reloadSeries: Bool = false) {
+        if !workMetadata.loadedSeriesOverride || reloadSeries {
+            activeSeriesOverride = SeriesScrapeSheetViewController.loadSeriesOverride(
+                storage: store.storage, site: activeSite, video: video
+            )
+            workMetadata.loadedSeriesOverride = true
+        }
         activeEpisodeOverride = SeriesScrapeSheetViewController.loadEpisodeOverride(
             storage: store.storage,
             site: activeSite,
@@ -5353,7 +5418,8 @@ public final class VideoDetailViewController: UIViewController,
             historyLineId: hist?.lineId,
             historyLineName: hist?.line,
             preferredLineKeyword: prefLine,
-            loggedInDrives: loggedIn
+            loggedInDrives: loggedIn,
+            routeCosts: PlaybackRouteMonitor.costs(site: activeSite, depot: selectedDepotOptionId, lines: video.lines)
         )
         if hasUserExplicitlySelectedLine {
             userSelectedLineSnapshot = SelectedLineSnapshot.capture(from: video.lines, index: selectedLineIndex)
@@ -5424,26 +5490,17 @@ public final class VideoDetailViewController: UIViewController,
         {
             return matched
         }
-        let cleaned = CanonicalTitleCleaner.clean(video.title)
-        return cleaned.isEmpty ? video.title : cleaned
+        let title = workMetadata.video.title
+        let cleaned = CanonicalTitleCleaner.clean(title)
+        return cleaned.isEmpty ? title : cleaned
     }
 
-    private var effectiveVideoForDisplay: CmsVideo {
-        var v = video
-        if let ov = activeSeriesOverride {
-            if !ov.matchedTitle.isEmpty { v.title = ov.matchedTitle }
-            if !ov.matchedYear.isEmpty { v.year = ov.matchedYear }
-            if !ov.posterUrl.isEmpty { v.poster = ov.posterUrl }
-            if !ov.backdropUrl.isEmpty { v.backdropUrl = ov.backdropUrl }
-            if !ov.logoUrl.isEmpty { v.logoUrl = ov.logoUrl }
-            if !ov.synopsis.isEmpty { v.description = ov.synopsis }
-            if let ds = ov.doubanScore, ds > 0 { v.doubanScore = ds }
-        }
-        return v
+    var effectiveVideoForDisplay: CmsVideo {
+        workMetadata.displayVideo(for: video)
     }
 
     private var resolvedSeriesBackdropFallbackUrl: String {
-        let displayVideo = effectiveVideoForDisplay
+        let displayVideo = workMetadata.catalogueVideo
         let candidates: [String?] = [
             displayVideo.backdropUrl,
             activeSeriesOverride?.backdropUrl,
@@ -5528,7 +5585,7 @@ public final class VideoDetailViewController: UIViewController,
     // MARK: - Section Rendering
 
     private func renderAllSections() {
-        renderHeroPosterArtwork()
+        renderHeroPosterArtwork(preserveExistingOnScreen: true)
         renderHeroContent()
         renderFloatingActions()
         updateStatusBanner()
@@ -5551,9 +5608,9 @@ public final class VideoDetailViewController: UIViewController,
         preserveExistingOnScreen: Bool = false,
         targetSize: CGSize? = nil
     ) {
-        let displayVideo = effectiveVideoForDisplay
+        let displayVideo = workMetadata.catalogueVideo
         let isPrivate = activeSite.isEffectivelyPrivate || store.isPrivacySpaceUnlocked
-        let siteHeaders = activeSite.headers
+        let siteHeaders = workMetadata.artworkHeaders
         let snapshot = currentPostureSnapshot(targetSize: targetSize)
         let isPad = snapshot.isPad || UIDevice.current.userInterfaceIdiom == .pad
         let heroMaxPixelDimension: CGFloat = isPad ? 2800 : 2600
@@ -5777,7 +5834,7 @@ public final class VideoDetailViewController: UIViewController,
                 .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
                 .first { !$0.isEmpty && $0 != posterUrl }
 
-            let hasOriginalPoster = !video.poster.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            let hasOriginalPoster = !workMetadata.video.poster.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 || !posterUrl.isEmpty
             let token = PosterImageLoader.shared.loadTextlessKeyArt(
                 title: lookupTitle,
@@ -6037,7 +6094,7 @@ public final class VideoDetailViewController: UIViewController,
         snapshot: MarcoPostureSnapshot,
         targetSize: CGSize? = nil
     ) {
-        let displayVideo = effectiveVideoForDisplay
+        let displayVideo = workMetadata.catalogueVideo
         let isPriv = activeSite.isEffectivelyPrivate || store.isPrivacySpaceUnlocked
         let containerW = Double(effectiveHeroContainerWidth(targetSize: targetSize))
         let maxW: CGFloat
@@ -6090,7 +6147,7 @@ public final class VideoDetailViewController: UIViewController,
         depthTitleView.configure(
             video: displayVideo,
             override: activeSeriesOverride,
-            headers: activeSite.headers,
+            headers: workMetadata.artworkHeaders,
             tmdbApiKey: store.storage.tmdbApiKey(),
             isPrivate: isPriv,
             maxWidth: maxW,
@@ -6101,7 +6158,7 @@ public final class VideoDetailViewController: UIViewController,
     }
 
     private func renderHeroContent() {
-        let displayVideo = effectiveVideoForDisplay
+        let displayVideo = workMetadata.catalogueVideo
         let snapshot = currentPostureSnapshot()
         let isLeftAligned = usesLeftAlignedHeroEditorial(for: snapshot)
         let availableW = effectiveHeroSafeContentWidth()
@@ -6119,17 +6176,21 @@ public final class VideoDetailViewController: UIViewController,
 
         mediaBadgeRow.alignment = isLeftAligned ? .left : .center
         mediaBadgeRow.onDarkBackdrop = isHeroOverCinemaBackdrop
+        let options = store.storage.preferences().heroMetadataDisplayOptions
         mediaBadgeRow.configure(
             video: displayVideo,
             line: currentActiveLine,
             maxBadges: 6,
-            compact: true
+            compact: true,
+            ratingOptions: options
         )
 
-        var metaParts: [String] = []
-        if !displayVideo.year.isEmpty { metaParts.append(displayVideo.year) }
-        if !displayVideo.area.isEmpty { metaParts.append(displayVideo.area) }
-        if !displayVideo.tag.isEmpty { metaParts.append(displayVideo.tag) }
+        let metaParts = [
+            options.showMediaCategory ? displayVideo.mediaCategory : "",
+            options.showCountryArea ? displayVideo.area : "",
+            options.showGenres ? displayVideo.tag : "",
+            options.showYear ? displayVideo.year : "",
+        ].filter { !$0.isEmpty }
         heroMetaLabel.text = metaParts.joined(separator: " · ")
         heroMetaLabel.isHidden = metaParts.isEmpty
 
@@ -6254,7 +6315,7 @@ public final class VideoDetailViewController: UIViewController,
     }
 
     private func renderCastSection() {
-        let displayVideo = effectiveVideoForDisplay
+        let displayVideo = workMetadata.catalogueVideo
         let isPrivate = store.isPrivacySpaceUnlocked || activeSite.isEffectivelyPrivate
         castSectionView.isSitePrivate = activeSite.isEffectivelyPrivate
         castSectionView.onSelectCastMember = { [weak self] member in
@@ -6905,7 +6966,7 @@ public final class VideoDetailViewController: UIViewController,
         }
     }
 
-    private func switchToSource(_ ref: WorkSourceRef, silent: Bool = false) {
+    func switchToSource(_ ref: WorkSourceRef, silent: Bool = false) {
         if !silent {
             MarcoHaptics.selection()
         }
@@ -6927,10 +6988,8 @@ public final class VideoDetailViewController: UIViewController,
             return
         }
 
-        if nextVideo.poster != video.poster {
-            hasLoadedRealPosterImage = false
-            currentPosterImage = nil
-        }
+        isResolvingCurated = false
+        curatedResolutionFailed = false
         activeSourceId = ref.id
         activeSite = ref.site
         video = nextVideo
@@ -6957,6 +7016,9 @@ public final class VideoDetailViewController: UIViewController,
         }
         activeSite = item.site
         video = item.video
+        detailHeroEnrichmentTask?.cancel()
+        enrichedDetailHeroKey = ""
+        workMetadata = DetailWorkMetadata(video: item.video, site: item.site)
         let ref = WorkSourceRef(site: item.site, video: item.video, identity: WorkAggregationService.extractIdentity(from: item.video))
         activeSourceId = ref.id
         _ = recordSourceIntoDepotPools(ref, insertAtFront: true)
@@ -6972,6 +7034,7 @@ public final class VideoDetailViewController: UIViewController,
         loadScrapeOverrides()
         applyLineSortingAndScrape()
         renderAllSections()
+        triggerDetailHeroMetadataEnrichmentIfNeeded()
         fetchDetailForCurrentSite()
     }
 
@@ -7012,6 +7075,11 @@ public final class VideoDetailViewController: UIViewController,
             video: effectiveVideoForDisplay,
             isPrivateSpace: isPrivateContext
         )
+        if nowFav {
+            SeriesCalendar.shared.record(store: store, site: activeSite, video: effectiveVideoForDisplay,
+                                         season: selectedInLineSeasonNumber ?? 1, episodes: episodeMetaByNumber,
+                                         series: (currentActiveLine?.episodes.count ?? 0) > 1)
+        }
         if isPrivateContext {
             NotificationCenter.default.post(name: .marcoStateDidChange, object: store)
         } else {
@@ -7050,11 +7118,209 @@ public final class VideoDetailViewController: UIViewController,
             episodes: activeLine?.episodes ?? []
         ) { [weak self] in
             guard let self = self else { return }
-            self.loadScrapeOverrides()
+            self.loadScrapeOverrides(reloadSeries: true)
             self.episodeMetaByNumber.removeAll()
             self.rebuildEpisodeOrderingForCurrentLine()
             self.renderAllSections()
             self.triggerAsyncEpisodeMetadataEnrichment()
+        }
+    }
+
+    private func makeDetailAiAssistantMenu() -> UIMenu {
+        let briefAction = UIAction(
+            title: "✨ AI 零剧透看点导览（页内展开）",
+            image: MarcoSymbols.image("sparkles", pointSize: 14)
+        ) { [weak self] _ in
+            self?.runInlineAiWatchBrief()
+        }
+        let curateAction = UIAction(
+            title: "🗂️ AI 智能整理杂乱集序与标准剧名",
+            image: MarcoSymbols.image("list.number", pointSize: 14)
+        ) { [weak self] _ in
+            self?.runAiCurateMessyEpisodes()
+        }
+        return UIMenu(
+            title: "AI 详情页助手",
+            image: MarcoSymbols.image("wand.and.stars", pointSize: 14),
+            children: [briefAction, curateAction]
+        )
+    }
+
+    @objc private func handleCloseInlineAiInsightTapped() {
+        MarcoHaptics.selection()
+        detailAiTask?.cancel()
+        UIView.animate(withDuration: 0.2) {
+            self.aiInlineInsightWrapper?.isHidden = true
+            self.view.layoutIfNeeded()
+        }
+    }
+
+    private func checkDetailAiPrerequisite() -> Bool {
+        if activeSite.isEffectivelyPrivate || store.isPrivacySpaceUnlocked {
+            showAlert(title: "隐私空间安全熔断", message: "隐私空间已硬性禁用外部 AI 联网请求。")
+            return false
+        }
+        guard store.isAiLabUnlocked else {
+            showAlert(title: "AI 观影实验室未解锁", message: "请前往「设置 → AI 观影实验室」输入口令解锁后即可使用。")
+            return false
+        }
+        guard store.hasUsableAiCredentials() else {
+            showAlert(title: "尚未配置 AI 模型", message: "请前往「设置 → AI 观影实验室 → AI 模型与账号配置」填入 API Key 或完成 OAuth 授权。")
+            return false
+        }
+        var cfg = store.storage.aiConfig()
+        if !cfg.enabled {
+            cfg.enabled = true
+            store.storage.saveAiConfig(cfg)
+        }
+        return true
+    }
+
+    private func presentInlineAiInsightCard(title: String, body: String) {
+        aiInlineInsightTitleLabel.text = title
+        aiInlineInsightBodyLabel.text = body
+        if aiInlineInsightWrapper?.isHidden == true {
+            UIView.animate(withDuration: 0.22) {
+                self.aiInlineInsightWrapper?.isHidden = false
+                self.view.layoutIfNeeded()
+            }
+        }
+    }
+
+    private func runInlineAiWatchBrief() {
+        MarcoHaptics.selection()
+        guard checkDetailAiPrerequisite() else { return }
+        detailAiTask?.cancel()
+        let work = workMetadata.catalogueVideo
+        let titleSnap = effectiveDisplayTitle
+        let yearSnap = work.year
+        let areaSnap = work.area
+        let actorSnap = work.actor
+        let typeSnap = work.tag.isEmpty ? work.remarks : work.tag
+        let descSnap = work.description
+
+        presentInlineAiInsightCard(
+            title: "✨ 正在生成《\(titleSnap)》零剧透导览…",
+            body: "AI 影评导览员正在提炼核心看点与背景设定（严格零剧透）…"
+        )
+        detailAiTask = Task { [weak self] in
+            guard let self = self else { return }
+            do {
+                let brief = try await self.store.aiService.generateWatchBrief(
+                    title: titleSnap,
+                    year: yearSnap,
+                    area: areaSnap,
+                    actors: actorSnap,
+                    genreOrRemarks: typeSnap,
+                    overview: descSnap,
+                    isPrivateSpace: false
+                )
+                guard !Task.isCancelled else { return }
+                await MainActor.run {
+                    var lines: [String] = [brief.oneLineHook]
+                    if !brief.highlights.isEmpty {
+                        lines.append("")
+                        for h in brief.highlights.prefix(4) {
+                            lines.append("• \(h)")
+                        }
+                    }
+                    if !brief.backgroundContext.isEmpty {
+                        lines.append("")
+                        for b in brief.backgroundContext.prefix(2) {
+                            lines.append("📖 \(b)")
+                        }
+                    }
+                    if !brief.viewingNote.isEmpty {
+                        lines.append("\n💡 观赏建议：\(brief.viewingNote)")
+                    }
+                    self.presentInlineAiInsightCard(
+                        title: "✨ AI 零剧透看点导览",
+                        body: lines.joined(separator: "\n")
+                    )
+                }
+            } catch is CancellationError {
+                return
+            } catch {
+                guard !Task.isCancelled else { return }
+                await MainActor.run {
+                    self.presentInlineAiInsightCard(
+                        title: "✨ AI 零剧透看点导览",
+                        body: "生成失败：\(AiService.redactSecret(error.localizedDescription))"
+                    )
+                }
+            }
+        }
+    }
+
+    private func runAiCurateMessyEpisodes() {
+        MarcoHaptics.selection()
+        guard checkDetailAiPrerequisite() else { return }
+        guard let line = currentActiveLine, !line.episodes.isEmpty else {
+            showAlert(title: "暂无可整理分集", message: "当前线路还没有分集数据。")
+            return
+        }
+        detailAiTask?.cancel()
+        let rawTitle = effectiveDisplayTitle
+        let yearSnap = workMetadata.catalogueVideo.year
+        let epsSnap = line.episodes
+
+        presentInlineAiInsightCard(
+            title: "🗂️ AI 正在智能分析分集命名与集序…",
+            body: "正在识别正片、花絮与集号偏移，完成后自动校准刮削剧名与排序…"
+        )
+        detailAiTask = Task { [weak self] in
+            guard let self = self else { return }
+            do {
+                let plan = try await self.store.aiService.curateMessyEpisodes(
+                    rawSeriesTitle: rawTitle,
+                    year: yearSnap,
+                    episodes: epsSnap,
+                    isPrivateSpace: false
+                )
+                guard !Task.isCancelled else { return }
+                await MainActor.run {
+                    let key = SeriesScrapeSheetViewController.seriesOverrideKey(site: self.activeSite, video: self.video)
+                    var map = self.store.storage.seriesScrapeOverrides()
+                    var existing = map[key] ?? SeriesScrapeOverride(
+                        matchedTitle: plan.canonicalTitle,
+                        matchedYear: yearSnap,
+                        isTv: epsSnap.count > 1
+                    )
+                    if !plan.canonicalTitle.isEmpty {
+                        existing.matchedTitle = plan.canonicalTitle
+                    }
+                    existing.episodeOffset = plan.episodeOffset
+                    existing.sortByScrapedEpisode = true
+                    existing.hideSpecials = !plan.specialIndices.isEmpty
+                    existing.updatedAtMs = Int64(Date().timeIntervalSince1970 * 1000)
+                    map[key] = existing
+                    self.store.storage.saveSeriesScrapeOverrides(map)
+
+                    self.loadScrapeOverrides(reloadSeries: true)
+                    self.episodeMetaByNumber.removeAll()
+                    self.rebuildEpisodeOrderingForCurrentLine()
+                    self.renderAllSections()
+                    self.triggerAsyncEpisodeMetadataEnrichment()
+
+                    let offsetNote = plan.episodeOffset == 0 ? "无偏移" : "集号偏移 \(plan.episodeOffset)"
+                    let specialNote = plan.specialIndices.isEmpty ? "" : " · 自动折叠 \(plan.specialIndices.count) 条花絮/特典"
+                    MarcoHaptics.success()
+                    self.presentInlineAiInsightCard(
+                        title: "🗂️ AI 分集校准已生效",
+                        body: "标准剧名：《\(plan.canonicalTitle)》（第 \(plan.seasonNumber) 季 · \(offsetNote)\(specialNote)）\n\(plan.summaryZh)"
+                    )
+                }
+            } catch is CancellationError {
+                return
+            } catch {
+                guard !Task.isCancelled else { return }
+                await MainActor.run {
+                    self.presentInlineAiInsightCard(
+                        title: "🗂️ AI 分集校准失败",
+                        body: AiService.redactSecret(error.localizedDescription)
+                    )
+                }
+            }
         }
     }
 
@@ -7447,7 +7713,22 @@ public final class VideoDetailViewController: UIViewController,
         ) { [weak self] _ in
             self?.handleVerticalDockRefreshDetail()
         }
-        return [routeAction, scrapeAction, refreshAction]
+        if activeSite.isEffectivelyPrivate || store.isPrivacySpaceUnlocked {
+            return [routeAction, scrapeAction, refreshAction]
+        }
+        let aiBriefAction = UIAction(
+            title: "AI 零剧透导览",
+            image: MarcoSymbols.image("wand.and.stars", pointSize: 15, weight: .medium)
+        ) { [weak self] _ in
+            self?.runInlineAiWatchBrief()
+        }
+        let aiCurateAction = UIAction(
+            title: "AI 智能整理集序",
+            image: MarcoSymbols.image("list.number", pointSize: 15, weight: .medium)
+        ) { [weak self] _ in
+            self?.runAiCurateMessyEpisodes()
+        }
+        return [routeAction, aiBriefAction, aiCurateAction, scrapeAction, refreshAction]
     }
 
     private func handleVerticalDockFocusRouteSelector() {

@@ -167,8 +167,7 @@ final class PersonalNetdiskBrowser {
                         ? NetdiskStore.DRIVE_UC_TV
                         : (extended ? driveKey : NetdiskStore.normalizeDriveKey(driveKey));
         if (provider.isEmpty()) return;
-        final String name =
-                ucTv ? "UC TV 多端加速" : NetdiskCookieSync.displayNameForDrive(provider);
+        final String name = ucTv ? "UC TV 多端加速" : NetdiskCookieSync.displayNameForDrive(provider);
 
         final MobileTheme.Palette p = MobileTheme.of(a);
         final NetdiskAuthService authService = new NetdiskAuthService();
@@ -293,8 +292,7 @@ final class PersonalNetdiskBrowser {
                                                             ucTv
                                                                     ? "UC TV 多端加速已开启，正在同步至片源"
                                                                     : (syncAfterLogin
-                                                                            ? name
-                                                                                    + "登录成功，正在同步至片源"
+                                                                            ? name + "登录成功，正在同步至片源"
                                                                             : name
                                                                                     + "登录成功，可在云盘中心同步至片源"));
                                                     Runnable afterPrimarySync =
@@ -564,7 +562,9 @@ final class PersonalNetdiskBrowser {
                         rankBadge.setTypeface(null, Typeface.BOLD);
                         rankBadge.setGravity(Gravity.CENTER);
                         rankBadge.setBackground(
-                                isFirst ? MobileTheme.accentPillBg(a, 999) : MobileTheme.pillBg(a, false, 999));
+                                isFirst
+                                        ? MobileTheme.accentPillBg(a, 999)
+                                        : MobileTheme.pillBg(a, false, 999));
                         LinearLayout.LayoutParams rbLp =
                                 new LinearLayout.LayoutParams(a.dp(26), a.dp(26));
                         rbLp.rightMargin = a.dp(10);
@@ -1627,7 +1627,8 @@ final class PersonalNetdiskBrowser {
         btn.setSingleLine(true);
         btn.setEllipsize(TextUtils.TruncateAt.END);
         btn.setPadding(a.dp(12), a.dp(8), a.dp(12), a.dp(8));
-        btn.setBackground(primary ? MobileTheme.accentPillBg(a, 999) : MobileTheme.pillBg(a, false, 999));
+        btn.setBackground(
+                primary ? MobileTheme.accentPillBg(a, 999) : MobileTheme.pillBg(a, false, 999));
         MobileMotion.bindPress(btn, 0.95f);
         return btn;
     }

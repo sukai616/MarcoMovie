@@ -918,8 +918,7 @@ public final class Batch3MobileChecks {
                                 ex,
                                 401,
                                 "application/json",
-                                "{\"error\":\"Invalid API key\"}"
-                                        .getBytes(StandardCharsets.UTF_8));
+                                "{\"error\":\"Invalid API key\"}".getBytes(StandardCharsets.UTF_8));
                     }
                 });
         mdbServer.start();

@@ -276,6 +276,13 @@ public final class AppStateStore {
         // 7. Load merged CMS config (with site overrides applied) & active site without redundant cold-start broadcast.
         reloadConfig(postNotification: false)
 
+        SeriesCalendar.shared.reconcile(self)
+        NotificationCenter.default.addObserver(forName: .marcoStateDidChange, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                if let self { SeriesCalendar.shared.reconcile(self) }
+            }
+        }
+
         // 7b. Refresh cached netdisk count on external state changes (skip when reloadConfig/sync already refreshed it).
         NotificationCenter.default.addObserver(
             forName: .marcoStateDidChange,
@@ -316,7 +323,7 @@ public final class AppStateStore {
             let bgDuration = max(0, Date().timeIntervalSince(enteredAt))
             foregroundRecoveryTask?.cancel()
             foregroundRecoveryTask = Task.detached(priority: .userInitiated) {
-                let shouldRotateUpstream = bgDuration >= 5.0
+                let shouldRotateUpstream = bgDuration >= 3.0
                 async let headerReboundTask = headerProxyRef.recoverAfterForegroundResume(
                     rotateUpstream: shouldRotateUpstream
                 )
@@ -324,26 +331,19 @@ public final class AppStateStore {
                     rotateUpstream: shouldRotateUpstream
                 )
                 async let smbReboundTask = SmbMediaStreamProxy.shared.recoverAfterForegroundResume()
-                async let catpawReboundTask = CatpawSourceHost.shared.onAppResumed()
-                async let pythonReboundTask = PythonSourceHost.shared.onAppResumed()
-                async let jsProxyReboundTask = cmsClientRef.recoverLocalProxiesAfterForegroundResume()
 
                 let headerRebound = await headerReboundTask
                 let rangeRebound = await rangeReboundTask
                 let smbRebound = await smbReboundTask
-                let catpawRebound = await catpawReboundTask
-                let pythonRebound = await pythonReboundTask
-                let jsProxyRebound = await jsProxyReboundTask
-                let anyProxyRebound = headerRebound || rangeRebound || smbRebound || catpawRebound || pythonRebound || jsProxyRebound
+                let mediaProxyRebound = headerRebound || rangeRebound || smbRebound
 
-                if bgDuration >= 8.0 || anyProxyRebound {
+                if bgDuration >= 8.0 || mediaProxyRebound {
                     cmsClientRef.resetNetworkConnectionsAndPools(drainScriptHosts: false)
                     PlaybackStreamPrewarmer.shared.invalidateAll()
                 }
-                if MarcoBuildCapabilities.hasCatpaw {
-                    _ = await CatpawSourceHost.shared.syncNetdiskConfig(from: storageRef)
-                }
 
+                // Notify active players immediately (<40ms) without waiting up to 6.0s on NodeMobile/Python
+                // script-host loopback restarts so foreground playback resumes instantaneously.
                 await MainActor.run {
                     NotificationCenter.default.post(
                         name: .marcoAppDidRecoverFromBackground,
@@ -353,12 +353,23 @@ public final class AppStateStore {
                             "headerProxyRebound": headerRebound,
                             "rangeProxyRebound": rangeRebound,
                             "smbProxyRebound": smbRebound,
-                            "catpawRebound": catpawRebound,
-                            "pythonRebound": pythonRebound,
-                            "jsProxyRebound": jsProxyRebound,
-                            "anyProxyRebound": anyProxyRebound,
+                            "catpawRebound": false,
+                            "pythonRebound": false,
+                            "jsProxyRebound": false,
+                            "anyProxyRebound": mediaProxyRebound,
                         ]
                     )
+                }
+
+                // Recover script hosts & netdisk config asynchronously off the playback resume critical path.
+                Task.detached(priority: .utility) {
+                    async let catpawTask = CatpawSourceHost.shared.onAppResumed()
+                    async let pythonTask = PythonSourceHost.shared.onAppResumed()
+                    async let jsTask = cmsClientRef.recoverLocalProxiesAfterForegroundResume()
+                    _ = await (catpawTask, pythonTask, jsTask)
+                    if MarcoBuildCapabilities.hasCatpaw {
+                        _ = await CatpawSourceHost.shared.syncNetdiskConfig(from: storageRef)
+                    }
                 }
             }
             return
@@ -373,28 +384,36 @@ public final class AppStateStore {
         }
     }
 
-    /// Verifies every loopback streaming proxy is healthy (and rebinds any XNU-reclaimed socket)
+    /// Verifies loopback streaming proxies are healthy (and rebinds any XNU-reclaimed socket)
     /// before retrying playback or switching lines/sources after an error or background stall.
-    public func ensurePlaybackProxiesHealthyForReload(rotatePools: Bool = false) async {
+    public func ensurePlaybackProxiesHealthyForReload(
+        rotatePools: Bool = false,
+        includeScriptHosts: Bool = false
+    ) async {
         let headerProxyRef = headerProxy
         let rangeProxyRef = rangeProxy
         let cmsClientRef = cmsClient
         async let headerReboundTask = headerProxyRef.recoverAfterForegroundResume(rotateUpstream: rotatePools)
         async let rangeReboundTask = rangeProxyRef.recoverAfterForegroundResume(rotateUpstream: rotatePools)
         async let smbReboundTask = SmbMediaStreamProxy.shared.recoverAfterForegroundResume()
-        async let catpawReboundTask = CatpawSourceHost.shared.onAppResumed()
-        async let pythonReboundTask = PythonSourceHost.shared.onAppResumed()
-        async let jsProxyReboundTask = cmsClientRef.recoverLocalProxiesAfterForegroundResume()
 
-        let (headerRebound, rangeRebound, smbRebound, catpawRebound, pythonRebound, jsProxyRebound) = await (
+        let (headerRebound, rangeRebound, smbRebound) = await (
             headerReboundTask,
             rangeReboundTask,
-            smbReboundTask,
-            catpawReboundTask,
-            pythonReboundTask,
-            jsProxyReboundTask
+            smbReboundTask
         )
-        let anyRebound = headerRebound || rangeRebound || smbRebound || catpawRebound || pythonRebound || jsProxyRebound
+        var anyRebound = headerRebound || rangeRebound || smbRebound
+        if includeScriptHosts {
+            async let catpawReboundTask = CatpawSourceHost.shared.onAppResumed()
+            async let pythonReboundTask = PythonSourceHost.shared.onAppResumed()
+            async let jsProxyReboundTask = cmsClientRef.recoverLocalProxiesAfterForegroundResume()
+            let (catpawRebound, pythonRebound, jsProxyRebound) = await (
+                catpawReboundTask,
+                pythonReboundTask,
+                jsProxyReboundTask
+            )
+            anyRebound = anyRebound || catpawRebound || pythonRebound || jsProxyRebound
+        }
         if rotatePools || anyRebound {
             cmsClientRef.resetNetworkConnectionsAndPools(drainScriptHosts: false)
             PlaybackStreamPrewarmer.shared.invalidateAll()
@@ -776,10 +795,10 @@ public final class AppStateStore {
     }
 
     public func selectSite(_ site: CmsSite, postStateNotification: Bool = true) {
-        let previousSiteKey = activeSite?.key
+        let previousSite = activeSite
         activeSite = site
-        if !isSimulatorDemoMode, let previousSiteKey, previousSiteKey != site.key {
-            cmsClient.abortInFlightScriptHosts(resetRuntimePools: false)
+        if !isSimulatorDemoMode, let previousSite, previousSite != site {
+            cmsClient.abortScriptHosts(for: previousSite)
         }
         if !isSimulatorDemoMode && (isPrivacySpaceUnlocked || !site.isEffectivelyPrivate) {
             storage.updatePreferences { prefs in
@@ -1427,6 +1446,96 @@ public final class AppStateStore {
         return saved.entry
     }
 
+    /// Overwrite-saves an edited existing `SubscriptionEntry` in place (preserving its `id`,
+    /// `enabled` state, `isPrivate` scope, and physical card position) from either an edited
+    /// remote URL or edited local JSON/multi-depot/M3U text.
+    @discardableResult
+    public func overwriteSubscription(
+        _ existing: SubscriptionEntry,
+        name: String,
+        group: String,
+        urlInput: String?,
+        rawContentInput: String?
+    ) async throws -> SubscriptionEntry {
+        let effectivePrivate = existing.isEffectivelyPrivate
+        let trimmedGroup = group.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveGroup = trimmedGroup.isEmpty
+            ? (effectivePrivate ? "隐私分组" : "默认分组")
+            : trimmedGroup
+        let trimmedCustomName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let fallbackName = trimmedCustomName.isEmpty ? existing.name : trimmedCustomName
+
+        let resolved: ResolvedSubscriptionInput
+        if let rawUrl = urlInput?.trimmingCharacters(in: .whitespacesAndNewlines), !rawUrl.isEmpty {
+            resolved = try await cmsClient.resolveSubscriptionInput(
+                urlInput: rawUrl,
+                defaultGroup: effectiveGroup,
+                isPrivate: effectivePrivate,
+                defaultName: fallbackName,
+                perRequestTimeoutSeconds: 5.0,
+                concurrentUaRace: true
+            )
+        } else if let rawText = rawContentInput?.trimmingCharacters(in: .whitespacesAndNewlines), !rawText.isEmpty {
+            resolved = try await cmsClient.resolveSubscriptionInput(
+                rawTextInput: rawText,
+                defaultGroup: effectiveGroup,
+                isPrivate: effectivePrivate,
+                defaultName: fallbackName,
+                perRequestTimeoutSeconds: 5.0,
+                concurrentUaRace: true
+            )
+        } else {
+            throw MarcoError.invalidFormat("请输入有效的订阅源地址或配置内容")
+        }
+
+        let displayName: String = {
+            if !trimmedCustomName.isEmpty { return trimmedCustomName }
+            if !existing.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return existing.name
+            }
+            if !resolved.depots.isEmpty {
+                return resolved.activeDepotName.isEmpty ? "多仓订阅" : "\(resolved.activeDepotName) 多仓"
+            }
+            if let host = URL(string: resolved.origin)?.host, !host.isEmpty { return host }
+            return "订阅源"
+        }()
+
+        // Purge any cached depot-switch snapshots tied to this subscription ID before overwriting.
+        let prefix = "\(existing.id)|"
+        for k in Array(cachedDepotSwitchByKey.keys) where k.hasPrefix(prefix) {
+            cachedDepotSwitchByKey.removeValue(forKey: k)
+        }
+
+        let storageRef = storage
+        let targetId = existing.id
+        let keepEnabled = existing.enabled
+        let saved = try await Task.detached(priority: .userInitiated) {
+            let result = try storageRef.upsertSubscription(
+                id: targetId,
+                name: displayName,
+                url: resolved.origin,
+                rawContent: resolved.rawContent,
+                group: effectiveGroup,
+                isPrivate: effectivePrivate,
+                enabled: keepEnabled,
+                warehouseUrl: resolved.warehouseUrl,
+                activeDepotUrl: resolved.activeDepotUrl,
+                activeDepotName: resolved.activeDepotName,
+                depots: resolved.depots,
+                replaceDepotMetadata: true
+            )
+            _ = storageRef.mergedConfig()
+            return result
+        }.value
+
+        finalizeSubscriptionMutation(
+            savedEntry: saved.entry,
+            savedConfig: saved.config,
+            focusSubscriptionSites: false
+        )
+        return saved.entry
+    }
+
     @discardableResult
     public func switchDepot(_ depot: CmsDepot, for subscription: SubscriptionEntry) async throws -> SubscriptionEntry {
         let effectiveWarehouse = subscription.warehouseUrl.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -1470,7 +1579,7 @@ public final class AppStateStore {
 
         let targetCacheKey = Self.depotSwitchCacheKey(subscriptionId: subscription.id, depotUrl: targetDepotUrl)
         if !isSimulatorDemoMode {
-            cmsClient.abortInFlightScriptHosts(resetRuntimePools: false)
+            cmsClient.abortScriptHosts(subscriptionId: subscription.id)
         }
         let resolved: ResolvedSubscriptionInput
         if let cached = cachedDepotSwitchByKey[targetCacheKey] {
