@@ -33,7 +33,6 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -1499,10 +1498,6 @@ final class MobileSearchPage {
                 merged, clean, phonetic, numeric, !cached.isEmpty());
     }
 
-    static void clearCachedResults() {
-        invalidateSession();
-    }
-
     static SearchSession startSession(
             long pageToken,
             String keyword,
@@ -1932,6 +1927,7 @@ final class MobileSearchPage {
                     boolean pan = searchChannelMode[0] == PanSearchHub.MODE_PAN_SEARCH;
                     selectSearchSegment(a, vodTabPill, !pan);
                     selectSearchSegment(a, panTabPill, pan);
+                    modeRow.setVisibility(!pan ? View.VISIBLE : View.GONE);
                     subscriptionExtras.setVisibility(!pan && hasScope ? View.VISIBLE : View.GONE);
                     groupSlot.setVisibility(
                             !pan && groupSlot.getChildCount() > 0 ? View.VISIBLE : View.GONE);
@@ -2459,6 +2455,15 @@ final class MobileSearchPage {
                             return;
                         }
                         statusText.setText(session.status());
+                        if (suggestScroll.getVisibility() != View.GONE) {
+                            suggestScroll.setVisibility(View.GONE);
+                        }
+                        if (statusRow.getVisibility() != View.VISIBLE) {
+                            statusRow.setVisibility(View.VISIBLE);
+                        }
+                        if (resultsStage.getVisibility() != View.VISIBLE) {
+                            resultsStage.setVisibility(View.VISIBLE);
+                        }
                         // Append-only snapshot: preserve arrival order so already-displayed cards
                         // and scroll positions NEVER jump back to the top when new sources finish!
                         List<Hit> snapshot = session.snapshotHits();
@@ -2894,6 +2899,7 @@ final class MobileSearchPage {
                 });
 
         final boolean[] suppressSuggestWatcher = {false};
+        final boolean[] searchSubmittedSuppressSuggest = {false};
         final AtomicInteger suggestSeq = new AtomicInteger(0);
         final Future<?>[] offlineSuggestFuture = {null};
         final Future<?>[] onlineSuggestFuture = {null};
@@ -3123,6 +3129,7 @@ final class MobileSearchPage {
                         return;
                     }
 
+                    final boolean sessionExactMode = !isPanModeNow && exactMode[0];
                     final SearchSession session =
                             startSession(
                                     pageTokenHolder[0],
@@ -3132,7 +3139,7 @@ final class MobileSearchPage {
                                     a.engineEpoch,
                                     a.generation,
                                     searchable.size(),
-                                    exactMode[0]);
+                                    sessionExactMode);
                     pageTokenHolder[0] = session.pageToken;
                     session.bind(owner, session.pageToken, a.generation, onBatchUi);
                     displayedSession[0] = session;
@@ -3169,7 +3176,7 @@ final class MobileSearchPage {
                                     searchable.size(), perSourceTimeoutMs, poolCap);
                     final TvSearchContext searchCtx =
                             new TvSearchContext(a.config, a.privateMode, a.engineEpoch);
-                    final boolean filterSpam = searchable.size() > 1;
+                    final boolean filterSpam = !isPanModeNow && searchable.size() > 1;
                     final String normalizedCacheQuery = SearchRanking.normalizeFuzzyTitle(q);
 
                     final SearchCoordinator coordinator =
@@ -3333,12 +3340,21 @@ final class MobileSearchPage {
                         PanSearchHub.showConfigDialog(a, null);
                         return;
                     }
+                    searchSubmittedSuppressSuggest[0] = true;
+                    suppressSuggestWatcher[0] = true;
+                    try {
+                        input.clearComposingText();
+                        hideSoftKeyboard(a, input);
+                    } finally {
+                        suppressSuggestWatcher[0] = false;
+                    }
                     dismissSuggestions.run();
+                    statusRow.setVisibility(View.VISIBLE);
+                    resultsStage.setVisibility(View.VISIBLE);
                     final long request = beginResolution();
                     pageTokenHolder[0] = request;
                     displayedSession[0] = null;
                     syncSearchControls.run();
-                    hideSoftKeyboard(a, input);
                     saveSearchHistory(a, q);
                     renderHistory.run();
                     if (!a.privateMode && a.phonetic != null) {
@@ -3381,6 +3397,7 @@ final class MobileSearchPage {
                     resolveSearchTargetsAsync(
                             a,
                             activeConfig,
+                            panModeLaunch,
                             sites -> {
                                 if (request == PAGE_TOKEN.get()
                                         && generation == a.generation
@@ -3467,12 +3484,19 @@ final class MobileSearchPage {
                     }
                     // Pure ASCII initials not yet in local/cached suggestions: resolve quickly
                     // online before fanning out to spiders (aligned with TV explicit submit).
+                    searchSubmittedSuppressSuggest[0] = true;
+                    suppressSuggestWatcher[0] = true;
+                    try {
+                        input.clearComposingText();
+                        hideSoftKeyboard(a, input);
+                    } finally {
+                        suppressSuggestWatcher[0] = false;
+                    }
                     dismissSuggestions.run();
                     final long request = beginResolution();
                     pageTokenHolder[0] = request;
                     displayedSession[0] = null;
                     syncSearchControls.run();
-                    hideSoftKeyboard(a, input);
                     statusText.setText("正在联想片名「" + clean + "」…");
                     final Cms.Config activeConfig = a.config;
                     final TvSearchContext scope =
@@ -3542,6 +3566,9 @@ final class MobileSearchPage {
 
         final SuggestRenderAction renderSuggestPanel =
                 (queryLabel, loadingOnline) -> {
+                    if (searchSubmittedSuppressSuggest[0]) {
+                        return;
+                    }
                     final String cleanQ = queryLabel == null ? "" : queryLabel.trim();
                     if (cleanQ.isEmpty()) {
                         dismissSuggestions.run();
@@ -3888,16 +3915,27 @@ final class MobileSearchPage {
 
         input.addTextChangedListener(
                 new android.text.TextWatcher() {
-                    @Override
-                    public void beforeTextChanged(
-                            CharSequence s, int start, int count, int after) {}
+                    private String prevText = "";
 
                     @Override
-                    public void onTextChanged(CharSequence s, int start, int before, int count) {}
+                    public void beforeTextChanged(
+                            CharSequence s, int start, int count, int after) {
+                        prevText = s == null ? "" : s.toString();
+                    }
+
+                    @Override
+                    public void onTextChanged(CharSequence s, int start, int before, int count) {
+                        if (!suppressSuggestWatcher[0]) {
+                            String cur = s == null ? "" : s.toString();
+                            if (!cur.equals(prevText)) {
+                                searchSubmittedSuppressSuggest[0] = false;
+                            }
+                        }
+                    }
 
                     @Override
                     public void afterTextChanged(android.text.Editable s) {
-                        if (suppressSuggestWatcher[0]) return;
+                        if (suppressSuggestWatcher[0] || searchSubmittedSuppressSuggest[0]) return;
                         scheduleLiveSuggestions.accept(s == null ? "" : s.toString());
                     }
                 });
@@ -4473,9 +4511,15 @@ final class MobileSearchPage {
         card.addView(t, new LinearLayout.LayoutParams(-1, -2));
 
         card.setOnClickListener(
-                v ->
+                v -> {
+                    if ("folder".equalsIgnoreCase(h.video.tag)
+                            || a.shouldBypassDetailTransition(h.site, h.video)) {
+                        MobileHomePage.openVideoOrFolder(a, h.site, h.video);
+                    } else {
                         MobilePosterTransition.openDetailFromCard(
-                                a, h.site, h.video, pic, 10f, false));
+                                a, h.site, h.video, pic, 10f, false);
+                    }
+                });
         return card;
     }
 
@@ -5431,8 +5475,15 @@ final class MobileSearchPage {
     }
 
     private static void resolveSearchTargetsAsync(
-            final MainActivity a, final Cms.Config activeConfig, final SiteListCallback cb) {
+            final MainActivity a,
+            final Cms.Config activeConfig,
+            final boolean isPanMode,
+            final SiteListCallback cb) {
         final List<Cms.Site> allAvailable = collectAvailableSearchableSites(a, activeConfig);
+        if (isPanMode) {
+            cb.onReady(allAvailable);
+            return;
+        }
         final ScopeSearchGroupState activeGrpState = currentInMemoryGroupState();
         final SearchSourceGroup activeGroup = activeGrpState.activeGroup();
         final Set<String> effectivePinned =
