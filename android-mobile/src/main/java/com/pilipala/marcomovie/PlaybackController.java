@@ -11,7 +11,12 @@ import android.view.ViewGroup;
 import android.view.WindowManager;
 import android.widget.FrameLayout;
 import android.widget.TextView;
+
 import com.pilipala.marcomovie.hud.EpisodeHoldSwitchOverlay;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -21,8 +26,6 @@ import java.util.WeakHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
-import org.json.JSONArray;
-import org.json.JSONObject;
 
 /**
  * Playback resolution (direct, plugin/JS player, web resolver, magnet stream), player page
@@ -2749,6 +2752,7 @@ final class PlaybackController {
                             resolvedTmdbKey,
                             resolvedDoubanId,
                             resolvedYear);
+            WatchHistory.attachSourceContext(a.playingBookmark, s, a.config, a.configOrigin);
             a.lastBookmarkSave = nowMs;
             final WatchHistory.Entry snapshot = cloneBookmark(a.playingBookmark);
             if (a.prefs != null && snapshot != null) {
@@ -2806,7 +2810,7 @@ final class PlaybackController {
                                         && a.prefs.getInt(Prefs.DECODER_MODE, 0) != 2;
                         annotateBlurayIsoPreflight(ep.url, playUrl, ep, nativeDovi);
                         annotateDolbyVisionPreflight(
-                                playUrl,
+                                (ep.url != null ? ep.url : "") + " " + playUrl,
                                 ep.name,
                                 lineNameSnap,
                                 v != null ? v.title : "",
@@ -3389,6 +3393,7 @@ final class PlaybackController {
         final String cloudLeaseId;
         final VideoOutput.RetainedSurface retainedSurface;
         final boolean hasDetailOrigin;
+        final boolean introAlreadyHandled;
 
         LivePlayerHandoff(
                 MoviePlayer player,
@@ -3471,6 +3476,42 @@ final class PlaybackController {
                 String cloudLeaseId,
                 VideoOutput.RetainedSurface retainedSurface,
                 boolean hasDetailOrigin) {
+            this(
+                    player,
+                    site,
+                    video,
+                    line,
+                    rawEpisode,
+                    resolvedEpisode,
+                    enginePlan,
+                    playing,
+                    videoWidth,
+                    videoHeight,
+                    hdrVideo,
+                    compatibleOutput,
+                    cloudLeaseId,
+                    retainedSurface,
+                    hasDetailOrigin,
+                    true);
+        }
+
+        LivePlayerHandoff(
+                MoviePlayer player,
+                Cms.Site site,
+                Cms.Video video,
+                Cms.Line line,
+                Cms.Episode rawEpisode,
+                Cms.Episode resolvedEpisode,
+                EnginePlan enginePlan,
+                boolean playing,
+                int videoWidth,
+                int videoHeight,
+                boolean hdrVideo,
+                boolean compatibleOutput,
+                String cloudLeaseId,
+                VideoOutput.RetainedSurface retainedSurface,
+                boolean hasDetailOrigin,
+                boolean introAlreadyHandled) {
             this.player = player;
             this.site = site;
             this.video = video;
@@ -3486,6 +3527,7 @@ final class PlaybackController {
             this.cloudLeaseId = cloudLeaseId == null ? "" : cloudLeaseId;
             this.retainedSurface = retainedSurface;
             this.hasDetailOrigin = hasDetailOrigin;
+            this.introAlreadyHandled = introAlreadyHandled;
         }
     }
 
@@ -3761,6 +3803,26 @@ final class PlaybackController {
         int returnTmdbId = media != null ? media.optInt("_tmdbId") : 0;
         boolean returnIsTv = media == null || media.optBoolean("_isTv", true);
         int returnSeasonNum = media != null ? media.optInt("_seasonNum", 1) : 1;
+        if (returnTmdbId <= 0 && session.video != null) {
+            String tmdbKey = MobileDetailScreen.activeTmdbKeyForVideo(session.site, session.video);
+            if (tmdbKey != null && tmdbKey.startsWith("tv:")) {
+                try {
+                    returnTmdbId = Integer.parseInt(tmdbKey.substring(3));
+                    returnIsTv = true;
+                } catch (NumberFormatException ignored) {
+                }
+            } else if (tmdbKey != null && tmdbKey.startsWith("movie:")) {
+                try {
+                    returnTmdbId = Integer.parseInt(tmdbKey.substring(6));
+                    returnIsTv = false;
+                } catch (NumberFormatException ignored) {
+                }
+            }
+            SeasonParser.SeasonMeta sm = SeasonParser.parseSeasonMeta(session.video.title);
+            if (sm != null && sm.seasonNumber > 0) {
+                returnSeasonNum = sm.seasonNumber;
+            }
+        }
         a.inlineReturnBlurayLeaseId = returningBlurayLeaseId;
         MoviePlayer livePlayer = null;
         EnginePlan livePlan = null;
@@ -3801,16 +3863,7 @@ final class PlaybackController {
             setShortDramaMode(a, false);
             releasePlayer(a, a.inlineReturnLeaseId, returningBlurayLeaseId);
             a.applyMobileSystemBars(false);
-            boolean restorePortraitPhone = resolveSmallestWidthDp(a) < 600f;
-            a.setRequestedOrientation(
-                    restorePortraitPhone
-                            ? android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
-                            : android.content.pm.ActivityInfo.SCREEN_ORIENTATION_USER);
-            if (restorePortraitPhone && a.usableWidth > a.usableHeight && a.usableHeight > 0) {
-                int width = a.usableWidth;
-                a.usableWidth = a.usableHeight;
-                a.usableHeight = width;
-            }
+            a.unlockPortraitThenRestoreUserOrientation();
             MainActivity.Screen previous = a.back.peek();
             if (previous != null && previous.mobileDetail) {
                 a.current = a.back.pop();
@@ -4064,6 +4117,7 @@ final class PlaybackController {
                             resolvedTmdbKey,
                             resolvedDoubanId,
                             resolvedYear);
+            WatchHistory.attachSourceContext(a.playingBookmark, s, a.config, a.configOrigin);
             a.lastBookmarkSave = nowMs;
             final WatchHistory.Entry snapshot = cloneBookmark(a.playingBookmark);
             if (a.prefs != null && snapshot != null) {
@@ -4536,7 +4590,11 @@ final class PlaybackController {
                 scheduleFullscreenLiveHealthyReset(a, ticket, sessionId, ready, ep);
             }
         }
-        controls.prepared(true);
+        if (handoff.introAlreadyHandled) {
+            controls.prepared(true);
+        } else {
+            controls.prepared(false);
+        }
         int vw = handoff.videoWidth > 0 ? handoff.videoWidth : ready.getVideoWidth();
         int vh = handoff.videoHeight > 0 ? handoff.videoHeight : ready.getVideoHeight();
         if (vw > 0 && vh > 0) {
@@ -4601,7 +4659,7 @@ final class PlaybackController {
                                                     && a.prefs.getInt(Prefs.DECODER_MODE, 0) != 2;
                                     annotateBlurayIsoPreflight(ep.url, playUrl, ep, nativeDovi);
                                     annotateDolbyVisionPreflight(
-                                            playUrl,
+                                            (ep.url != null ? ep.url : "") + " " + playUrl,
                                             ep.name,
                                             lineNameSnap,
                                             v != null ? v.title : "",
@@ -6207,7 +6265,8 @@ final class PlaybackController {
     static final String MEDIA_KEY_MPV_FD_RETRY = "_mpvFdRetry";
     private static final java.util.regex.Pattern DOLBY_VISION_TOKEN_PATTERN =
             java.util.regex.Pattern.compile(
-                    "(?:杜比视界|Dolby[\\s._\\-]*Vision|\\bDoVi\\b|\\bdvhe\\b|\\bdvh1\\b|"
+                    "(?:杜比视界|Dolby[\\s._\\-]*Vision|(?:^|[^a-z0-9])(?:DoVi|dvhe|dvh1)(?:$|[^a-z0-9])|"
+                            + "(?:4K|2160p|HDR)[\\s._\\-]*杜比(?!全景|音效|音频)|杜比[\\s._\\-]*(?:4K|2160p|HDR)|"
                             + "(?:^|[\\s._\\-\\[\\(【（])DV(?=$|[\\s._\\-\\]\\)】）]))",
                     java.util.regex.Pattern.CASE_INSENSITIVE);
     private static final int LOCAL_HLS_INSPECT_MAX_CHILDREN = 32;
@@ -6883,8 +6942,8 @@ final class PlaybackController {
 
     /**
      * Authoritative fullscreen playback ownership check verified on the main thread before creating
-     * or starting a fullscreen player. Prevents a delayed offline/network prepare task from creating
-     * or starting playback after the user leaves fullscreen (including returning to cached
+     * or starting a fullscreen player. Prevents a delayed offline/network prepare task from
+     * creating or starting playback after the user leaves fullscreen (including returning to cached
      * {@link MobileRootShell}) or launches a newer playback session.
      */
     static boolean isFullscreenSessionActive(MainActivity a, int ticket, int sessionId) {
@@ -6929,10 +6988,9 @@ final class PlaybackController {
     }
 
     /**
-     * Runs player instantiation and attachment on the main thread ONLY when {@code ownership}
-     * still holds at commit time. This guarantees a stale background prepare task can never
-     * construct a process-singleton player (such as {@link MpvPlayer}) and release a newer active
-     * session.
+     * Runs player instantiation and attachment on the main thread ONLY when {@code ownership} still
+     * holds at commit time. This guarantees a stale background prepare task can never construct a
+     * process-singleton player (such as {@link MpvPlayer}) and release a newer active session.
      */
     static <P> void commitPreparedLaunchOnMain(
             MainThreadDispatcher mainThread,
@@ -7217,8 +7275,8 @@ final class PlaybackController {
     }
 
     /**
-     * Advances the shared engine fallback ladder ({@code Proxy->Direct -> MPV -> Media3 -> Media3 SW
-     * -> System -> MPV}) when {@code autoSwitchKernel} is enabled. For Dolby Vision Profile 5 on
+     * Advances the shared engine fallback ladder ({@code Proxy->Direct -> MPV -> Media3 -> Media3
+     * SW -> System -> MPV}) when {@code autoSwitchKernel} is enabled. For Dolby Vision Profile 5 on
      * devices lacking native DV hardware codecs, skips Media3 SW and Android {@code MediaPlayer}
      * (which produces purple/green IPT-PQ-C2 corruption) and escalates directly to MPV.
      */

@@ -16,6 +16,9 @@ import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
+
+import org.json.JSONObject;
+
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
@@ -29,23 +32,23 @@ import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
-import org.json.JSONObject;
 
 /**
- * In-place Ceramic cascading route switcher popover (子仓 → 片源 → 线路) and live multi-source
- * streaming session for {@link MobileDetailScreen}, modeled after iOS {@code
+ * In-place Ceramic cascading route switcher popover (子仓 → 片源 → 线路) and live multi-source streaming
+ * session for {@link MobileDetailScreen}, modeled after iOS {@code
  * CinemaCascadingRouteSheetController} + {@code streamPlayableDetailAcrossSites}.
  *
  * <p>Key guarantees:
+ *
  * <ul>
  *   <li>Opening any work (including curated home posters) streams searches concurrently across ALL
- *       searchable subscription sources (including non-{@code changeable} sites and &gt;16 sources),
- *       immediately displaying the first fetched playable source while continuing to discover
- *       alternative sources in the background.
+ *       searchable subscription sources (including non-{@code changeable} sites and &gt;16
+ *       sources), immediately displaying the first fetched playable source while continuing to
+ *       discover alternative sources in the background.
  *   <li>Tapping route/source switch on the detail page opens a Ceramic floating popover bubble
  *       instead of jumping away to the Search page.
- *   <li>Selecting a sub-depot (子仓) or a source (片源) without choosing a specific route (线路)
- *       defaults to pulling matching resources across ALL routes within that sub-depot or source.
+ *   <li>Selecting a sub-depot (子仓) or a source (片源) without choosing a specific route (线路) defaults
+ *       to pulling matching resources across ALL routes within that sub-depot or source.
  * </ul>
  */
 final class MobileDetailRoutePicker {
@@ -108,6 +111,7 @@ final class MobileDetailRoutePicker {
         volatile boolean finished;
         volatile int completedCount;
         volatile int totalCount;
+        volatile int waveGen;
         volatile CuratedSourceRace.StreamHandle activeHandle;
         volatile Runnable activeRaceCleanup;
 
@@ -146,6 +150,16 @@ final class MobileDetailRoutePicker {
         }
 
         synchronized void cancelActiveWave() {
+            waveGen++;
+            searching = false;
+            for (java.util.Iterator<Map.Entry<String, Integer>> it =
+                            siteStatus.entrySet().iterator();
+                    it.hasNext(); ) {
+                Map.Entry<String, Integer> en = it.next();
+                if (en.getValue() != null && en.getValue() == SITE_LOADING) {
+                    it.remove();
+                }
+            }
             CuratedSourceRace.StreamHandle h = activeHandle;
             activeHandle = null;
             Runnable cleanup = activeRaceCleanup;
@@ -167,6 +181,7 @@ final class MobileDetailRoutePicker {
 
     /**
      * Resolves the cascading selection mode:
+     *
      * <ul>
      *   <li>{@link #MODE_SPECIFIC_LINE}: user picked an explicit line index (&gt;= 0).
      *   <li>{@link #MODE_SOURCE_ALL_ROUTES}: user picked a specific source without a specific line
@@ -816,12 +831,13 @@ final class MobileDetailRoutePicker {
     private static final Pattern WORK_MOVIE_PATTERN =
             Pattern.compile(
                     "(?i)(?:电影|剧情片|动作片|喜剧片|爱情片|科幻片|恐怖片|战争片|灾难片|悬疑片|武侠片|古装片|犯罪片|奇幻片|冒险片|惊悚片|纪录片|蓝光电影|院线电影)");
-    private static final Pattern FOUR_DIGIT_YEAR_PATTERN = Pattern.compile("\\b((?:19|20)\\d{2})\\b");
+    private static final Pattern FOUR_DIGIT_YEAR_PATTERN =
+            Pattern.compile("\\b((?:19|20)\\d{2})\\b");
 
     /**
      * Pure-JVM work media-kind classifier separating Anime, Live-Action TV Drama, Movie, and
-     * Variety so same-title works (e.g. 2026 Anime {@code 雪中悍刀行} vs 2021 Live-Action Drama
-     * {@code 雪中悍刀行}) never cross-contaminate across sources or caches.
+     * Variety so same-title works (e.g. 2026 Anime {@code 雪中悍刀行} vs 2021 Live-Action Drama {@code
+     * 雪中悍刀行}) never cross-contaminate across sources or caches.
      */
     static int classifyWorkMediaKind(Cms.Video video, String siteName) {
         if (video == null) return WORK_KIND_UNKNOWN;
@@ -875,8 +891,8 @@ final class MobileDetailRoutePicker {
 
     /**
      * Pure-JVM Anime vs Live-Action &amp; Release-Year conflict guard preventing same-title works
-     * of incompatible media kinds or eras (such as 2026 Anime {@code 雪中悍刀行} vs 2021
-     * Live-Action TV Drama {@code 雪中悍刀行}) from cross-matching.
+     * of incompatible media kinds or eras (such as 2026 Anime {@code 雪中悍刀行} vs 2021 Live-Action TV
+     * Drama {@code 雪中悍刀行}) from cross-matching.
      */
     static boolean hasMediaKindOrYearConflict(
             Cms.Video targetVideo, Cms.Video candidate, String siteName) {
@@ -925,8 +941,8 @@ final class MobileDetailRoutePicker {
 
     /**
      * Work-aware post-detail consistency validator checking title consistency PLUS Anime vs
-     * Live-Action media kind and release-year integrity after {@code detail(id)} populates full
-     * CMS metadata ({@code vod_year}, {@code type_name}, {@code vod_class}).
+     * Live-Action media kind and release-year integrity after {@code detail(id)} populates full CMS
+     * metadata ({@code vod_year}, {@code type_name}, {@code vod_class}).
      */
     static boolean isDetailConsistentWithTarget(
             Cms.Video targetVideo, Cms.Video searchHit, Cms.Video detailed, String siteName) {
@@ -1180,7 +1196,7 @@ final class MobileDetailRoutePicker {
 
     static final class DetailRouteSession {
         final MainActivity a;
-        final int ticket;
+        volatile int ticket;
         final TvSearchContext context;
         final Cms.Video targetVideo;
         final List<String> queries;
@@ -1320,7 +1336,7 @@ final class MobileDetailRoutePicker {
             if (entries == null || entries.isEmpty()) return false;
             boolean addedAny = false;
             for (ConfigLibrary.Entry e : entries) {
-                if (e == null) continue;
+                if (e == null || !e.enabled) continue;
                 String optId = "lib:" + e.id;
                 if (states.containsKey(optId)) continue;
                 String o = e.origin == null ? "" : e.origin.trim();
@@ -1339,6 +1355,20 @@ final class MobileDetailRoutePicker {
                 addedAny = true;
             }
             return addedAny;
+        }
+
+        boolean canReviveForHost(MainActivity host) {
+            return host != null
+                    && host == a
+                    && !a.isTerminating()
+                    && context.matchesSession(a.config, a.privateMode);
+        }
+
+        void rebindToHostGeneration(int nextGeneration) {
+            if (canReviveForHost(a)) {
+                this.ticket = nextGeneration;
+                this.cancelled = false;
+            }
         }
 
         boolean isAlive() {
@@ -1419,8 +1449,7 @@ final class MobileDetailRoutePicker {
             final DepotState st = stateFor(depotId);
             if (st == null) return;
             List<CuratedSourceRace.Match> cachedMatches =
-                    CuratedSourceRace.getAllCached(
-                            context.engineEpoch, st.option.id, targetVideo);
+                    CuratedSourceRace.getAllCached(context.engineEpoch, st.option.id, targetVideo);
             if (cachedMatches.isEmpty()) return;
             boolean added = false;
             for (CuratedSourceRace.Match cm : cachedMatches) {
@@ -1460,8 +1489,7 @@ final class MobileDetailRoutePicker {
 
             // Hydrate multi-match cache immediately for 0ms visual feedback
             List<CuratedSourceRace.Match> cachedMatches =
-                    CuratedSourceRace.getAllCached(
-                            context.engineEpoch, st.option.id, targetVideo);
+                    CuratedSourceRace.getAllCached(context.engineEpoch, st.option.id, targetVideo);
             if (!cachedMatches.isEmpty()) {
                 for (CuratedSourceRace.Match cm : cachedMatches) {
                     if (cm == null
@@ -1630,11 +1658,6 @@ final class MobileDetailRoutePicker {
                 deferNetdiskFallbackWave = false;
             }
 
-            synchronized (st) {
-                for (Cms.Site s : toProbe) {
-                    st.siteStatus.put(s.key, SITE_LOADING);
-                }
-            }
             if (toProbe.isEmpty()) {
                 st.searching = false;
                 st.finished = true;
@@ -1643,18 +1666,25 @@ final class MobileDetailRoutePicker {
                 return;
             }
 
-            st.searching = true;
-            st.finished = false;
-            st.completedCount = 0;
-            st.totalCount = toProbe.size();
+            final int myWaveGen;
+            synchronized (st) {
+                st.cancelActiveWave();
+                for (Cms.Site s : toProbe) {
+                    st.siteStatus.put(s.key, SITE_LOADING);
+                }
+                myWaveGen = ++st.waveGen;
+                st.searching = true;
+                st.finished = false;
+                st.completedCount = 0;
+                st.totalCount = toProbe.size();
+            }
             notifyUi();
 
             final boolean[] appliedFromThisStream = {false};
             final CuratedSourceRace.Match[] deferredUnconfiguredMatch = {null};
             final long[] lastProgressUiPostAtMs = {0L};
-            st.cancelActiveWave();
             if (!isAlive() || a.raceCoord.isShutdown() || a.details.isShutdown()) {
-                st.searching = false;
+                st.cancelActiveWave();
                 return;
             }
             final java.util.concurrent.atomic.AtomicBoolean raceEnded =
@@ -1703,9 +1733,7 @@ final class MobileDetailRoutePicker {
                                                                     a.config)
                                                             == null) {
                                                 CuratedSourceRace.putCached(
-                                                        context.engineEpoch,
-                                                        targetVideo,
-                                                        match);
+                                                        context.engineEpoch, targetVideo, match);
                                             }
                                         }
                                         boolean eligibleToApply =
@@ -1723,10 +1751,13 @@ final class MobileDetailRoutePicker {
                                             appliedFromThisStream[0] = true;
                                             hasPresentedPlayable = true;
                                         }
-                                        final boolean doApply = eligibleToApply;
+                                        final boolean doApply =
+                                                eligibleToApply && st.waveGen == myWaveGen;
                                         a.ui.post(
                                                 () -> {
-                                                    if (!isAlive()) return;
+                                                    if (!isAlive() || st.waveGen != myWaveGen) {
+                                                        return;
+                                                    }
                                                     if (doApply) {
                                                         applier.apply(
                                                                 match.site, match.video, -1, false);
@@ -1738,6 +1769,7 @@ final class MobileDetailRoutePicker {
                                     @Override
                                     public void onProgress(
                                             int completed, int total, int matchedCount) {
+                                        if (st.waveGen != myWaveGen) return;
                                         st.completedCount = completed;
                                         st.totalCount = total;
                                         long now = android.os.SystemClock.uptimeMillis();
@@ -1748,7 +1780,9 @@ final class MobileDetailRoutePicker {
                                         lastProgressUiPostAtMs[0] = now;
                                         a.ui.post(
                                                 () -> {
-                                                    if (isAlive()) notifyUi();
+                                                    if (isAlive() && st.waveGen == myWaveGen) {
+                                                        notifyUi();
+                                                    }
                                                 });
                                     }
 
@@ -1759,6 +1793,9 @@ final class MobileDetailRoutePicker {
                                         synchronized (st) {
                                             if (st.activeRaceCleanup == endRaceOnce) {
                                                 st.activeRaceCleanup = null;
+                                            }
+                                            if (st.waveGen != myWaveGen) {
+                                                return;
                                             }
                                             for (Cms.Site s : toProbe) {
                                                 if (s != null

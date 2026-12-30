@@ -30,6 +30,7 @@ import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.SeekBar;
 import android.widget.TextView;
+
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -43,14 +44,13 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
- * Immersive Mobile & Tablet Video Detail Screen (Day/Night {@link MobileTheme} +
- * {@link MobileIcons} + {@link MobileMotion}):
- * - Full-bleed poster hero at physical screen top with a persistent cinematic dark scrim so white
- *   hero typography, metadata pills, and floating vector controls stay crisp over any artwork
- * - Rounded Day/Night lower content surface ({@code bgCanvas} / borderless {@code bgCard} &
- *   {@code bgSubtle}) with animated synopsis expand/collapse, heart pop-bounce, progressive
- *   single-episode decluttering (hides sort/all-episodes on single-episode movies), smart
- *   single-line source pill, and scroll-preserving line/episode switching.
+ * Immersive Mobile & Tablet Video Detail Screen (Day/Night {@link MobileTheme} + {@link
+ * MobileIcons} + {@link MobileMotion}): - Full-bleed poster hero at physical screen top with a
+ * persistent cinematic dark scrim so white hero typography, metadata pills, and floating vector
+ * controls stay crisp over any artwork - Rounded Day/Night lower content surface ({@code bgCanvas}
+ * / borderless {@code bgCard} & {@code bgSubtle}) with animated synopsis expand/collapse, heart
+ * pop-bounce, progressive single-episode decluttering (hides sort/all-episodes on single-episode
+ * movies), smart single-line source pill, and scroll-preserving line/episode switching.
  */
 final class MobileDetailScreen {
     private MobileDetailScreen() {}
@@ -145,12 +145,20 @@ final class MobileDetailScreen {
         String cd = WatchHistory.sanitizeDoubanId(doubanId);
         String cy = WatchHistory.sanitizeMediaYear(mediaYear);
         if (ct.isEmpty() && cd.isEmpty() && cy.isEmpty()) return;
-        WatchHistory.enqueueEnrichIdentity(a.historyPersistence(), site.key, video.id, ct, cd, cy);
+        String targetHistorySiteKey =
+                (a.playingBookmark != null
+                                && WatchHistory.matchesSite(a.playingBookmark, site)
+                                && a.playingBookmark.site != null
+                                && !a.playingBookmark.site.isEmpty())
+                        ? a.playingBookmark.site
+                        : site.key;
+        WatchHistory.enqueueEnrichIdentity(
+                a.historyPersistence(), targetHistorySiteKey, video.id, ct, cd, cy);
         if (a.inlinePlayer != null && !isInlinePlayerClosed(a.inlinePlayer)) {
             a.inlinePlayer.updateCanonicalIdentity(ct, cd, cy);
         }
         if (a.playingBookmark != null
-                && Objects.equals(a.playingBookmark.site, site.key)
+                && WatchHistory.matchesSite(a.playingBookmark, site)
                 && Objects.equals(a.playingBookmark.id, video.id)) {
             if (!ct.isEmpty()) a.playingBookmark.tmdbKey = ct;
             if (!cd.isEmpty()) a.playingBookmark.doubanId = cd;
@@ -310,6 +318,24 @@ final class MobileDetailScreen {
         }
     }
 
+    private static void applyHorizontalStripBleed(View candidate, int bleedL, int bleedR) {
+        if (!(candidate instanceof HorizontalScrollView)) return;
+        HorizontalScrollView hsv = (HorizontalScrollView) candidate;
+        int safeL = Math.max(0, bleedL);
+        int safeR = Math.max(0, bleedR);
+        disableClippingCompat(hsv);
+        hsv.setPadding(safeL, hsv.getPaddingTop(), safeR, hsv.getPaddingBottom());
+        ViewGroup.LayoutParams rawLp = hsv.getLayoutParams();
+        if (rawLp instanceof ViewGroup.MarginLayoutParams) {
+            ViewGroup.MarginLayoutParams mlp = (ViewGroup.MarginLayoutParams) rawLp;
+            if (mlp.leftMargin != -safeL || mlp.rightMargin != -safeR) {
+                mlp.leftMargin = -safeL;
+                mlp.rightMargin = -safeR;
+                hsv.setLayoutParams(mlp);
+            }
+        }
+    }
+
     static int computeEpisodePillBouncePadPx(int pillHeightPx, float density) {
         float safeDensity = density > 0f ? density : 1f;
         int minPad = Math.round(8f * safeDensity);
@@ -389,7 +415,10 @@ final class MobileDetailScreen {
         if (!activeDoubanCategory.isEmpty()) {
             String dbCat = activeDoubanCategory.trim();
             if ("电影".equals(dbCat)) return "movie";
-            if ("电视剧".equals(dbCat) || "剧集".equals(dbCat) || "动漫".equals(dbCat) || "综艺".equals(dbCat)) {
+            if ("电视剧".equals(dbCat)
+                    || "剧集".equals(dbCat)
+                    || "动漫".equals(dbCat)
+                    || "综艺".equals(dbCat)) {
                 return "tv";
             }
         }
@@ -651,12 +680,18 @@ final class MobileDetailScreen {
         final Runnable rebindArtworkAndLogo;
         final boolean[] loadingDetached;
         MobilePostureLayout.Spec activeSpec;
+        MobileDetailRoutePicker.SourceApplier routeApplier;
+        MobileDetailRoutePicker.StatusObserver routeObserver;
         int currentLayoutKind = -1;
         int lastTitleMaxWidthPx = 0;
         int lastHeroStageWidthPx = 0;
         int lastHeroStageHeightPx = 0;
         int lastHeroCopyBaseLeftPad = 0;
         int lastHeroCopyBaseRightPad = 0;
+        int episodeBleedLeftPx = 0;
+        int episodeBleedRightPx = 0;
+        int castBleedLeftPx = 0;
+        int castBleedRightPx = 0;
         boolean lastHeroCentered = true;
         boolean lastHeroDarkBackdrop = true;
         boolean lastPortraitAmbientActive = false;
@@ -755,6 +790,80 @@ final class MobileDetailScreen {
             return DETAIL_KIND_SINGLE_PORTRAIT;
         }
 
+        void syncHorizontalStripsBleed() {
+            if (detailsBody != null) {
+                applyHorizontalStripBleed(
+                        detailsBody.findViewWithTag("detail-media-badges"),
+                        episodeBleedLeftPx,
+                        episodeBleedRightPx);
+                applyHorizontalStripBleed(
+                        detailsBody.findViewWithTag("detail-episodes-compact-grid"),
+                        episodeBleedLeftPx,
+                        episodeBleedRightPx);
+                applyHorizontalStripBleed(
+                        detailsBody.findViewWithTag("detail-episodes-detail-list"),
+                        episodeBleedLeftPx,
+                        episodeBleedRightPx);
+                applyHorizontalStripBleed(
+                        detailsBody.findViewWithTag("detail-episodes-still-scroll"),
+                        episodeBleedLeftPx,
+                        episodeBleedRightPx);
+                applyHorizontalStripBleed(
+                        detailsBody.findViewWithTag("detail-episodes-group-scroll"),
+                        episodeBleedLeftPx,
+                        episodeBleedRightPx);
+            }
+            if (synopsisWrap != null) {
+                applyHorizontalStripBleed(
+                        synopsisWrap.findViewWithTag("detail-cast-avatars-row"),
+                        castBleedLeftPx,
+                        castBleedRightPx);
+            }
+        }
+
+        void syncCinemaBackdropSurfaces() {
+            if (inSystemPip || portraitBackdrop == null) return;
+            DetailDiffusionPalette diff = portraitBackdrop.currentDiffusionPalette();
+            boolean playingInline =
+                    inlineSlot.getVisibility() == View.VISIBLE
+                            || (a.inlinePlayer != null && !isInlinePlayerClosed(a.inlinePlayer));
+            if (inlineSheetRef != null && inlineSheetRef[0] != null) {
+                inlineSheetRef[0].setSurfaceColor(diff.softMistColor);
+            }
+            if (immersiveBackdrop != null) {
+                immersiveBackdrop.setCanvasColor(diff.seamColor);
+            }
+            if (currentLayoutKind == DETAIL_KIND_TWO_PANE
+                    || currentLayoutKind == DETAIL_KIND_TABLETOP) {
+                root.setBackground(
+                        new GradientDrawable(
+                                GradientDrawable.Orientation.TOP_BOTTOM,
+                                new int[] {
+                                    diff.seamColor, diff.midDiffusionColor, diff.softMistColor
+                                }));
+                lowerBody.setBackgroundColor(Color.TRANSPARENT);
+            } else if (currentLayoutKind == DETAIL_KIND_TABLET_PORTRAIT
+                    || currentLayoutKind == DETAIL_KIND_TABLET_LANDSCAPE) {
+                root.setBackgroundColor(diff.softMistColor);
+                stageFrame.setBackgroundColor(diff.softMistColor);
+                if (playingInline) {
+                    lowerBody.setBackgroundColor(diff.softMistColor);
+                } else {
+                    lowerBody.setBackground(
+                            new GradientDrawable(
+                                    GradientDrawable.Orientation.TOP_BOTTOM,
+                                    new int[] {
+                                        diff.seamColor, diff.midDiffusionColor, diff.softMistColor
+                                    }));
+                }
+            } else {
+                root.setBackgroundColor(diff.softMistColor);
+                stageFrame.setBackgroundColor(diff.softMistColor);
+                lowerBody.setBackgroundColor(
+                        playingInline ? diff.softMistColor : Color.TRANSPARENT);
+            }
+        }
+
         void syncAmbientRightClearance() {
             if (immersiveBackdrop == null || artisticTitleView == null || activeSpec == null) {
                 return;
@@ -800,6 +909,9 @@ final class MobileDetailScreen {
         private boolean relayoutInProgress;
         private boolean lastPlayingInline;
         private boolean inSystemPip;
+        private android.view.ViewTreeObserver.OnPreDrawListener pendingInlineSlotPreDraw;
+        private android.view.ViewTreeObserver.OnPreDrawListener pendingTitlePreDraw;
+        private View pendingTitlePreDrawView;
         private final List<View> pipHiddenViews = new ArrayList<>();
         private final List<Integer> pipHiddenVisibilities = new ArrayList<>();
         private final List<View> pipExpandedAncestors = new ArrayList<>();
@@ -928,7 +1040,8 @@ final class MobileDetailScreen {
                     hasPrePlayRect = true;
                 }
                 View titleSourceView =
-                        (artisticTitleView != null && artisticTitleView.getVisibility() == View.VISIBLE)
+                        (artisticTitleView != null
+                                        && artisticTitleView.getVisibility() == View.VISIBLE)
                                 ? artisticTitleView
                                 : titleView;
                 if (titleSourceView != null
@@ -999,6 +1112,11 @@ final class MobileDetailScreen {
                                         Math.round(targetInlineW * 9f / 16f) + safeT));
                 rebindLiveInlinePlayer(a, inlineSlot, targetInlineW, targetInlineH, safeT);
                 lowerBody.setPadding(padL, 0, padR, safeB + a.dp(40));
+                episodeBleedLeftPx = padL;
+                episodeBleedRightPx = padR;
+                castBleedLeftPx = padL;
+                castBleedRightPx = padR;
+                syncHorizontalStripsBleed();
                 if (inlineSheetRef[0] != null) {
                     applyInlineSheetPosture(inlineSheetRef[0], spec);
                 }
@@ -1053,6 +1171,7 @@ final class MobileDetailScreen {
             // (e.g. phone landscape->portrait settle after returning from fullscreen) so
             // detachFromParent(inlineSlot) never triggers vo="null" / HEVC decoder flush / DV5
             // RPU wipe.
+            clearPendingEnterPreDrawListeners();
             final VideoOutput.RetainedSurface reparentedMpvSurface =
                     (playingInline && a.inlinePlayer != null)
                             ? a.inlinePlayer.preserveTextureForReparent()
@@ -1195,7 +1314,7 @@ final class MobileDetailScreen {
                                     MobileImmersiveBackdropView.MODE_WIDE_LANDSCAPE_16_9,
                                     MobileImmersiveBackdropView.SCRIM_NONE,
                                     p.isDark,
-                                    p.bgCanvas,
+                                    portraitBackdrop.currentEffectiveAtmosphereColor(),
                                     reduced);
                             heroStage.addView(
                                     immersiveBackdrop, new FrameLayout.LayoutParams(-1, -1));
@@ -1218,7 +1337,7 @@ final class MobileDetailScreen {
                                             : MobileImmersiveBackdropView.MODE_FULL_BLEED_PORTRAIT,
                                     MobileImmersiveBackdropView.SCRIM_BOTTOM_CENTER,
                                     p.isDark,
-                                    p.bgCanvas,
+                                    portraitBackdrop.currentEffectiveAtmosphereColor(),
                                     reduced);
                             heroStage.addView(
                                     immersiveBackdrop, new FrameLayout.LayoutParams(-1, -1));
@@ -1237,6 +1356,7 @@ final class MobileDetailScreen {
                     }
 
                     LinearLayout leftMetaCol = a.vertical();
+                    disableClippingCompat(leftMetaCol);
                     leftMetaCol.setPadding(leftPadL, a.dp(10), leftPadR, safeB + a.dp(28));
                     if (ratingScroll.getLayoutParams() instanceof LinearLayout.LayoutParams) {
                         ((LinearLayout.LayoutParams) ratingScroll.getLayoutParams()).gravity =
@@ -1262,7 +1382,7 @@ final class MobileDetailScreen {
                     hingeSpacer.setFocusable(false);
                     if (tabletLandTwoPane && !hasPhysicalHinge) {
                         View dividerLine = new View(a);
-                        dividerLine.setBackgroundColor(p.hairline);
+                        dividerLine.setBackgroundColor(0x24FFFFFF);
                         FrameLayout.LayoutParams dlp =
                                 new FrameLayout.LayoutParams(
                                         MobileTheme.hairlinePx(a), -1, Gravity.CENTER_HORIZONTAL);
@@ -1274,14 +1394,17 @@ final class MobileDetailScreen {
 
                     // Right Pane: Scrollable Routes, Episodes & Download (`detail-episodes`)
                     FrameLayout rightPane = new FrameLayout(a);
-                    lowerBody.setBackgroundColor(p.bgCanvas);
+                    disableClippingCompat(lowerBody);
+                    lowerBody.setBackgroundColor(Color.TRANSPARENT);
                     int rightTopPad =
                             playingInline ? (safeT + a.dp(14)) : (safeT + minTouch + a.dp(14));
-                    lowerBody.setPadding(
-                            a.dp(tabletLandTwoPane ? 8 : 12),
-                            rightTopPad,
-                            Math.max(hMargin, safeR + a.dp(tabletLandTwoPane ? 18 : 12)),
-                            safeB + a.dp(32));
+                    int rightPadL = a.dp(tabletLandTwoPane ? 8 : 12);
+                    int rightPadR = Math.max(hMargin, safeR + a.dp(tabletLandTwoPane ? 18 : 12));
+                    lowerBody.setPadding(rightPadL, rightTopPad, rightPadR, safeB + a.dp(32));
+                    episodeBleedLeftPx = rightPadL;
+                    episodeBleedRightPx = rightPadR;
+                    castBleedLeftPx = leftPadL;
+                    castBleedRightPx = leftPadR;
                     if (!loadingDetached[0]) {
                         lowerBody.addView(loadingState, new LinearLayout.LayoutParams(-1, -2));
                     }
@@ -1311,10 +1434,8 @@ final class MobileDetailScreen {
                     lastHeroCopyBaseLeftPad = leftPadL;
                     lastHeroCopyBaseRightPad = leftPadR;
                     lastHeroCentered = false;
-                    // On tablet landscape (and when playing inline), heroCopyCol sits on bgCanvas
-                    // rather than overlaid on dark hero artwork, so title ink follows theme.
-                    boolean titleOverDarkArtwork = !playingInline && !tabletLandTwoPane;
-                    lastHeroDarkBackdrop = titleOverDarkArtwork || p.isDark;
+                    // All two-pane detail postures share the dark poster-diffused cinema surface.
+                    lastHeroDarkBackdrop = true;
                     int twoPaneTitleMaxH =
                             (playingInline || tabletLandTwoPane)
                                     ? spec.detailHeroTitleMaxHeightPx
@@ -1361,7 +1482,7 @@ final class MobileDetailScreen {
                                     MobileImmersiveBackdropView.MODE_TABLETOP_TOP_MEDIA,
                                     MobileImmersiveBackdropView.SCRIM_NONE,
                                     p.isDark,
-                                    p.bgCanvas,
+                                    portraitBackdrop.currentEffectiveAtmosphereColor(),
                                     reduced);
                             heroStage.addView(
                                     immersiveBackdrop, new FrameLayout.LayoutParams(-1, -1));
@@ -1395,8 +1516,13 @@ final class MobileDetailScreen {
                     FrameLayout bottomPane = new FrameLayout(a);
                     int botPadL = Math.max(hMargin, safeL + a.dp(12));
                     int botPadR = Math.max(hMargin, safeR + a.dp(12));
-                    lowerBody.setBackgroundColor(p.bgCanvas);
+                    disableClippingCompat(lowerBody);
+                    lowerBody.setBackgroundColor(Color.TRANSPARENT);
                     lowerBody.setPadding(botPadL, a.dp(14), botPadR, safeB + a.dp(28));
+                    episodeBleedLeftPx = botPadL;
+                    episodeBleedRightPx = botPadR;
+                    castBleedLeftPx = botPadL;
+                    castBleedRightPx = botPadR;
 
                     heroCopyCol.setGravity(
                             spec.detailHeroTitleCentered
@@ -1439,14 +1565,14 @@ final class MobileDetailScreen {
                     lastHeroCopyBaseLeftPad = botPadL;
                     lastHeroCopyBaseRightPad = botPadR;
                     lastHeroCentered = spec.detailHeroTitleCentered;
-                    lastHeroDarkBackdrop = p.isDark;
+                    lastHeroDarkBackdrop = true;
                     configureDetailTitle(
                             Math.min(
                                     spec.detailHeroTitleMaxWidthPx,
                                     Math.max(a.dp(140), spec.windowWidthPx - botPadL - botPadR)),
                             spec.detailHeroTitleMaxHeightPx,
                             spec.detailHeroTitleCentered,
-                            p.isDark,
+                            true,
                             p.isDark,
                             spec.fontScale,
                             reduced);
@@ -1468,7 +1594,7 @@ final class MobileDetailScreen {
                     // heroStage owns the full sharp hero backdrop; keep PortraitBackdropView
                     // GONE (still attached for return-transition tag lookup) so its 84x126
                     // box-blurred layer never peeks behind or wastes GPU work.
-                    stageFrame.setBackgroundColor(p.bgCanvas);
+                    stageFrame.setBackgroundColor(portraitBackdrop.currentDeepFloorColor());
                     portraitBackdrop.setVisibility(
                             wideTablet && immersiveBackdrop != null ? View.GONE : View.VISIBLE);
                     stageFrame.addView(portraitBackdrop, new FrameLayout.LayoutParams(-1, -1));
@@ -1482,15 +1608,21 @@ final class MobileDetailScreen {
                                         ? MobileImmersiveBackdropView.SCRIM_BOTTOM_CENTER
                                         : MobileImmersiveBackdropView.SCRIM_LEFT_NARRATIVE;
                         immersiveBackdrop.configureAppearance(
-                                initDisp, initScrim, p.isDark, p.bgCanvas, reduced);
+                                initDisp,
+                                initScrim,
+                                p.isDark,
+                                portraitBackdrop.currentEffectiveAtmosphereColor(),
+                                reduced);
                         if (wideTablet) {
                             immersiveBackdrop.setVisibility(View.VISIBLE);
                             heroStage.addView(
                                     immersiveBackdrop, new FrameLayout.LayoutParams(-1, -1));
                         } else {
                             // On portrait phones, keep immersiveBackdrop attached (INVISIBLE) so
-                            // MobilePosterTransition can read its HD bitmap while PortraitBackdropView
-                            // renders one unified full-screen canvas with zero clip seam at y=heroH.
+                            // MobilePosterTransition can read its HD bitmap while
+                            // PortraitBackdropView
+                            // renders one unified full-screen canvas with zero clip seam at
+                            // y=heroH.
                             immersiveBackdrop.setVisibility(View.INVISIBLE);
                             stageFrame.addView(
                                     immersiveBackdrop,
@@ -1564,8 +1696,11 @@ final class MobileDetailScreen {
                         bodyLanes.setTag("detail-tablet-content-columns");
                         bodyLanes.setBaselineAligned(false);
                         bodyLanes.setGravity(Gravity.TOP);
+                        disableClippingCompat(bodyLanes);
                         detailMeta = a.vertical();
                         detailEpisodes = a.vertical();
+                        disableClippingCompat(detailMeta);
+                        disableClippingCompat(detailEpisodes);
                         LinearLayout.LayoutParams metaLp =
                                 new LinearLayout.LayoutParams(0, -2, 0.36f);
                         metaLp.rightMargin = a.dp(28);
@@ -1577,7 +1712,8 @@ final class MobileDetailScreen {
 
                     // Full-height poster-color canvas: keep lowerBody transparent while browsing so
                     // the poster's lower-edge hue extends seamlessly all the way to the bottom edge
-                    // (never washing out to stark theme white); in inline mini-player mode match the
+                    // (never washing out to stark theme white); in inline mini-player mode match
+                    // the
                     // same deep poster floor for a zero-flash morph.
                     final int deepPosterSurface =
                             portraitBackdrop != null
@@ -1594,6 +1730,17 @@ final class MobileDetailScreen {
                             playingInline ? a.dp(4) : a.dp(10),
                             bodyRight,
                             safeB + a.dp(40));
+                    if (splitBody) {
+                        castBleedLeftPx = bodyLeft;
+                        castBleedRightPx = 0;
+                        episodeBleedLeftPx = 0;
+                        episodeBleedRightPx = bodyRight;
+                    } else {
+                        castBleedLeftPx = bodyLeft;
+                        castBleedRightPx = bodyRight;
+                        episodeBleedLeftPx = bodyLeft;
+                        episodeBleedRightPx = bodyRight;
+                    }
 
                     if (!embedPlayInHero) {
                         playBtnWrap.setVisibility(playingInline ? View.GONE : View.VISIBLE);
@@ -1653,15 +1800,16 @@ final class MobileDetailScreen {
                         inlineSheetRef[0].open(lowerBody, enteringInline && !reduced);
                         if (enteringInline && !reduced && capturedTitleOrigin) {
                             final View miniArtTarget =
-                                    companionHeader.findViewWithTag("mini-companion-artistic-title");
+                                    companionHeader.findViewWithTag(
+                                            "mini-companion-artistic-title");
                             final View morphTitleTarget =
                                     miniArtTarget != null
                                             ? miniArtTarget
-                                            : companionHeader.findViewWithTag("mini-companion-title");
+                                            : companionHeader.findViewWithTag(
+                                                    "mini-companion-title");
                             if (morphTitleTarget != null) {
-                                morphTitleTarget
-                                        .getViewTreeObserver()
-                                        .addOnPreDrawListener(
+                                final android.view.ViewTreeObserver.OnPreDrawListener
+                                        titleListener =
                                                 new android.view.ViewTreeObserver
                                                         .OnPreDrawListener() {
                                                     @Override
@@ -1669,6 +1817,15 @@ final class MobileDetailScreen {
                                                         morphTitleTarget
                                                                 .getViewTreeObserver()
                                                                 .removeOnPreDrawListener(this);
+                                                        if (pendingTitlePreDraw == this) {
+                                                            pendingTitlePreDraw = null;
+                                                            pendingTitlePreDrawView = null;
+                                                        }
+                                                        if (!lastPlayingInline
+                                                                || inlineSlot.getVisibility()
+                                                                        != View.VISIBLE) {
+                                                            return true;
+                                                        }
                                                         int dw = morphTitleTarget.getWidth();
                                                         int dh = morphTitleTarget.getHeight();
                                                         if (dw <= 0 || dh <= 0) return true;
@@ -1681,8 +1838,7 @@ final class MobileDetailScreen {
                                                         float dy = capturedTitleCenterY - destCy;
                                                         float rawScale =
                                                                 Math.min(
-                                                                        capturedTitleW
-                                                                                / (float) dw,
+                                                                        capturedTitleW / (float) dw,
                                                                         capturedTitleH
                                                                                 / (float) dh);
                                                         float startScale =
@@ -1722,7 +1878,12 @@ final class MobileDetailScreen {
                                                                                 .start());
                                                         return true;
                                                     }
-                                                });
+                                                };
+                                pendingTitlePreDraw = titleListener;
+                                pendingTitlePreDrawView = morphTitleTarget;
+                                morphTitleTarget
+                                        .getViewTreeObserver()
+                                        .addOnPreDrawListener(titleListener);
                             }
                         }
                         if (rebindArtworkAndLogo != null) {
@@ -1777,6 +1938,8 @@ final class MobileDetailScreen {
             if (rebindArtworkAndLogo != null) {
                 rebindArtworkAndLogo.run();
             }
+            syncCinemaBackdropSurfaces();
+            syncHorizontalStripsBleed();
 
             // Deliberate, tactile Detail <-> Inline Mini-Player 120Hz GPU choreography:
             // anchored via OnPreDrawListener + postOnAnimation so player surface attachment never
@@ -1786,55 +1949,62 @@ final class MobileDetailScreen {
                 if (enteringInline && inlineSlot.getVisibility() == View.VISIBLE) {
                     inlineSlot.animate().cancel();
                     inlineSlot.setAlpha(0.24f);
-                    inlineSlot
-                            .getViewTreeObserver()
-                            .addOnPreDrawListener(
-                                    new android.view.ViewTreeObserver.OnPreDrawListener() {
-                                        @Override
-                                        public boolean onPreDraw() {
-                                            inlineSlot
-                                                    .getViewTreeObserver()
-                                                    .removeOnPreDrawListener(this);
-                                            int iw =
-                                                    inlineSlot.getWidth() > 0
-                                                            ? inlineSlot.getWidth()
-                                                            : fallbackWindowW;
-                                            int ih =
-                                                    inlineSlot.getHeight() > 0
-                                                            ? inlineSlot.getHeight()
-                                                            : a.dp(220);
-                                            inlineSlot.setPivotX(iw * 0.5f);
-                                            inlineSlot.setPivotY(0f);
-                                            inlineSlot.setAlpha(0.24f);
-                                            inlineSlot.setTranslationY(
-                                                    -Math.max(a.dp(40), ih * 0.28f));
-                                            inlineSlot.setScaleX(0.96f);
-                                            inlineSlot.setScaleY(0.20f);
-                                            inlineSlot.setLayerType(View.LAYER_TYPE_HARDWARE, null);
-                                            UiCompat.postOnAnimation(
-                                                    inlineSlot,
-                                                    () ->
-                                                            inlineSlot
-                                                                    .animate()
-                                                                    .alpha(1f)
-                                                                    .translationY(0f)
-                                                                    .scaleX(1f)
-                                                                    .scaleY(1f)
-                                                                    .setDuration(
-                                                                            DETAIL_INLINE_MORPH_DURATION_MS)
-                                                                    .setInterpolator(
-                                                                            createDetailMorphInterpolator())
-                                                                    .withEndAction(
-                                                                            () ->
-                                                                                    inlineSlot
-                                                                                            .setLayerType(
-                                                                                                    View
-                                                                                                            .LAYER_TYPE_NONE,
-                                                                                                    null))
-                                                                    .start());
-                                            return true;
-                                        }
-                                    });
+                    final android.view.ViewTreeObserver.OnPreDrawListener slotListener =
+                            new android.view.ViewTreeObserver.OnPreDrawListener() {
+                                @Override
+                                public boolean onPreDraw() {
+                                    inlineSlot.getViewTreeObserver().removeOnPreDrawListener(this);
+                                    if (pendingInlineSlotPreDraw == this) {
+                                        pendingInlineSlotPreDraw = null;
+                                    }
+                                    if (!lastPlayingInline
+                                            || inlineSlot.getVisibility() != View.VISIBLE) {
+                                        inlineSlot.setAlpha(1f);
+                                        inlineSlot.setTranslationY(0f);
+                                        inlineSlot.setScaleX(1f);
+                                        inlineSlot.setScaleY(1f);
+                                        return true;
+                                    }
+                                    int iw =
+                                            inlineSlot.getWidth() > 0
+                                                    ? inlineSlot.getWidth()
+                                                    : fallbackWindowW;
+                                    int ih =
+                                            inlineSlot.getHeight() > 0
+                                                    ? inlineSlot.getHeight()
+                                                    : a.dp(220);
+                                    inlineSlot.setPivotX(iw * 0.5f);
+                                    inlineSlot.setPivotY(0f);
+                                    inlineSlot.setAlpha(0.24f);
+                                    inlineSlot.setTranslationY(-Math.max(a.dp(40), ih * 0.28f));
+                                    inlineSlot.setScaleX(0.96f);
+                                    inlineSlot.setScaleY(0.20f);
+                                    inlineSlot.setLayerType(View.LAYER_TYPE_HARDWARE, null);
+                                    UiCompat.postOnAnimation(
+                                            inlineSlot,
+                                            () ->
+                                                    inlineSlot
+                                                            .animate()
+                                                            .alpha(1f)
+                                                            .translationY(0f)
+                                                            .scaleX(1f)
+                                                            .scaleY(1f)
+                                                            .setDuration(
+                                                                    DETAIL_INLINE_MORPH_DURATION_MS)
+                                                            .setInterpolator(
+                                                                    createDetailMorphInterpolator())
+                                                            .withEndAction(
+                                                                    () ->
+                                                                            inlineSlot.setLayerType(
+                                                                                    View
+                                                                                            .LAYER_TYPE_NONE,
+                                                                                    null))
+                                                            .start());
+                                    return true;
+                                }
+                            };
+                    pendingInlineSlotPreDraw = slotListener;
+                    inlineSlot.getViewTreeObserver().addOnPreDrawListener(slotListener);
                 } else if (exitingInline) {
                     heroStage.animate().cancel();
                     heroStage.setAlpha(0.40f);
@@ -1870,16 +2040,40 @@ final class MobileDetailScreen {
                                 .setInterpolator(createDetailMorphInterpolator())
                                 .start();
                     }
+                } else {
+                    inlineSlot.animate().cancel();
+                    inlineSlot.setAlpha(1f);
+                    inlineSlot.setTranslationY(0f);
+                    inlineSlot.setScaleX(1f);
+                    inlineSlot.setScaleY(1f);
+                    if (inlineSlot.getLayerType() != View.LAYER_TYPE_NONE) {
+                        inlineSlot.setLayerType(View.LAYER_TYPE_NONE, null);
+                    }
+                    if (!playingInline) {
+                        heroStage.animate().cancel();
+                        heroStage.setAlpha(1f);
+                        heroStage.setTranslationY(0f);
+                        lowerBody.animate().cancel();
+                        lowerBody.setAlpha(1f);
+                        lowerBody.setTranslationY(0f);
+                        topNavRow.animate().cancel();
+                        topNavRow.setAlpha(1f);
+                        topNavRow.setTranslationY(0f);
+                    }
                 }
             } else {
+                inlineSlot.animate().cancel();
                 inlineSlot.setAlpha(1f);
                 inlineSlot.setTranslationY(0f);
                 inlineSlot.setScaleX(1f);
                 inlineSlot.setScaleY(1f);
+                heroStage.animate().cancel();
                 heroStage.setAlpha(1f);
                 heroStage.setTranslationY(0f);
+                lowerBody.animate().cancel();
                 lowerBody.setAlpha(1f);
                 lowerBody.setTranslationY(0f);
+                topNavRow.animate().cancel();
                 topNavRow.setAlpha(1f);
                 topNavRow.setTranslationY(0f);
             }
@@ -1890,6 +2084,40 @@ final class MobileDetailScreen {
             activeScrollView = targetScroll;
             if (savedScrollY > 0 && targetScroll != null) {
                 targetScroll.post(() -> targetScroll.scrollTo(0, savedScrollY));
+            }
+        }
+
+        private void clearPendingEnterPreDrawListeners() {
+            if (pendingInlineSlotPreDraw != null) {
+                try {
+                    inlineSlot
+                            .getViewTreeObserver()
+                            .removeOnPreDrawListener(pendingInlineSlotPreDraw);
+                } catch (Throwable ignored) {
+                }
+                pendingInlineSlotPreDraw = null;
+                inlineSlot.animate().cancel();
+                inlineSlot.setAlpha(1f);
+                inlineSlot.setTranslationY(0f);
+                inlineSlot.setScaleX(1f);
+                inlineSlot.setScaleY(1f);
+                if (inlineSlot.getLayerType() != View.LAYER_TYPE_NONE) {
+                    inlineSlot.setLayerType(View.LAYER_TYPE_NONE, null);
+                }
+            }
+            if (pendingTitlePreDraw != null && pendingTitlePreDrawView != null) {
+                View target = pendingTitlePreDrawView;
+                try {
+                    target.getViewTreeObserver().removeOnPreDrawListener(pendingTitlePreDraw);
+                } catch (Throwable ignored) {
+                }
+                pendingTitlePreDraw = null;
+                pendingTitlePreDrawView = null;
+                target.animate().cancel();
+                target.setTranslationX(0f);
+                target.setTranslationY(0f);
+                target.setScaleX(1f);
+                target.setScaleY(1f);
             }
         }
 
@@ -2486,8 +2714,15 @@ final class MobileDetailScreen {
                 if (cardV != null) {
                     cardScroll.post(
                             () -> {
-                                int targetX =
-                                        Math.max(0, cardV.getLeft() - cardScroll.getPaddingLeft());
+                                int xInRow = 0;
+                                View cur = cardV;
+                                while (cur != null
+                                        && cur.getParent() != cardScroll
+                                        && cur.getParent() instanceof View) {
+                                    xInRow += cur.getLeft();
+                                    cur = (View) cur.getParent();
+                                }
+                                int targetX = Math.max(0, xInRow);
                                 if (smooth) cardScroll.smoothScrollTo(targetX, 0);
                                 else cardScroll.scrollTo(targetX, 0);
                             });
@@ -2754,7 +2989,9 @@ final class MobileDetailScreen {
         }
     }
 
-    /** Pure-JVM progressive-disclosure policy: hide sort & all-episodes grid on 1-episode titles. */
+    /**
+     * Pure-JVM progressive-disclosure policy: hide sort & all-episodes grid on 1-episode titles.
+     */
     static boolean shouldShowMultiEpisodeTools(int episodeCount) {
         return episodeCount > 1;
     }
@@ -2766,6 +3003,7 @@ final class MobileDetailScreen {
     static final int EP_FLOW_HORIZONTAL = 0;
     static final int EP_FLOW_VERTICAL = 1;
     private static boolean episodeLayoutPanelOpen = false;
+    private static boolean episodesSectionCollapsed = false;
     private static Runnable sActiveScrapeRefreshCallback = null;
     private static final List<TmdbService.CastCredit> activeTmdbCastCredits = new ArrayList<>();
 
@@ -3303,6 +3541,25 @@ final class MobileDetailScreen {
             }
         }
         host.generation = a.generation;
+        if (activeRouteSession != null && activeRouteSession.canReviveForHost(a)) {
+            activeRouteSession.rebindToHostGeneration(a.generation);
+            final MobileDetailRoutePicker.DetailRouteSession resumedSession = activeRouteSession;
+            synchronized (a.pageRequests) {
+                a.pageRequests.add(
+                        new java.util.concurrent.FutureTask<Void>(() -> {}, null) {
+                            @Override
+                            public boolean cancel(boolean mayInterruptIfRunning) {
+                                if (a.fullscreenInlineReturn != null
+                                        || (a.current != null && a.current.player)) {
+                                    resumedSession.pauseBackgroundWavesForPlayback();
+                                } else {
+                                    resumedSession.cancelAll();
+                                }
+                                return super.cancel(mayInterruptIfRunning);
+                            }
+                        });
+            }
+        }
         a.root = host.root;
         a.setContentView(host.root);
         a.watchRootLayout(host.root);
@@ -3310,6 +3567,15 @@ final class MobileDetailScreen {
         markMobileDetailScreen(a);
         if (activeLine != null && activeEp != null) {
             syncActiveEpisodeHighlight(a, activeLine, activeEp);
+        }
+        // Pre-mark inline playback active before posture layout so returning from fullscreen or
+        // short-drama mode mounts the opaque companion deck in one pass without poster bleed.
+        host.lastPlayingInline = true;
+        host.relayoutInProgress = true;
+        try {
+            host.inlineSlot.setVisibility(View.VISIBLE);
+        } finally {
+            host.relayoutInProgress = false;
         }
         host.applyPostureLayout(computeDetailPostureSpec(a));
         ImageLoader.resumeMissingPosters(a, host.root);
@@ -3345,7 +3611,8 @@ final class MobileDetailScreen {
                                 DetailPostureHost liveHost = sActiveHost.get();
                                 if (liveHost != null
                                         && liveHost.a == a
-                                        && liveHost.generation == a.generation) {
+                                        && liveHost.generation == a.generation
+                                        && liveHost.lastPlayingInline) {
                                     liveHost.syncInlineDisplayState();
                                 }
                             });
@@ -3614,12 +3881,11 @@ final class MobileDetailScreen {
     }
 
     /**
-     * Full-screen portrait backdrop canvas that renders:
-     * 1. Day/Night semantic {@code bgCanvas} below the poster hero
-     * 2. Full-bleed poster from physical y=0 with cinematic dark top & bottom readability scrims
-     *    so white overlay titles and floating nav buttons remain sharp over any poster artwork
-     * 3. Smooth scroll-driven blur & seamless poster-edge color diffusion when scrolling into the
-     *    episode list (zero abrupt horizontal cutoff into pure white).
+     * Full-screen portrait backdrop canvas that renders: 1. Day/Night semantic {@code bgCanvas}
+     * below the poster hero 2. Full-bleed poster from physical y=0 with cinematic dark top & bottom
+     * readability scrims so white overlay titles and floating nav buttons remain sharp over any
+     * poster artwork 3. Smooth scroll-driven blur & seamless poster-edge color diffusion when
+     * scrolling into the episode list (zero abrupt horizontal cutoff into pure white).
      */
     static final class PortraitBackdropView extends View {
         private final MainActivity a;
@@ -3686,6 +3952,15 @@ final class MobileDetailScreen {
             MobileTheme.Palette p = MobileTheme.of(a);
             int seed = lowerEdgeColor != 0 ? lowerEdgeColor : ambientColor;
             return computeDetailScrollDiffusion(seed, p.bgCanvas, p.isDark, 0f).softMistColor;
+        }
+
+        DetailDiffusionPalette currentDiffusionPalette() {
+            MobileTheme.Palette p = MobileTheme.of(a);
+            int seed = lowerEdgeColor != 0 ? lowerEdgeColor : ambientColor;
+            float scrollMix =
+                    MobileHomePage.computeScrollBackgroundTransition(
+                            scrollOffsetPx, Math.max(1, posterWindowHeight));
+            return computeDetailScrollDiffusion(seed, p.bgCanvas, p.isDark, scrollMix);
         }
 
         private boolean parallaxRegistered = false;
@@ -3870,8 +4145,10 @@ final class MobileDetailScreen {
             int scrimBase = p.isDark ? dissolveTarget : diff.seamColor;
 
             // Full-height poster-extended cinema backdrop: poster stays anchored & 100% razor-sharp
-            // with ZERO frosted blur band, melts seamlessly into its real lower-edge hue at y = winH,
-            // and extends that poster color all the way to the very bottom edge (never turning white!).
+            // with ZERO frosted blur band, melts seamlessly into its real lower-edge hue at y =
+            // winH,
+            // and extends that poster color all the way to the very bottom edge (never turning
+            // white!).
             canvas.drawColor(diff.softMistColor);
 
             int winH = Math.max(1, posterWindowHeight);
@@ -4006,8 +4283,8 @@ final class MobileDetailScreen {
 
     /**
      * Hidden ImageView hook passed to {@code a.poster(url, proxyImage, true)} so whenever
-     * MainActivity's artwork loader finishes decoding the poster Bitmap, it feeds
-     * {@link PortraitBackdropView}.
+     * MainActivity's artwork loader finishes decoding the poster Bitmap, it feeds {@link
+     * PortraitBackdropView}.
      */
     /**
      * Resolution-monotone gate for detail posters: prevents a slower low-resolution CMS thumbnail
@@ -4156,8 +4433,8 @@ final class MobileDetailScreen {
     /**
      * Pure-JVM episode number resolution for matching per-episode TMDB stills, titles, and
      * overviews even when a line is sorted newest-first, offset, or uses netdisk prefixes such as
-     * {@code 【韩剧】 01} / {@code [1.74GB] F- 01.mp4} / {@code [LIBVIO]求婚大作战日版02}. Returns
-     * {@code -1} for previews/extras.
+     * {@code 【韩剧】 01} / {@code [1.74GB] F- 01.mp4} / {@code [LIBVIO]求婚大作战日版02}. Returns {@code -1}
+     * for previews/extras.
      */
     static int resolveEpisodeNumberForStill(Cms.Episode ep, int posIdx, int offset) {
         return resolveEpisodeNumberForStill(ep, posIdx, offset, "");
@@ -4489,6 +4766,22 @@ final class MobileDetailScreen {
         }
     }
 
+    private static boolean isDetailSessionActive(
+            MainActivity a,
+            DetailPostureHost host,
+            int initialTicket,
+            MainActivity.Screen initialScreen) {
+        if (a == null || a.isFinishing()) return false;
+        if (host != null
+                && sActiveHost.get() == host
+                && host.generation == a.generation
+                && a.current != null
+                && a.current.mobileDetail) {
+            return true;
+        }
+        return initialTicket == a.generation && a.current == initialScreen;
+    }
+
     static void show(MainActivity a, Cms.Site s, Cms.Video listing, Cms.Video ready) {
         if (a.redirectListing(s, listing)) return;
 
@@ -4528,6 +4821,8 @@ final class MobileDetailScreen {
         final int minTouchPx =
                 Math.max(a.dp(48), initSpec != null ? initSpec.minTouchTargetPx : a.dp(48));
 
+        episodeLayoutPanelOpen = false;
+        episodesSectionCollapsed = false;
         activeTmdbId = 0;
         activeTmdbIsTv = true;
         activeTmdbVideoKey = "";
@@ -4600,6 +4895,9 @@ final class MobileDetailScreen {
                         a,
                         backdropView,
                         () -> {
+                            if (hostRef[0] != null) {
+                                hostRef[0].syncCinemaBackdropSurfaces();
+                            }
                             if (feedPortraitToImmersive[0] != null) {
                                 feedPortraitToImmersive[0].run();
                             }
@@ -4998,6 +5296,9 @@ final class MobileDetailScreen {
                                                     MobileImmersiveBackdropView.SCRIM_BOTTOM_CENTER;
                                         }
                                         backdropView.setLowerEdgeSeedColor(art.bottomEdgeColor);
+                                        if (liveH != null) {
+                                            liveH.syncCinemaBackdropSurfaces();
+                                        }
                                         int liveDetailAtmo =
                                                 backdropView.currentEffectiveAtmosphereColor();
                                         immersiveBackdrop.configureAppearance(
@@ -5433,6 +5734,7 @@ final class MobileDetailScreen {
         final LinearLayout playBtnWrap = a.vertical();
 
         final LinearLayout synopsisWrap = a.vertical();
+        disableClippingCompat(synopsisWrap);
 
         final TextView loadingState =
                 a.text(
@@ -5440,7 +5742,7 @@ final class MobileDetailScreen {
                                 ? "正在您已添加的订阅源中匹配播放资源…"
                                 : "正在加载剧集资源…",
                         13.5f,
-                        p.textSecondary);
+                        DETAIL_INK_SECONDARY);
         loadingState.setTag("detail-loading");
         loadingState.setGravity(Gravity.CENTER);
         loadingState.setPadding(a.dp(4), a.dp(24), a.dp(4), a.dp(16));
@@ -5496,7 +5798,8 @@ final class MobileDetailScreen {
                 MobileIcons.create(a, MobileIcons.IC_CHEVRON_DOWN, 11.5f, p.textSecondary);
         final Runnable[] openRoutePopoverRef = {null};
 
-        // Top-right Tools Row: Icon-only circular Favorite button (hollow white heart -> solid red heart)
+        // Top-right Tools Row: Icon-only circular Favorite button (hollow white heart -> solid red
+        // heart)
         LinearLayout rightActionPill = a.row();
         rightActionPill.setGravity(Gravity.CENTER_VERTICAL);
         rightActionPill.setMinimumHeight(minTouchPx);
@@ -5582,6 +5885,7 @@ final class MobileDetailScreen {
                 lockedHomeHandoffArt[0] = true;
             }
             backdropView.setLowerEdgeSeedColor(posterHandoff.bottomEdgeColor);
+            host.syncCinemaBackdropSurfaces();
             posterHook.applyPosterBitmap(
                     hb, handoffAlreadyHd, handoffAlreadyHd && posterHandoff.fromImmersiveHero);
             if (immersiveBackdrop != null) {
@@ -5700,7 +6004,7 @@ final class MobileDetailScreen {
         WatchHistory.Entry initBm = null;
         for (WatchHistory.Entry entry : a.watchHistory()) {
             if (entry != null
-                    && Objects.equals(entry.site, s.key)
+                    && WatchHistory.matchesSite(entry, s)
                     && Objects.equals(entry.id, listing.id)) {
                 initBm = entry;
                 break;
@@ -5708,7 +6012,7 @@ final class MobileDetailScreen {
         }
         if (a.historyFallbackBookmark != null
                 && !sameHistoryTitle(a.historyFallbackBookmark.title, listing.title)
-                && !(Objects.equals(a.historyFallbackBookmark.site, s.key)
+                && !(WatchHistory.matchesSite(a.historyFallbackBookmark, s)
                         && Objects.equals(a.historyFallbackBookmark.id, listing.id))) {
             a.historyFallbackBookmark = null;
         }
@@ -5732,10 +6036,12 @@ final class MobileDetailScreen {
 
         final Runnable syncSourceTopPillLabel =
                 () -> {
-                    if (a.isFinishing() || ticket != a.generation || a.current != screen) return;
+                    if (!isDetailSessionActive(a, hostRef[0], ticket, screen)) return;
                     Cms.Site curS = activeSiteRef[0];
                     Cms.Video curV = activeVideoRef[0];
-                    MobileDetailRoutePicker.DetailRouteSession rs = routeSessionRef[0];
+                    MobileDetailRoutePicker.DetailRouteSession rs =
+                            activeRouteSession != null ? activeRouteSession : routeSessionRef[0];
+                    int depotCnt = (rs != null && rs.depots != null) ? rs.depots.size() : 0;
                     int matchedSrcCount = rs == null ? 0 : rs.totalMatchedSourcesAllDepots();
                     String baseLabel;
                     if (curV != null
@@ -5755,6 +6061,24 @@ final class MobileDetailScreen {
                         sourceTopBtn.setText(baseLabel);
                     }
                     srcDownIcon.setVisibility(View.VISIBLE);
+                    View deckDepotCap =
+                            a.root == null
+                                    ? null
+                                    : a.root.findViewWithTag("detail-route-depot-caption");
+                    if (deckDepotCap instanceof TextView) {
+                        ((TextView) deckDepotCap)
+                                .setText(depotCnt > 1 ? ("仓库 (" + depotCnt + ")") : "仓库");
+                    }
+                    View deckDepotLbl =
+                            a.root == null
+                                    ? null
+                                    : a.root.findViewWithTag("detail-route-depot-lbl");
+                    if (deckDepotLbl instanceof TextView && rs != null) {
+                        MobileDetailRoutePicker.DepotState curDs = rs.stateFor(rs.activeDepotId());
+                        if (curDs != null && curDs.option != null) {
+                            ((TextView) deckDepotLbl).setText(curDs.option.name);
+                        }
+                    }
                     View deckSrcCap =
                             a.root == null
                                     ? null
@@ -5845,8 +6169,7 @@ final class MobileDetailScreen {
                     syncFavStyle.run();
                     final Runnable refreshBinding =
                             () -> {
-                                if (ticket != a.generation
-                                        || a.current != screen
+                                if (!isDetailSessionActive(a, hostRef[0], ticket, screen)
                                         || v != activeVideoRef[0]) return;
                                 binding[0] = MobileSeriesScrape.load(a, curSite, v);
                                 ratingState.tmdbScore = 0.0;
@@ -5860,6 +6183,8 @@ final class MobileDetailScreen {
                                 ratingState.mdblistSettled = false;
                                 mdblistLookupKey[0] = "";
                                 rerenderRatingsRef[0].run();
+                                episodeLayoutPanelOpen = false;
+                                episodesSectionCollapsed = false;
                                 activeTmdbId = 0;
                                 activeTmdbVideoKey = tmdbVideoKey(curSite, v);
                                 activeDoubanId = WatchHistory.sanitizeDoubanId(v.doubanId);
@@ -6196,7 +6521,8 @@ final class MobileDetailScreen {
                                                 + rawDir
                                                 + "|"
                                                 + activeTmdbCastCredits.size();
-                                if (sig.equals(lastCastFetchSig[0]) && castRow.getChildCount() > 0) {
+                                if (sig.equals(lastCastFetchSig[0])
+                                        && castRow.getChildCount() > 0) {
                                     return;
                                 }
                                 lastCastFetchSig[0] = sig;
@@ -6290,7 +6616,8 @@ final class MobileDetailScreen {
                                     descTv.setEllipsize(TextUtils.TruncateAt.END);
                                     synCard.addView(descTv, new LinearLayout.LayoutParams(-1, -2));
 
-                                    final TextView castTv = a.text(castRaw, 12f, DETAIL_INK_TERTIARY);
+                                    final TextView castTv =
+                                            a.text(castRaw, 12f, DETAIL_INK_TERTIARY);
                                     castTv.setTag("detail-cast-text");
                                     castTv.setHorizontallyScrolling(false);
                                     castTv.setPadding(0, a.dp(6), 0, 0);
@@ -6306,7 +6633,8 @@ final class MobileDetailScreen {
                                     LinearLayout toggleRow = a.row();
                                     toggleRow.setGravity(Gravity.CENTER_VERTICAL);
                                     toggleRow.setPadding(0, a.dp(6), 0, 0);
-                                    final TextView toggleHint = a.text("展开简介", 12f, DETAIL_INK_ACCENT);
+                                    final TextView toggleHint =
+                                            a.text("展开简介", 12f, DETAIL_INK_ACCENT);
                                     toggleHint.setTypeface(null, Typeface.BOLD);
                                     toggleRow.addView(toggleHint);
                                     final MobileIcons.IconView toggleChevron =
@@ -6344,8 +6672,7 @@ final class MobileDetailScreen {
                                                     castTv.setEllipsize(TextUtils.TruncateAt.END);
                                                 }
                                                 MobileMotion.crossfadeText(
-                                                        toggleHint,
-                                                        expanded[0] ? "收起简介" : "展开简介");
+                                                        toggleHint, expanded[0] ? "收起简介" : "展开简介");
                                                 float targetRot = expanded[0] ? 180f : 0f;
                                                 if (MobileMotion.isReduced(a)) {
                                                     toggleChevron.setRotation(targetRot);
@@ -6379,6 +6706,9 @@ final class MobileDetailScreen {
                                         new LinearLayout.LayoutParams(-1, -2);
                                 csLp.topMargin = a.dp(12);
                                 synopsisWrap.addView(castScroll, csLp);
+                                if (hostRef[0] != null) {
+                                    hostRef[0].syncHorizontalStripsBleed();
+                                }
                                 refreshCastStrip.run();
                             };
                     refreshSynopsisFromTmdb[0] =
@@ -6430,7 +6760,7 @@ final class MobileDetailScreen {
                             return;
                         }
                         sourceTopBtn.setText(curSite.name);
-                        TextView empty = a.text("暂未获取到可播放的剧集资源", 14, p.textSecondary);
+                        TextView empty = a.text("暂未获取到可播放的剧集资源", 14, DETAIL_INK_SECONDARY);
                         empty.setGravity(Gravity.CENTER);
                         empty.setPadding(a.dp(4), a.dp(20), a.dp(4), a.dp(20));
                         detailsBody.addView(empty, new LinearLayout.LayoutParams(-1, -2));
@@ -6464,7 +6794,7 @@ final class MobileDetailScreen {
                                     a.historyFallbackBookmark);
                     if (a.historyFallbackBookmark != null) {
                         boolean fbMatches =
-                                (Objects.equals(a.historyFallbackBookmark.site, curSite.key)
+                                (WatchHistory.matchesSite(a.historyFallbackBookmark, curSite)
                                                 && (Objects.equals(
                                                                 a.historyFallbackBookmark.id, v.id)
                                                         || sameSiteHistoryRetried[0]))
@@ -6491,13 +6821,13 @@ final class MobileDetailScreen {
                     }
                     if (bookmark == null
                             && openingBookmark != null
-                            && (Objects.equals(openingBookmark.site, curSite.key)
+                            && (WatchHistory.matchesSite(openingBookmark, curSite)
                                     || sameHistoryTitle(openingBookmark.title, v.title))) {
                         bookmark = openingBookmark;
                     }
                     final WatchHistory.Entry remembered = bookmark;
                     final boolean rememberedFromCrossSource =
-                            remembered != null && !Objects.equals(remembered.site, curSite.key);
+                            remembered != null && !WatchHistory.matchesSite(remembered, curSite);
 
                     // Reset per-presentation user-selection state so a vanished original drive
                     // prompts re-selection until the user explicitly chooses another line/episode.
@@ -6710,7 +7040,7 @@ final class MobileDetailScreen {
                                 bmSummary = bmSummary + "（原线路或集数已变更，请在下方重选）";
                             }
                         }
-                        TextView bmInfo = a.text(bmSummary, 12, p.textSecondary);
+                        TextView bmInfo = a.text(bmSummary, 12, DETAIL_INK_SECONDARY);
                         bmInfo.setTag("detail-history-summary");
                         bmInfo.setSingleLine(true);
                         bmInfo.setEllipsize(TextUtils.TruncateAt.MIDDLE);
@@ -6830,7 +7160,7 @@ final class MobileDetailScreen {
                                                                 ? ""
                                                                 : (" · 来源：" + originName));
                                 if (bmInfoRef[0] == null) {
-                                    TextView bmInfo = a.text(lateSummary, 12, p.textSecondary);
+                                    TextView bmInfo = a.text(lateSummary, 12, DETAIL_INK_SECONDARY);
                                     bmInfo.setTag("detail-history-summary");
                                     bmInfo.setSingleLine(true);
                                     bmInfo.setEllipsize(TextUtils.TruncateAt.MIDDLE);
@@ -6884,6 +7214,7 @@ final class MobileDetailScreen {
 
                     LinearLayout episodePanel = a.vertical();
                     episodePanel.setTag("detail-episodes");
+                    disableClippingCompat(episodePanel);
                     detailsBody.addView(episodePanel, new LinearLayout.LayoutParams(-1, -2));
 
                     final Map<Integer, Cms.Video> discoveredSeasons = new TreeMap<>();
@@ -6970,187 +7301,176 @@ final class MobileDetailScreen {
                     syncSourceTopPillLabel.run();
                 };
 
+        final MobileDetailRoutePicker.SourceApplier mainRouteApplier =
+                (pickedSite, pickedVideo, pickedLineIdx, userInitiated) -> {
+                    if (!isDetailSessionActive(a, hostRef[0], ticket, screen)
+                            || pickedSite == null
+                            || pickedVideo == null) {
+                        return;
+                    }
+                    boolean wasInlinePlaying =
+                            a.inlinePlayer != null && !isInlinePlayerClosed(a.inlinePlayer);
+                    if (wasInlinePlaying && CrossSourceHistoryMerger.isEnabled(a)) {
+                        WatchHistory.Entry liveSnap = a.inlinePlayer.snapshotCurrentBookmark();
+                        a.inlinePlayer.flushHistoryProgress();
+                        if (liveSnap != null) {
+                            a.historyFallbackBookmark = liveSnap;
+                        }
+                    }
+                    activeSiteRef[0] = pickedSite;
+                    sourceTopBtn.setText(
+                            MobileDetailRoutePicker.cleanSiteDisplayName(pickedSite.name));
+                    syncFavStyle.run();
+                    if (pickedLineIdx >= 0
+                            && pickedVideo.lines != null
+                            && pickedLineIdx < pickedVideo.lines.size()) {
+                        requestedSwitchLineIdx[0] = pickedLineIdx;
+                        requestedSwitchLineRef[0] = pickedVideo.lines.get(pickedLineIdx);
+                    } else {
+                        requestedSwitchLineIdx[0] = -1;
+                        requestedSwitchLineRef[0] = null;
+                    }
+                    try {
+                        present.accept(pickedVideo);
+                    } catch (Exception e) {
+                        AppLog.w("MobileDetailScreen", "apply switched source failed", e);
+                    }
+                    syncSourceTopPillLabel.run();
+                    if (userInitiated) {
+                        PrimaryPlayAction switchedAction = latestResolvedActionRef[0];
+                        String cleanSiteName =
+                                MobileDetailRoutePicker.cleanSiteDisplayName(pickedSite.name);
+                        if (wasInlinePlaying
+                                && CrossSourceHistoryMerger.isEnabled(a)
+                                && switchedAction != null
+                                && !switchedAction.requiresReselection
+                                && switchedAction.line != null
+                                && switchedAction.episode != null) {
+                            int carryMs = Math.max(0, switchedAction.resumePositionMs);
+                            a.resumeAt = carryMs;
+                            handleDetailEpisodeTap(
+                                    a,
+                                    pickedSite,
+                                    pickedVideo,
+                                    switchedAction.line,
+                                    switchedAction.episode,
+                                    switchedAction.episodeIndex + 1,
+                                    true);
+                            if (carryMs >= 5000) {
+                                a.toast(
+                                        "已换源至「"
+                                                + cleanSiteName
+                                                + "」· 从 "
+                                                + PlaybackController.formatTime(carryMs)
+                                                + " 继续");
+                            } else {
+                                a.toast("已换源至「" + cleanSiteName + "」");
+                            }
+                            return;
+                        }
+                        String lineSuffix =
+                                pickedLineIdx >= 0
+                                                && switchedAction != null
+                                                && switchedAction.line != null
+                                                && switchedAction.line.name != null
+                                                && !switchedAction.line.name.isEmpty()
+                                        ? (" · " + switchedAction.line.name)
+                                        : (pickedLineIdx >= 0
+                                                        && pickedVideo.lines != null
+                                                        && pickedLineIdx < pickedVideo.lines.size()
+                                                ? (" · "
+                                                        + pickedVideo.lines.get(pickedLineIdx).name)
+                                                : (" · "
+                                                        + (pickedVideo.lines == null
+                                                                ? 0
+                                                                : pickedVideo.lines.size())
+                                                        + "条线路"));
+                        String resumeSuffix =
+                                switchedAction != null && switchedAction.resumePositionMs >= 5000
+                                        ? (" · 可从 "
+                                                + PlaybackController.formatTime(
+                                                        switchedAction.resumePositionMs)
+                                                + " 继续")
+                                        : "";
+                        a.toast("已切换至「" + cleanSiteName + "」" + lineSuffix + resumeSuffix);
+                    }
+                };
+        final MobileDetailRoutePicker.StatusObserver mainRouteObserver =
+                new MobileDetailRoutePicker.StatusObserver() {
+                    @Override
+                    public void onRouteSessionChanged(
+                            MobileDetailRoutePicker.DetailRouteSession session) {
+                        if (!isDetailSessionActive(a, hostRef[0], ticket, screen)) return;
+                        syncSourceTopPillLabel.run();
+                        if (!loadingDetached[0]) {
+                            MobileDetailRoutePicker.DepotState st =
+                                    session.stateFor(session.activeDepotId());
+                            if (st != null && st.searching && st.totalCount > 0) {
+                                loadingState.setText(
+                                        "正在「"
+                                                + st.option.name
+                                                + "」并发搜索《"
+                                                + listing.title
+                                                + "》各线路 ("
+                                                + st.completedCount
+                                                + "/"
+                                                + st.totalCount
+                                                + ")…");
+                            } else if (st != null && st.configLoading) {
+                                loadingState.setText("正在加载子仓「" + st.option.name + "」并拉取匹配线路…");
+                            }
+                        }
+                    }
+
+                    @Override
+                    public void onCuratedStreamExhausted(
+                            MobileDetailRoutePicker.DetailRouteSession session) {
+                        if (!isDetailSessionActive(a, hostRef[0], ticket, screen)
+                                || loadingDetached[0]) return;
+                        loadingState.setText("您已添加的订阅源中暂未找到《" + listing.title + "》的播放资源");
+                        detailsBody.removeAllViews();
+                        LinearLayout ctaRow = a.row();
+                        ctaRow.setGravity(Gravity.CENTER);
+
+                        TextView pickerCta = a.text("切换子仓 / 片源", 13.5f, p.accentOnFill);
+                        pickerCta.setTag("detail-empty-route-picker");
+                        pickerCta.setTypeface(null, Typeface.BOLD);
+                        pickerCta.setGravity(Gravity.CENTER);
+                        pickerCta.setPadding(a.dp(18), a.dp(10), a.dp(18), a.dp(10));
+                        pickerCta.setBackground(MobileTheme.accentPillBg(a, 999));
+                        MobileMotion.bindPress(pickerCta, 0.94f);
+                        pickerCta.setOnClickListener(
+                                v -> {
+                                    if (openRoutePopoverRef[0] != null) {
+                                        openRoutePopoverRef[0].run();
+                                    }
+                                });
+                        ctaRow.addView(pickerCta, new LinearLayout.LayoutParams(-2, -2));
+
+                        TextView searchCta =
+                                a.text("全源手动搜索", 13.5f, MobileTheme.ceramicControlInk(p));
+                        searchCta.setTypeface(null, Typeface.BOLD);
+                        searchCta.setGravity(Gravity.CENTER);
+                        searchCta.setPadding(a.dp(18), a.dp(10), a.dp(18), a.dp(10));
+                        searchCta.setBackground(MobileTheme.ceramicControlBg(a, 999f));
+                        MobileMotion.bindPress(searchCta, 0.94f);
+                        searchCta.setOnClickListener(
+                                v -> MobileRootShell.openSearch(a, listing.title));
+                        LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(-2, -2);
+                        slp.leftMargin = a.dp(10);
+                        ctaRow.addView(searchCta, slp);
+
+                        LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(-1, -2);
+                        detailsBody.addView(ctaRow, rlp);
+                    }
+                };
+        if (hostRef[0] != null) {
+            hostRef[0].routeApplier = mainRouteApplier;
+            hostRef[0].routeObserver = mainRouteObserver;
+        }
         final MobileDetailRoutePicker.DetailRouteSession routeSession =
                 new MobileDetailRoutePicker.DetailRouteSession(
-                        a,
-                        ticket,
-                        listing,
-                        (pickedSite, pickedVideo, pickedLineIdx, userInitiated) -> {
-                            if (a.isFinishing()
-                                    || ticket != a.generation
-                                    || a.current != screen
-                                    || pickedSite == null
-                                    || pickedVideo == null) {
-                                return;
-                            }
-                            boolean wasInlinePlaying =
-                                    a.inlinePlayer != null && !isInlinePlayerClosed(a.inlinePlayer);
-                            if (wasInlinePlaying && CrossSourceHistoryMerger.isEnabled(a)) {
-                                WatchHistory.Entry liveSnap =
-                                        a.inlinePlayer.snapshotCurrentBookmark();
-                                a.inlinePlayer.flushHistoryProgress();
-                                if (liveSnap != null) {
-                                    a.historyFallbackBookmark = liveSnap;
-                                }
-                            }
-                            activeSiteRef[0] = pickedSite;
-                            sourceTopBtn.setText(
-                                    MobileDetailRoutePicker.cleanSiteDisplayName(pickedSite.name));
-                            syncFavStyle.run();
-                            if (pickedLineIdx >= 0
-                                    && pickedVideo.lines != null
-                                    && pickedLineIdx < pickedVideo.lines.size()) {
-                                requestedSwitchLineIdx[0] = pickedLineIdx;
-                                requestedSwitchLineRef[0] = pickedVideo.lines.get(pickedLineIdx);
-                            } else {
-                                requestedSwitchLineIdx[0] = -1;
-                                requestedSwitchLineRef[0] = null;
-                            }
-                            try {
-                                present.accept(pickedVideo);
-                            } catch (Exception e) {
-                                AppLog.w("MobileDetailScreen", "apply switched source failed", e);
-                            }
-                            syncSourceTopPillLabel.run();
-                            if (userInitiated) {
-                                PrimaryPlayAction switchedAction = latestResolvedActionRef[0];
-                                String cleanSiteName =
-                                        MobileDetailRoutePicker.cleanSiteDisplayName(
-                                                pickedSite.name);
-                                if (wasInlinePlaying
-                                        && CrossSourceHistoryMerger.isEnabled(a)
-                                        && switchedAction != null
-                                        && !switchedAction.requiresReselection
-                                        && switchedAction.line != null
-                                        && switchedAction.episode != null) {
-                                    int carryMs = Math.max(0, switchedAction.resumePositionMs);
-                                    a.resumeAt = carryMs;
-                                    handleDetailEpisodeTap(
-                                            a,
-                                            pickedSite,
-                                            pickedVideo,
-                                            switchedAction.line,
-                                            switchedAction.episode,
-                                            switchedAction.episodeIndex + 1,
-                                            true);
-                                    if (carryMs >= 5000) {
-                                        a.toast(
-                                                "已换源至「"
-                                                        + cleanSiteName
-                                                        + "」· 从 "
-                                                        + PlaybackController.formatTime(carryMs)
-                                                        + " 继续");
-                                    } else {
-                                        a.toast("已换源至「" + cleanSiteName + "」");
-                                    }
-                                    return;
-                                }
-                                String lineSuffix =
-                                        pickedLineIdx >= 0
-                                                        && switchedAction != null
-                                                        && switchedAction.line != null
-                                                        && switchedAction.line.name != null
-                                                        && !switchedAction.line.name.isEmpty()
-                                                ? (" · " + switchedAction.line.name)
-                                                : (pickedLineIdx >= 0
-                                                                && pickedVideo.lines != null
-                                                                && pickedLineIdx
-                                                                        < pickedVideo.lines.size()
-                                                        ? (" · "
-                                                                + pickedVideo.lines.get(
-                                                                                pickedLineIdx)
-                                                                        .name)
-                                                        : (" · "
-                                                                + (pickedVideo.lines == null
-                                                                        ? 0
-                                                                        : pickedVideo.lines.size())
-                                                                + "条线路"));
-                                String resumeSuffix =
-                                        switchedAction != null
-                                                        && switchedAction.resumePositionMs >= 5000
-                                                ? (" · 可从 "
-                                                        + PlaybackController.formatTime(
-                                                                switchedAction.resumePositionMs)
-                                                        + " 继续")
-                                                : "";
-                                a.toast("已切换至「" + cleanSiteName + "」" + lineSuffix + resumeSuffix);
-                            }
-                        },
-                        new MobileDetailRoutePicker.StatusObserver() {
-                            @Override
-                            public void onRouteSessionChanged(
-                                    MobileDetailRoutePicker.DetailRouteSession session) {
-                                if (a.isFinishing()
-                                        || ticket != a.generation
-                                        || a.current != screen) return;
-                                syncSourceTopPillLabel.run();
-                                if (!loadingDetached[0]) {
-                                    MobileDetailRoutePicker.DepotState st =
-                                            session.stateFor(session.activeDepotId());
-                                    if (st != null && st.searching && st.totalCount > 0) {
-                                        loadingState.setText(
-                                                "正在「"
-                                                        + st.option.name
-                                                        + "」并发搜索《"
-                                                        + listing.title
-                                                        + "》各线路 ("
-                                                        + st.completedCount
-                                                        + "/"
-                                                        + st.totalCount
-                                                        + ")…");
-                                    } else if (st != null && st.configLoading) {
-                                        loadingState.setText(
-                                                "正在加载子仓「" + st.option.name + "」并拉取匹配线路…");
-                                    }
-                                }
-                            }
-
-                            @Override
-                            public void onCuratedStreamExhausted(
-                                    MobileDetailRoutePicker.DetailRouteSession session) {
-                                if (a.isFinishing()
-                                        || ticket != a.generation
-                                        || a.current != screen
-                                        || loadingDetached[0]) return;
-                                loadingState.setText("您已添加的订阅源中暂未找到《" + listing.title + "》的播放资源");
-                                detailsBody.removeAllViews();
-                                LinearLayout ctaRow = a.row();
-                                ctaRow.setGravity(Gravity.CENTER);
-
-                                TextView pickerCta = a.text("切换子仓 / 片源", 13.5f, p.accentOnFill);
-                                pickerCta.setTag("detail-empty-route-picker");
-                                pickerCta.setTypeface(null, Typeface.BOLD);
-                                pickerCta.setGravity(Gravity.CENTER);
-                                pickerCta.setPadding(a.dp(18), a.dp(10), a.dp(18), a.dp(10));
-                                pickerCta.setBackground(MobileTheme.accentPillBg(a, 999));
-                                MobileMotion.bindPress(pickerCta, 0.94f);
-                                pickerCta.setOnClickListener(
-                                        v -> {
-                                            if (openRoutePopoverRef[0] != null) {
-                                                openRoutePopoverRef[0].run();
-                                            }
-                                        });
-                                ctaRow.addView(pickerCta, new LinearLayout.LayoutParams(-2, -2));
-
-                                TextView searchCta =
-                                        a.text("全源手动搜索", 13.5f, MobileTheme.ceramicControlInk(p));
-                                searchCta.setTypeface(null, Typeface.BOLD);
-                                searchCta.setGravity(Gravity.CENTER);
-                                searchCta.setPadding(a.dp(18), a.dp(10), a.dp(18), a.dp(10));
-                                searchCta.setBackground(MobileTheme.ceramicControlBg(a, 999f));
-                                MobileMotion.bindPress(searchCta, 0.94f);
-                                searchCta.setOnClickListener(
-                                        v -> MobileRootShell.openSearch(a, listing.title));
-                                LinearLayout.LayoutParams slp =
-                                        new LinearLayout.LayoutParams(-2, -2);
-                                slp.leftMargin = a.dp(10);
-                                ctaRow.addView(searchCta, slp);
-
-                                LinearLayout.LayoutParams rlp =
-                                        new LinearLayout.LayoutParams(-1, -2);
-                                detailsBody.addView(ctaRow, rlp);
-                            }
-                        });
+                        a, ticket, listing, mainRouteApplier, mainRouteObserver);
         routeSessionRef[0] = routeSession;
         activeRouteSession = routeSession;
         synchronized (a.pageRequests) {
@@ -7158,7 +7478,12 @@ final class MobileDetailScreen {
                     new java.util.concurrent.FutureTask<Void>(() -> {}, null) {
                         @Override
                         public boolean cancel(boolean mayInterruptIfRunning) {
-                            routeSession.cancelAll();
+                            if (a.fullscreenInlineReturn != null
+                                    || (a.current != null && a.current.player)) {
+                                routeSession.pauseBackgroundWavesForPlayback();
+                            } else {
+                                routeSession.cancelAll();
+                            }
                             return super.cancel(mayInterruptIfRunning);
                         }
                     });
@@ -7166,7 +7491,10 @@ final class MobileDetailScreen {
 
         openRoutePopoverRef[0] =
                 () -> {
-                    if (a.isFinishing() || ticket != a.generation) return;
+                    if (!isDetailSessionActive(a, hostRef[0], ticket, screen)) return;
+                    if (!routeSession.isAlive() && routeSession.canReviveForHost(a)) {
+                        routeSession.rebindToHostGeneration(a.generation);
+                    }
                     MobileDetailRoutePicker.showPopover(
                             a,
                             routeSession,
@@ -7932,9 +8260,9 @@ final class MobileDetailScreen {
 
     /**
      * Pure-JVM decision determining whether an empty/missing detail response (e.g. tapping a title
-     * on a 片单 / 豆瓣 / 榜单 site whose {@code detailContent} returns {@code {"list":[]}} or
-     * metadata without playable streams) should automatically resolve playable routes across the
-     * user's other subscriptions instead of dead-ending with "来源没有返回影片详情".
+     * on a 片单 / 豆瓣 / 榜单 site whose {@code detailContent} returns {@code {"list":[]}} or metadata
+     * without playable streams) should automatically resolve playable routes across the user's
+     * other subscriptions instead of dead-ending with "来源没有返回影片详情".
      */
     static boolean shouldAutoResolveAlternateSourcesForEmptyDetail(
             Cms.Site site, Cms.Video listing, Throwable err) {
@@ -8668,7 +8996,7 @@ final class MobileDetailScreen {
         }
         if (remembered == null) return 0;
         int total = candLine.episodes.size();
-        boolean fromCrossSource = site != null && !Objects.equals(remembered.site, site.key);
+        boolean fromCrossSource = site != null && !WatchHistory.matchesSite(remembered, site);
         int matchedIdx = -1;
         if (!fromCrossSource && HistoryResumeMatcher.isSameBookmarkLine(candLine, remembered)) {
             int idx = HistoryResumeMatcher.findMatchedEpisodeIndex(candLine, remembered);
@@ -8730,7 +9058,7 @@ final class MobileDetailScreen {
                                 : a.mobilePrefs().getInt(Prefs.EPISODE_CLEAN_MODE, 0))
                         : 0;
         final boolean rememberedFromCrossSource =
-                remembered != null && site != null && !Objects.equals(remembered.site, site.key);
+                remembered != null && site != null && !WatchHistory.matchesSite(remembered, site);
         final boolean lineMatchesBookmark =
                 remembered != null
                         && !rememberedFromCrossSource
@@ -8817,6 +9145,26 @@ final class MobileDetailScreen {
                                 ? "默认线路"
                                 : line.name.trim();
                 ((TextView) topSourceLabelView).setText(lbl);
+            }
+            int discoveredDepotCount =
+                    (activeRouteSession != null && activeRouteSession.depots != null)
+                            ? activeRouteSession.depots.size()
+                            : 0;
+            View deckDepotCap = a.root.findViewWithTag("detail-route-depot-caption");
+            if (deckDepotCap instanceof TextView) {
+                ((TextView) deckDepotCap)
+                        .setText(
+                                discoveredDepotCount > 1
+                                        ? ("仓库 (" + discoveredDepotCount + ")")
+                                        : "仓库");
+            }
+            View deckDepotLbl = a.root.findViewWithTag("detail-route-depot-lbl");
+            if (deckDepotLbl instanceof TextView && activeRouteSession != null) {
+                MobileDetailRoutePicker.DepotState curDs =
+                        activeRouteSession.stateFor(activeRouteSession.activeDepotId());
+                if (curDs != null && curDs.option != null) {
+                    ((TextView) deckDepotLbl).setText(curDs.option.name);
+                }
             }
             View deckLineCap = a.root.findViewWithTag("detail-route-line-caption");
             if (deckLineCap instanceof TextView) {
@@ -8932,29 +9280,28 @@ final class MobileDetailScreen {
                         (activeRouteSession != null && activeRouteSession.depots != null)
                                 ? activeRouteSession.depots.size()
                                 : 0;
-                if (depotCount > 1) {
-                    MobileDetailRoutePicker.DepotState curDs =
-                            activeRouteSession.stateFor(activeRouteSession.activeDepotId());
-                    String curDepotName =
-                            (curDs != null && curDs.option != null) ? curDs.option.name : "当前仓库";
-                    selectorRow.addView(
-                            buildOhosRouteSelectorCell(
-                                    a,
-                                    p,
-                                    "detail-depot-pill",
-                                    null,
-                                    null,
-                                    null,
-                                    "仓库 (" + depotCount + ")",
-                                    curDepotName,
-                                    openRoutePopover),
-                            new LinearLayout.LayoutParams(0, -2, 1f));
-                    View vDiv1 = new View(a);
-                    vDiv1.setBackgroundColor(0x2EFFFFFF);
-                    selectorRow.addView(
-                            vDiv1,
-                            new LinearLayout.LayoutParams(MobileTheme.hairlinePx(a), a.dp(26)));
-                }
+                MobileDetailRoutePicker.DepotState curDs =
+                        activeRouteSession != null
+                                ? activeRouteSession.stateFor(activeRouteSession.activeDepotId())
+                                : null;
+                String curDepotName =
+                        (curDs != null && curDs.option != null) ? curDs.option.name : "当前仓库";
+                selectorRow.addView(
+                        buildOhosRouteSelectorCell(
+                                a,
+                                p,
+                                "detail-depot-pill",
+                                "detail-route-depot-caption",
+                                "detail-route-depot-lbl",
+                                null,
+                                depotCount > 1 ? ("仓库 (" + depotCount + ")") : "仓库",
+                                curDepotName,
+                                openRoutePopover),
+                        new LinearLayout.LayoutParams(0, -2, 1f));
+                View vDiv1 = new View(a);
+                vDiv1.setBackgroundColor(0x2EFFFFFF);
+                selectorRow.addView(
+                        vDiv1, new LinearLayout.LayoutParams(MobileTheme.hairlinePx(a), a.dp(26)));
 
                 int matchedCount =
                         activeRouteSession == null
@@ -9066,35 +9413,77 @@ final class MobileDetailScreen {
         LinearLayout leftHeadingCluster = a.row();
         leftHeadingCluster.setGravity(Gravity.CENTER_VERTICAL);
 
-        TextView episodesHeadingTv = a.text("选集", 20f, DETAIL_INK_PRIMARY);
+        final boolean effectiveEpisodesCollapsed = multiEpisode && episodesSectionCollapsed;
+        LinearLayout episodesCollapseToggle = a.row();
+        episodesCollapseToggle.setTag("detail-episodes-collapse-toggle");
+        episodesCollapseToggle.setGravity(Gravity.CENTER_VERTICAL);
+        if (multiEpisode) {
+            episodesCollapseToggle.setContentDescription(
+                    effectiveEpisodesCollapsed ? "展开选集列表" : "收起选集列表");
+            MobileMotion.bindPress(episodesCollapseToggle, 0.95f);
+        }
+
+        TextView episodesHeadingTv = a.text("选集", 22.5f, DETAIL_INK_PRIMARY);
         episodesHeadingTv.setTag("detail-episodes-heading");
         episodesHeadingTv.setTypeface(null, Typeface.BOLD);
         episodesHeadingTv.setSingleLine(true);
-        leftHeadingCluster.addView(episodesHeadingTv);
+        episodesCollapseToggle.addView(episodesHeadingTv);
 
-        // Small Multi-Season Drawer Capsule right next to "选集" (hidden unless >= 2 seasons exist)
+        if (multiEpisode) {
+            MobileIcons.IconView collapseChev =
+                    MobileIcons.create(a, MobileIcons.IC_CHEVRON_DOWN, 13.5f, DETAIL_INK_SECONDARY);
+            collapseChev.setStrokeWidthUnits(2.2f);
+            collapseChev.setRotation(effectiveEpisodesCollapsed ? -90f : 0f);
+            LinearLayout.LayoutParams ccLp =
+                    new LinearLayout.LayoutParams(a.dp(13.5f), a.dp(13.5f));
+            ccLp.leftMargin = a.dp(3);
+            episodesCollapseToggle.addView(collapseChev, ccLp);
+
+            if (effectiveEpisodesCollapsed) {
+                TextView foldedCountTv = a.text(total + "集", 11f, DETAIL_INK_TERTIARY);
+                foldedCountTv.setTypeface(null, Typeface.BOLD);
+                foldedCountTv.setSingleLine(true);
+                foldedCountTv.setPadding(a.dp(4), 0, 0, 0);
+                episodesCollapseToggle.addView(foldedCountTv);
+            }
+
+            episodesCollapseToggle.setOnClickListener(
+                    v -> {
+                        episodesSectionCollapsed = !episodesSectionCollapsed;
+                        if (episodesSectionCollapsed) {
+                            episodeLayoutPanelOpen = false;
+                        }
+                        renderMobileEpisodes(
+                                a,
+                                site,
+                                video,
+                                safeLineIdx,
+                                safePage,
+                                panel,
+                                remembered,
+                                discoveredSeasons,
+                                discoveredLabels);
+                    });
+        }
+        leftHeadingCluster.addView(episodesCollapseToggle);
+
+        // Compact Multi-Season Superscript Badge right next to "选集" (shows e.g. "第2季 ▾" only,
+        // opening an anchored popover bubble on tap without squeezing the download button!)
         LinearLayout seasonBtn = a.row();
         seasonBtn.setTag("detail-season-picker");
         seasonBtn.setGravity(Gravity.CENTER_VERTICAL);
-        seasonBtn.setPadding(a.dp(9), a.dp(4), a.dp(8), a.dp(4));
-        seasonBtn.setBackground(detailPosterChipBg(a, false, 999f));
-        MobileMotion.bindPress(seasonBtn, 0.96f);
+        seasonBtn.setPadding(a.dp(7), a.dp(2.5f), a.dp(5.5f), a.dp(2.5f));
+        seasonBtn.setBackground(detailPosterChipBg(a, true, 999f));
+        MobileMotion.bindPress(seasonBtn, 0.94f);
         if (discoveredSeasons.size() > 1) {
             populateSmallSeasonDrawerButton(
-                    a,
-                    p,
-                    seasonBtn,
-                    site,
-                    video,
-                    curSeason,
-                    discoveredSeasons,
-                    discoveredLabels);
+                    a, p, seasonBtn, site, video, curSeason, discoveredSeasons, discoveredLabels);
             seasonBtn.setVisibility(View.VISIBLE);
         } else {
             seasonBtn.setVisibility(View.GONE);
         }
         LinearLayout.LayoutParams sbLp = new LinearLayout.LayoutParams(-2, -2);
-        sbLp.leftMargin = a.dp(8);
+        sbLp.leftMargin = a.dp(6);
         leftHeadingCluster.addView(seasonBtn, sbLp);
 
         final int iconBtnSize = a.dp(34);
@@ -9118,11 +9507,10 @@ final class MobileDetailScreen {
             final int dlEpIdx = Math.max(0, renderedActiveEpIdx);
             final String dlEpName = dlEp != null && dlEp.name != null ? dlEp.name : "";
             downloadIconBtn.setOnClickListener(
-                    v ->
-                            MobileDownloads.pick(
-                                    a, site, video, line, dlEp, dlEpIdx, dlEpName, true));
-            LinearLayout.LayoutParams dlLp = new LinearLayout.LayoutParams(iconBtnSize, iconBtnSize);
-            dlLp.leftMargin = a.dp(8);
+                    v -> MobileDownloads.pick(a, site, video, line, dlEp, dlEpIdx, dlEpName, true));
+            LinearLayout.LayoutParams dlLp =
+                    new LinearLayout.LayoutParams(iconBtnSize, iconBtnSize);
+            dlLp.leftMargin = a.dp(6);
             leftHeadingCluster.addView(downloadIconBtn, dlLp);
         }
 
@@ -9171,7 +9559,8 @@ final class MobileDetailScreen {
                                             MobileDetailScreen.show(a, site, video, video);
                                         }
                                     }));
-            LinearLayout.LayoutParams scLp = new LinearLayout.LayoutParams(iconBtnSize, iconBtnSize);
+            LinearLayout.LayoutParams scLp =
+                    new LinearLayout.LayoutParams(iconBtnSize, iconBtnSize);
             if (multiEpisode) scLp.rightMargin = iconGap;
             headerRow.addView(scrapeIconBtn, scLp);
         }
@@ -9188,8 +9577,7 @@ final class MobileDetailScreen {
                         15f,
                         descending ? DETAIL_INK_ACCENT : DETAIL_INK_PRIMARY);
         sortIcon.setScaleY(descending ? -1f : 1f);
-        sortBtn.addView(
-                sortIcon, new FrameLayout.LayoutParams(a.dp(15), a.dp(15), Gravity.CENTER));
+        sortBtn.addView(sortIcon, new FrameLayout.LayoutParams(a.dp(15), a.dp(15), Gravity.CENTER));
         MobileMotion.bindTactilePress(sortBtn, 0.92f);
         sortBtn.setOnClickListener(
                 v -> {
@@ -9217,7 +9605,8 @@ final class MobileDetailScreen {
                             discoveredSeasons,
                             discoveredLabels);
                 });
-        sortBtn.setVisibility(multiEpisode ? View.VISIBLE : View.GONE);
+        sortBtn.setVisibility(
+                (multiEpisode && !episodesSectionCollapsed) ? View.VISIBLE : View.GONE);
         LinearLayout.LayoutParams sortLp = new LinearLayout.LayoutParams(iconBtnSize, iconBtnSize);
         sortLp.rightMargin = iconGap;
         headerRow.addView(sortBtn, sortLp);
@@ -9267,8 +9656,10 @@ final class MobileDetailScreen {
                             discoveredSeasons,
                             discoveredLabels);
                 });
-        layoutToggleBtn.setVisibility(multiEpisode ? View.VISIBLE : View.GONE);
-        LinearLayout.LayoutParams layoutLp = new LinearLayout.LayoutParams(iconBtnSize, iconBtnSize);
+        layoutToggleBtn.setVisibility(
+                (multiEpisode && !episodesSectionCollapsed) ? View.VISIBLE : View.GONE);
+        LinearLayout.LayoutParams layoutLp =
+                new LinearLayout.LayoutParams(iconBtnSize, iconBtnSize);
         layoutLp.rightMargin = iconGap;
         headerRow.addView(layoutToggleBtn, layoutLp);
 
@@ -9298,6 +9689,10 @@ final class MobileDetailScreen {
         allGridBtn.setVisibility(multiEpisode ? View.VISIBLE : View.GONE);
         headerRow.addView(allGridBtn, new LinearLayout.LayoutParams(iconBtnSize, iconBtnSize));
 
+        if (effectiveEpisodesCollapsed) {
+            return;
+        }
+
         // 1c. Media Specification Badges Strip (honors MEDIA_BADGE_ENABLED &
         // MEDIA_BADGE_SHOW_IN_CARDS)
         if (MobileMediaBadgePacks.showInCards(a)) {
@@ -9312,8 +9707,7 @@ final class MobileDetailScreen {
                             sampleEp != null ? sampleEp.url : "",
                             video.remarks);
             LinearLayout specStrip =
-                    MobileMediaBadgePacks.createBadgeStrip(
-                            a, lineSpecBadges, null, 22, 6, true);
+                    MobileMediaBadgePacks.createBadgeStrip(a, lineSpecBadges, null, 22, 6, true);
             if (specStrip.getChildCount() > 0) {
                 HorizontalScrollView specScroll = new HorizontalScrollView(a);
                 specScroll.setTag("detail-media-badges");
@@ -9635,7 +10029,8 @@ final class MobileDetailScreen {
                 bodyHost.addView(compactGrid, new LinearLayout.LayoutParams(-1, -2));
             }
         } else if (curEpStyle == EP_STYLE_LIST && multiEpisode) {
-            // HarmonyOS Style 2: 图文详列 (Horizontal 1~4 Rows Strip OR Vertical 1~3 Cols Adaptive Rows)
+            // HarmonyOS Style 2: 图文详列 (Horizontal 1~4 Rows Strip OR Vertical 1~3 Cols Adaptive
+            // Rows)
             if (isHorizontalFlow) {
                 HorizontalScrollView hsv = new HorizontalScrollView(a);
                 hsv.setTag("detail-episodes-detail-list");
@@ -9733,7 +10128,8 @@ final class MobileDetailScreen {
                 bodyHost.addView(listRoot, new LinearLayout.LayoutParams(-1, -2));
             }
         } else {
-            // HarmonyOS Style 0: 剧照大卡 (Rounded-18 Outer Glass Card · Horizontal 1~4 Rows OR Vertical 1~3 Cols)
+            // HarmonyOS Style 0: 剧照大卡 (Rounded-18 Outer Glass Card · Horizontal 1~4 Rows OR
+            // Vertical 1~3 Cols)
             final boolean verticalStillGrid = (curEpFlow == EP_FLOW_VERTICAL && multiEpisode);
             final int stillCols =
                     verticalStillGrid
@@ -9753,6 +10149,7 @@ final class MobileDetailScreen {
                 bodyHost.addView(verticalGrid, new LinearLayout.LayoutParams(-1, -2));
             } else {
                 cardScroll = new HorizontalScrollView(a);
+                cardScroll.setTag("detail-episodes-still-scroll");
                 cardScroll.setHorizontalScrollBarEnabled(false);
                 disableClippingCompat(cardScroll);
                 selectionState.setCardScroll(cardScroll);
@@ -9818,7 +10215,7 @@ final class MobileDetailScreen {
                             if (cardAction.resumePositionMs == 0
                                     && remembered != null
                                     && CrossSourceHistoryMerger.isEnabled(a)
-                                    && !Objects.equals(remembered.site, site.key)) {
+                                    && !WatchHistory.matchesSite(remembered, site)) {
                                 int crossPos =
                                         HistoryResumeMatcher.resolveCrossSourceEpisodeResumeMs(
                                                 video, line, ep, posIdx, remembered);
@@ -9842,7 +10239,7 @@ final class MobileDetailScreen {
                             bindTopDownloadButton(a, site, video, line, ep, posIdx, true);
                             a.resumeAt = cardAction.resumePositionMs;
                             if (remembered != null
-                                    && !Objects.equals(remembered.site, site.key)
+                                    && !WatchHistory.matchesSite(remembered, site)
                                     && cardAction.resumePositionMs >= 5000) {
                                 a.toast(
                                         "已同步跨源进度 · 从 "
@@ -10066,6 +10463,7 @@ final class MobileDetailScreen {
         if (groupCount > 1) {
             a.gap(bodyHost, 10);
             HorizontalScrollView groupScroll = new HorizontalScrollView(a);
+            groupScroll.setTag("detail-episodes-group-scroll");
             groupScroll.setHorizontalScrollBarEnabled(false);
             disableClippingCompat(groupScroll);
             groupScroll.setPadding(a.dp(2), a.dp(4), a.dp(2), a.dp(4));
@@ -10081,13 +10479,14 @@ final class MobileDetailScreen {
                         descending
                                 ? (total - g * 50) + " · " + Math.max(1, total - gEnd + 1)
                                 : gStart + " · " + gEnd;
-                TextView tab = a.text(label, 12.5f, selectedGroup ? p.accentOnFill : p.textPrimary);
+                TextView tab =
+                        a.text(label, 12.5f, selectedGroup ? p.accentOnFill : DETAIL_INK_PRIMARY);
                 tab.setTypeface(null, Typeface.BOLD);
                 tab.setPadding(a.dp(15), a.dp(6), a.dp(15), a.dp(6));
                 tab.setBackground(
                         selectedGroup
-                                ? MobileTheme.accentPillBg(a, 999)
-                                : MobileTheme.subtleBg(a, 999));
+                                ? MobileTheme.accentPillBg(a, 999f)
+                                : detailPosterChipBg(a, false, 999f));
                 MobileMotion.bindPress(tab, 0.94f);
                 tab.setOnClickListener(
                         v ->
@@ -10108,6 +10507,11 @@ final class MobileDetailScreen {
             bodyHost.addView(groupScroll, new LinearLayout.LayoutParams(-1, -2));
         }
 
+        DetailPostureHost activeDetailHost = sActiveHost.get();
+        if (activeDetailHost != null && activeDetailHost.a == a) {
+            activeDetailHost.syncHorizontalStripsBleed();
+        }
+
         if (activeEpIdx >= 0 && (activeEpIdx > 0 || lineMatchesBookmark)) {
             selectionState.scrollToEpisode(activeEpIdx, false);
         }
@@ -10116,8 +10520,8 @@ final class MobileDetailScreen {
     }
 
     /**
-     * HarmonyOS {@code _OhosDetailSelector} 0dp/weight=1 cell inside {@code _ohosRouteDeck}:
-     * top caption + bold single-line ellipsized value + trailing down chevron. Guaranteed zero
+     * HarmonyOS {@code _OhosDetailSelector} 0dp/weight=1 cell inside {@code _ohosRouteDeck}: top
+     * caption + bold single-line ellipsized value + trailing down chevron. Guaranteed zero
      * horizontal text overflow regardless of site/line name length or system font scale.
      */
     private static LinearLayout buildOhosRouteSelectorCell(
@@ -10167,9 +10571,9 @@ final class MobileDetailScreen {
     }
 
     /**
-     * Direct line-switcher bottom sheet for the active source when tapping the right-hand
-     * {@code [线路 (M) ▾]} segment of the HarmonyOS Route Deck, with a 1-tap header action to open
-     * the multi-depot / multi-source switcher.
+     * Direct line-switcher bottom sheet for the active source when tapping the right-hand {@code
+     * [线路 (M) ▾]} segment of the HarmonyOS Route Deck, with a 1-tap header action to open the
+     * multi-depot / multi-source switcher.
      */
     private static void showCurrentSourceLineSheet(
             MainActivity a,
@@ -10212,6 +10616,52 @@ final class MobileDetailScreen {
             WatchHistory.Entry remembered,
             Map<Integer, Cms.Video> discoveredSeasons,
             Map<Integer, String> discoveredLabels) {
+        if (activeRouteSession != null
+                && !activeRouteSession.isAlive()
+                && activeRouteSession.canReviveForHost(a)) {
+            activeRouteSession.rebindToHostGeneration(a.generation);
+        }
+        if ((activeRouteSession == null || !activeRouteSession.isAlive()) && video != null) {
+            DetailPostureHost liveHost = sActiveHost.get();
+            MobileDetailRoutePicker.SourceApplier fallbackApplier =
+                    (liveHost != null && liveHost.a == a && liveHost.routeApplier != null)
+                            ? liveHost.routeApplier
+                            : (pickedSite, pickedVideo, pickedLineIdx, userInitiated) -> {
+                                if (a.isFinishing() || pickedSite == null || pickedVideo == null) {
+                                    return;
+                                }
+                                DetailPostureHost host = sActiveHost.get();
+                                if (host != null && host.a == a && host.activeSiteRef != null) {
+                                    host.activeSiteRef[0] = pickedSite;
+                                }
+                                if (host != null && host.a == a && host.activeVideoRef != null) {
+                                    host.activeVideoRef[0] = pickedVideo;
+                                }
+                                int nextIdx =
+                                        (pickedLineIdx >= 0
+                                                        && pickedVideo.lines != null
+                                                        && pickedLineIdx < pickedVideo.lines.size())
+                                                ? pickedLineIdx
+                                                : 0;
+                                renderMobileEpisodes(
+                                        a,
+                                        pickedSite,
+                                        pickedVideo,
+                                        nextIdx,
+                                        0,
+                                        panel,
+                                        remembered,
+                                        discoveredSeasons,
+                                        discoveredLabels);
+                            };
+            MobileDetailRoutePicker.StatusObserver fallbackObserver =
+                    (liveHost != null && liveHost.a == a) ? liveHost.routeObserver : null;
+            MobileDetailRoutePicker.DetailRouteSession rebuilt =
+                    new MobileDetailRoutePicker.DetailRouteSession(
+                            a, a.generation, video, fallbackApplier, fallbackObserver);
+            rebuilt.seedCurrentSource(site, video);
+            activeRouteSession = rebuilt;
+        }
         if (activeRouteSession != null && activeRouteSession.isAlive()) {
             MobileDetailRoutePicker.showPopover(
                     a,
@@ -10378,12 +10828,10 @@ final class MobileDetailScreen {
                         a,
                         "切换播放线路",
                         "当前共 " + video.lines.size() + " 条可用线路",
-                        (activeRouteSession != null && activeRouteSession.isAlive())
-                                ? "切换片源"
-                                : "跨源搜索",
+                        video != null ? "切换片源" : "跨源搜索",
                         () -> {
                             if (handleRef[0] != null) handleRef[0].dismiss();
-                            if (activeRouteSession != null && activeRouteSession.isAlive()) {
+                            if (video != null) {
                                 showLinePickerSheet(
                                         a,
                                         site,
@@ -10401,44 +10849,200 @@ final class MobileDetailScreen {
                         true);
     }
 
-    private static void showSeasonPickerDialog(
-            MainActivity a,
-            Cms.Site site,
-            Cms.Video currentVideo,
-            SeasonMeta curSeason,
-            Map<Integer, Cms.Video> discoveredSeasons,
-            Map<Integer, String> discoveredLabels) {
-        final List<Integer> seasonNums = new ArrayList<>(discoveredSeasons.keySet());
-        String[] items = new String[seasonNums.size()];
-        int checkedIdx = 0;
-        for (int i = 0; i < seasonNums.size(); i++) {
-            int sNum = seasonNums.get(i);
-            Cms.Video vid = discoveredSeasons.get(sNum);
-            String sLabel = discoveredLabels.get(sNum);
-            String rem =
-                    (vid != null && vid.remarks != null && !vid.remarks.trim().isEmpty())
-                            ? " · " + vid.remarks.trim()
-                            : "";
-            items[i] = sLabel + "  (" + (vid != null ? vid.title : currentVideo.title) + rem + ")";
-            if ((vid != null && Objects.equals(vid.id, currentVideo.id))
-                    || sNum == curSeason.seasonNumber) {
-                checkedIdx = i;
+    static String formatCompactSeasonBadgeLabel(
+            SeasonMeta curMeta, Map<Integer, String> discoveredLabels) {
+        String raw = null;
+        if (curMeta != null) {
+            if (discoveredLabels != null && curMeta.seasonNumber > 0) {
+                raw = discoveredLabels.get(curMeta.seasonNumber);
+            }
+            if ((raw == null || raw.trim().isEmpty())
+                    && curMeta.seasonLabel != null
+                    && !curMeta.seasonLabel.trim().isEmpty()) {
+                raw = curMeta.seasonLabel;
+            }
+            if ((raw == null || raw.trim().isEmpty()) && curMeta.seasonNumber > 0) {
+                raw = "第" + curMeta.seasonNumber + "季";
             }
         }
-        String title = seasonNums.size() > 1 ? "选择季数（共 " + seasonNums.size() + " 季）" : "选择季数";
-        UiWidgets.showDrawerPicker(
-                a,
-                title,
-                "切换同系列关联季数",
-                items,
-                checkedIdx,
-                which -> {
-                    int sNum = seasonNums.get(which);
-                    Cms.Video target = discoveredSeasons.get(sNum);
-                    if (target != null && !Objects.equals(target.id, currentVideo.id)) {
-                        show(a, site, target, null);
-                    }
-                });
+        if (raw == null || raw.trim().isEmpty()) {
+            return "选季";
+        }
+        String compact = raw.replaceAll("\\s+", "");
+        int dot = compact.indexOf('·');
+        if (dot > 0) compact = compact.substring(0, dot);
+        return compact.length() > 6 ? compact.substring(0, 6) : compact;
+    }
+
+    private static void showSeasonPopoverBubble(
+            final MainActivity a,
+            final View anchorView,
+            final Cms.Site site,
+            final Cms.Video currentVideo,
+            final SeasonMeta curSeason,
+            final Map<Integer, Cms.Video> discoveredSeasons,
+            final Map<Integer, String> discoveredLabels) {
+        if (a == null
+                || a.isFinishing()
+                || discoveredSeasons == null
+                || discoveredSeasons.isEmpty()) return;
+        final MobileTheme.Palette p = MobileTheme.of(a);
+        final List<Integer> seasonNums = new ArrayList<>(discoveredSeasons.keySet());
+        final Dialog dlg = new Dialog(a);
+        dlg.requestWindowFeature(android.view.Window.FEATURE_NO_TITLE);
+
+        LinearLayout card = a.vertical();
+        card.setTag("detail-season-popover-bubble");
+        card.setPadding(a.dp(6), a.dp(6), a.dp(6), a.dp(6));
+        GradientDrawable cardBg = new GradientDrawable();
+        cardBg.setColor(p.isDark ? 0xF21A1F2D : 0xFAFFFFFF);
+        cardBg.setCornerRadius(a.dp(15f));
+        cardBg.setStroke(
+                Math.max(1, MobileTheme.hairlinePx(a)), p.isDark ? 0x36FFFFFF : 0x1E0F172A);
+        card.setBackground(cardBg);
+        UiCompat.setElevation(card, a.dp(16));
+
+        TextView headerTv = a.text("选择季数 · 共 " + seasonNums.size() + " 季", 11f, p.textTertiary);
+        headerTv.setTypeface(null, Typeface.BOLD);
+        headerTv.setPadding(a.dp(10), a.dp(4), a.dp(10), a.dp(4));
+        card.addView(headerTv, new LinearLayout.LayoutParams(-1, -2));
+
+        android.widget.ScrollView listScroll = new android.widget.ScrollView(a);
+        listScroll.setVerticalScrollBarEnabled(false);
+        LinearLayout listCol = a.vertical();
+        for (int i = 0; i < seasonNums.size(); i++) {
+            final int sNum = seasonNums.get(i);
+            final Cms.Video vid = discoveredSeasons.get(sNum);
+            String rawLabel = discoveredLabels != null ? discoveredLabels.get(sNum) : null;
+            if (rawLabel == null || rawLabel.trim().isEmpty()) {
+                rawLabel = "第 " + sNum + " 季";
+            }
+            final boolean isSelected =
+                    (vid != null && currentVideo != null && Objects.equals(vid.id, currentVideo.id))
+                            || (curSeason != null && sNum == curSeason.seasonNumber);
+
+            LinearLayout row = a.row();
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            row.setPadding(a.dp(10), a.dp(8), a.dp(10), a.dp(8));
+            if (isSelected) {
+                GradientDrawable selBg = new GradientDrawable();
+                selBg.setColor(MobileTheme.withAlpha(p.accent, p.isDark ? 0x2E : 0x1A));
+                selBg.setCornerRadius(a.dp(10f));
+                row.setBackground(selBg);
+            } else {
+                MobileSectionGroup.bindPressHighlight(row, p.bgPressed);
+            }
+
+            LinearLayout textCol = a.vertical();
+            TextView sTv = a.text(rawLabel.trim(), 13.2f, isSelected ? p.accent : p.textPrimary);
+            sTv.setTypeface(null, Typeface.BOLD);
+            sTv.setSingleLine(true);
+            sTv.setEllipsize(TextUtils.TruncateAt.END);
+            textCol.addView(sTv);
+
+            String rem = (vid != null && vid.remarks != null) ? vid.remarks.trim() : "";
+            if (!rem.isEmpty()) {
+                TextView remTv = a.text(rem, 10.6f, p.textSecondary);
+                remTv.setSingleLine(true);
+                remTv.setEllipsize(TextUtils.TruncateAt.END);
+                remTv.setPadding(0, a.dp(1), 0, 0);
+                textCol.addView(remTv);
+            }
+            row.addView(textCol, new LinearLayout.LayoutParams(0, -2, 1f));
+
+            if (isSelected) {
+                MobileIcons.IconView chk =
+                        MobileIcons.create(a, MobileIcons.IC_CHECK, 14.5f, p.accent);
+                chk.setStrokeWidthUnits(2.3f);
+                LinearLayout.LayoutParams clp =
+                        new LinearLayout.LayoutParams(a.dp(14.5f), a.dp(14.5f));
+                clp.leftMargin = a.dp(8);
+                row.addView(chk, clp);
+            }
+
+            MobileMotion.bindPress(row, 0.97f);
+            row.setOnClickListener(
+                    v -> {
+                        dlg.dismiss();
+                        if (vid != null
+                                && (currentVideo == null
+                                        || !Objects.equals(vid.id, currentVideo.id))) {
+                            show(a, site, vid, null);
+                        }
+                    });
+            listCol.addView(row, new LinearLayout.LayoutParams(-1, -2));
+        }
+        listScroll.addView(listCol, new android.widget.ScrollView.LayoutParams(-1, -2));
+        int estListH = Math.min(a.dp(248), seasonNums.size() * a.dp(46));
+        card.addView(
+                listScroll,
+                new LinearLayout.LayoutParams(-1, seasonNums.size() > 5 ? estListH : -2));
+
+        int screenW =
+                a.windowWidth() > 0
+                        ? a.windowWidth()
+                        : a.getResources().getDisplayMetrics().widthPixels;
+        int screenH =
+                a.windowHeight() > 0
+                        ? a.windowHeight()
+                        : a.getResources().getDisplayMetrics().heightPixels;
+        int bubbleW = Math.min(a.dp(212), Math.max(a.dp(168), screenW - a.dp(32)));
+
+        FrameLayout host = new FrameLayout(a);
+        host.setTag(MobileBottomSheet.DRAWER_TAG);
+        host.setOnClickListener(v -> dlg.dismiss());
+        int[] loc = new int[2];
+        if (anchorView != null) {
+            anchorView.getLocationOnScreen(loc);
+        }
+        int anchorW = anchorView != null ? anchorView.getWidth() : a.dp(56);
+        int anchorH = anchorView != null ? anchorView.getHeight() : a.dp(24);
+        int estTotalH = estListH + a.dp(38);
+        boolean flipAbove =
+                anchorView != null
+                        && (loc[1] + anchorH + a.dp(6) + estTotalH > screenH - a.dp(24))
+                        && (loc[1] - estTotalH - a.dp(6) > a.dp(36));
+        int leftX = Math.max(a.dp(12), Math.min(screenW - bubbleW - a.dp(12), loc[0] - a.dp(8)));
+        int topY =
+                flipAbove
+                        ? Math.max(a.dp(24), loc[1] - estTotalH - a.dp(6))
+                        : Math.max(a.dp(36), loc[1] + anchorH + a.dp(6));
+
+        FrameLayout.LayoutParams cardLp =
+                new FrameLayout.LayoutParams(bubbleW, -2, Gravity.TOP | Gravity.LEFT);
+        cardLp.leftMargin = leftX;
+        cardLp.topMargin = topY;
+        host.addView(card, cardLp);
+
+        dlg.setContentView(host, new ViewGroup.LayoutParams(-1, -1));
+        android.view.Window win = dlg.getWindow();
+        if (win != null) {
+            if (win.getDecorView() != null) {
+                win.getDecorView().setTag(MobileBottomSheet.DRAWER_TAG);
+            }
+            win.setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(0x22000000));
+            win.setLayout(-1, -1);
+            win.clearFlags(android.view.WindowManager.LayoutParams.FLAG_DIM_BEHIND);
+        }
+        if (!MobileMotion.isReduced(a)) {
+            float pivotX =
+                    Math.max(
+                            a.dp(18),
+                            Math.min(bubbleW - a.dp(18), (loc[0] + anchorW * 0.5f) - leftX));
+            card.setPivotX(pivotX);
+            card.setPivotY(flipAbove ? estTotalH : 0f);
+            card.setAlpha(0f);
+            card.setScaleX(0.86f);
+            card.setScaleY(0.86f);
+            card.animate()
+                    .alpha(1f)
+                    .scaleX(1f)
+                    .scaleY(1f)
+                    .setDuration(165L)
+                    .setInterpolator(MotionTokens.createDecelerateInterpolator())
+                    .start();
+        }
+        dlg.show();
     }
 
     private static void showAllEpisodesDialog(
@@ -10755,25 +11359,26 @@ final class MobileDetailScreen {
             final Map<Integer, Cms.Video> bySeason,
             final Map<Integer, String> labels) {
         seasonBtn.removeAllViews();
-        String label =
-                (curMeta != null && curMeta.seasonLabel != null && !curMeta.seasonLabel.isEmpty())
-                        ? curMeta.seasonLabel
-                        : "切换季";
-        TextView seasonTitle = a.text(label + " · 共" + bySeason.size() + "季", 11.8f, p.textPrimary);
+        String compactBadge = formatCompactSeasonBadgeLabel(curMeta, labels);
+        seasonBtn.setContentDescription(compactBadge + "（共" + bySeason.size() + "季，点击选择季数）");
+        TextView seasonTitle = a.text(compactBadge, 10.8f, DETAIL_INK_ACCENT);
         seasonTitle.setTypeface(null, Typeface.BOLD);
         seasonTitle.setSingleLine(true);
         seasonTitle.setEllipsize(TextUtils.TruncateAt.END);
-        seasonTitle.setMaxWidth(a.dp(120));
+        seasonTitle.setMaxWidth(a.dp(68));
         seasonBtn.addView(seasonTitle);
 
         MobileIcons.IconView seasonChev =
-                MobileIcons.create(a, MobileIcons.IC_CHEVRON_DOWN, 11.5f, p.textSecondary);
-        LinearLayout.LayoutParams scLp = new LinearLayout.LayoutParams(a.dp(11.5f), a.dp(11.5f));
-        scLp.leftMargin = a.dp(3);
+                MobileIcons.create(a, MobileIcons.IC_CHEVRON_DOWN, 9.5f, DETAIL_INK_ACCENT);
+        seasonChev.setStrokeWidthUnits(2.2f);
+        LinearLayout.LayoutParams scLp = new LinearLayout.LayoutParams(a.dp(9.5f), a.dp(9.5f));
+        scLp.leftMargin = a.dp(2);
         seasonBtn.addView(seasonChev, scLp);
 
         seasonBtn.setOnClickListener(
-                v -> showSeasonPickerDialog(a, site, currentVideo, curMeta, bySeason, labels));
+                v ->
+                        showSeasonPopoverBubble(
+                                a, seasonBtn, site, currentVideo, curMeta, bySeason, labels));
     }
 
     private static void renderStadiumCastNameplates(
@@ -10812,7 +11417,8 @@ final class MobileDetailScreen {
             item.setTag("detail-cast-nameplate-" + ci);
             item.setGravity(Gravity.CENTER_HORIZONTAL);
 
-            // Outer Luxury Stadium Nameplate Bezel (metallic specular glass rim + dark matting groove)
+            // Outer Luxury Stadium Nameplate Bezel (metallic specular glass rim + dark matting
+            // groove)
             final FrameLayout stadiumBezel = new FrameLayout(a);
             stadiumBezel.setTag("detail-cast-bezel-" + ci);
             stadiumBezel.setBackground(new ActorNameplateRimDrawable(a));
@@ -10843,7 +11449,8 @@ final class MobileDetailScreen {
             portraitImg.setScaleType(ImageView.ScaleType.CENTER_CROP);
             portraitCore.addView(portraitImg, new FrameLayout.LayoutParams(-1, -1));
 
-            // Optical depth sheen + soft bottom framing vignette so bright studio portraits sit recessed
+            // Optical depth sheen + soft bottom framing vignette so bright studio portraits sit
+            // recessed
             View portraitDepthGlaze = new View(a);
             portraitDepthGlaze.setBackground(
                     new GradientDrawable(
@@ -10930,11 +11537,12 @@ final class MobileDetailScreen {
     }
 
     /**
-     * Collector-grade metallic specular glass rim for stadium actor portrait nameplates:
-     * combines a frosted titanium outer fill, diagonal specular highlight rim stroke, and recessed
-     * inner shadow bevel with zero offscreen bitmap allocations.
+     * Collector-grade metallic specular glass rim for stadium actor portrait nameplates: combines a
+     * frosted titanium outer fill, diagonal specular highlight rim stroke, and recessed inner
+     * shadow bevel with zero offscreen bitmap allocations.
      */
-    private static final class ActorNameplateRimDrawable extends android.graphics.drawable.Drawable {
+    private static final class ActorNameplateRimDrawable
+            extends android.graphics.drawable.Drawable {
         private final float strokeOuterPx;
         private final float strokeInnerPx;
         private final Paint fillPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -10990,7 +11598,11 @@ final class MobileDetailScreen {
             float r = Math.min(rect.width(), rect.height()) * 0.5f;
             canvas.drawRoundRect(rect, r, r, fillPaint);
             canvas.drawRoundRect(outerStrokeRect, r, r, outerRimPaint);
-            canvas.drawRoundRect(innerStrokeRect, Math.max(0f, r - strokeOuterPx), Math.max(0f, r - strokeOuterPx), innerBevelPaint);
+            canvas.drawRoundRect(
+                    innerStrokeRect,
+                    Math.max(0f, r - strokeOuterPx),
+                    Math.max(0f, r - strokeOuterPx),
+                    innerBevelPaint);
         }
 
         @Override
@@ -11052,9 +11664,7 @@ final class MobileDetailScreen {
         tile.setMinimumHeight(a.dp(42));
         tile.setPadding(a.dp(6), a.dp(10), a.dp(6), a.dp(10));
         tile.setBackground(
-                isCurrent
-                        ? MobileTheme.accentPillBg(a, 12f)
-                        : detailPosterChipBg(a, false, 12f));
+                isCurrent ? MobileTheme.accentPillBg(a, 12f) : detailPosterChipBg(a, false, 12f));
         MobileMotion.bindTactilePress(tile, 0.96f);
         tile.setOnClickListener(
                 v -> {
@@ -11404,11 +12014,7 @@ final class MobileDetailScreen {
         LinearLayout root = a.vertical();
         root.setTag("mini-title-size-config");
 
-        TextView desc =
-                a.text(
-                        "调节小窗播放页下半部分的剧集艺术字高度，调整后立即生效并自动记忆。",
-                        12.5f,
-                        p.textSecondary);
+        TextView desc = a.text("调节小窗播放页下半部分的剧集艺术字高度，调整后立即生效并自动记忆。", 12.5f, p.textSecondary);
         desc.setPadding(a.dp(2), 0, a.dp(2), a.dp(10));
         root.addView(desc);
 
@@ -11440,7 +12046,8 @@ final class MobileDetailScreen {
         previewPill.setPadding(a.dp(10), a.dp(4), a.dp(10), a.dp(4));
         previewPill.setBackground(a.bg(0x30FFFFFF, 999));
         previewRow.addView(previewPill, new LinearLayout.LayoutParams(-2, -2));
-        previewBox.addView(previewRow, new FrameLayout.LayoutParams(-1, -2, Gravity.CENTER_VERTICAL));
+        previewBox.addView(
+                previewRow, new FrameLayout.LayoutParams(-1, -2, Gravity.CENTER_VERTICAL));
         LinearLayout.LayoutParams pvLp = new LinearLayout.LayoutParams(-1, a.dp(104));
         pvLp.bottomMargin = a.dp(12);
         root.addView(previewBox, pvLp);
@@ -11475,13 +12082,7 @@ final class MobileDetailScreen {
                     float density = Math.max(1f, a.getResources().getDisplayMetrics().density);
                     int[] b = computeMiniCompanionTitleBoundsPx(s, a.windowWidth(), density);
                     previewArt.configureLayout(
-                            Math.min(b[0], a.dp(210)),
-                            b[1],
-                            false,
-                            true,
-                            true,
-                            b[2] / 1000f,
-                            true);
+                            Math.min(b[0], a.dp(210)), b[1], false, true, true, b[2] / 1000f, true);
                     previewArt.requestLayout();
                     for (int i = 0; i < presets.length; i++) {
                         boolean sel = Math.abs(s - presets[i]) <= 6;
@@ -11571,8 +12172,7 @@ final class MobileDetailScreen {
         root.addView(resetBtn, new LinearLayout.LayoutParams(-1, -2));
 
         refreshPreview.run();
-        MobileBottomSheet.show(
-                a, "小窗播放页艺术字大小", "支持快捷档位或 80%–160% 精细调节", null, null, root, true);
+        MobileBottomSheet.show(a, "小窗播放页艺术字大小", "支持快捷档位或 80%–160% 精细调节", null, null, root, true);
     }
 
     /**
@@ -11700,7 +12300,8 @@ final class MobileDetailScreen {
         tcLp.rightMargin = a.dp(10);
         topRow.addView(titleCol, tcLp);
 
-        // 3 Circular Glass Orbs: Favorite, Short Drama, More/Settings
+        // Row 1 Right: Single Favorite Glass Orb (all playback/feature icons live cleanly on Row 2
+        // with zero duplication against the upper 16:9 video stage)
         boolean isFaved =
                 site != null
                         && video != null
@@ -11746,13 +12347,115 @@ final class MobileDetailScreen {
                                 120L);
                     }
                 });
-        LinearLayout.LayoutParams o1 = new LinearLayout.LayoutParams(a.dp(34), a.dp(34));
-        o1.rightMargin = a.dp(7);
-        topRow.addView(favOrb, o1);
+        topRow.addView(favOrb, new LinearLayout.LayoutParams(a.dp(34), a.dp(34)));
 
+        wrap.addView(topRow, new LinearLayout.LayoutParams(-1, -2));
+
+        // Row 2: Compact Icon-Only Companion Action Bar (zero text-pill bloat, zero overlap with
+        // upper stage's [收起 / 静音 / 播控 / 全屏]):
+        // [弹幕] [倍速] [字幕] [短剧竖屏] [悬浮小窗] [投屏] [播放设置]
+        LinearLayout ctrlBar = a.row();
+        ctrlBar.setTag("detail-mini-control-bar");
+        ctrlBar.setGravity(Gravity.CENTER_VERTICAL);
+        int orbSize = a.dp(36);
+        int orbGap = a.dp(8);
+
+        // 1. Danmaku Icon Orb (tap: toggle on/off; long-press: Danmaku settings)
+        final boolean[] dmOn = {a.prefs.getBoolean(Prefs.DANMAKU_DEFAULT, true)};
+        FrameLayout dmOrb = new FrameLayout(a);
+        dmOrb.setTag("mini-companion-danmaku");
+        dmOrb.setContentDescription(dmOn[0] ? "弹幕已开（点按关闭，长按设置）" : "弹幕已关（点按开启，长按设置）");
+        dmOrb.setBackground(detailPosterChipBg(a, dmOn[0], 999f));
+        final MobileIcons.IconView dmIc =
+                MobileIcons.create(
+                        a,
+                        MobileIcons.IC_DANMAKU,
+                        16f,
+                        dmOn[0] ? DETAIL_INK_ACCENT : DETAIL_INK_SECONDARY);
+        dmOrb.addView(dmIc, new FrameLayout.LayoutParams(a.dp(16), a.dp(16), Gravity.CENTER));
+        MobileMotion.bindTactilePress(dmOrb, 0.92f);
+        dmOrb.setOnClickListener(
+                v -> {
+                    dmOn[0] = !dmOn[0];
+                    a.prefs.edit().putBoolean(Prefs.DANMAKU_DEFAULT, dmOn[0]).apply();
+                    dmIc.setTint(dmOn[0] ? DETAIL_INK_ACCENT : DETAIL_INK_SECONDARY);
+                    dmOrb.setBackground(detailPosterChipBg(a, dmOn[0], 999f));
+                    dmOrb.setContentDescription(dmOn[0] ? "弹幕已开（点按关闭，长按设置）" : "弹幕已关（点按开启，长按设置）");
+                    a.toast(dmOn[0] ? "已开启弹幕" : "已关闭弹幕");
+                });
+        dmOrb.setOnLongClickListener(
+                v -> {
+                    DanmuSettingsPanel.showDialog(a, false, null);
+                    return true;
+                });
+        LinearLayout.LayoutParams c1 = new LinearLayout.LayoutParams(orbSize, orbSize);
+        c1.rightMargin = orbGap;
+        ctrlBar.addView(dmOrb, c1);
+
+        // 2. Speed Icon Orb (highlights in accent when speed != 1.0x)
+        float curSp =
+                PlayerSpeedSliderMath.clampAndQuantize(
+                        a.prefs.getFloat(Prefs.PLAY_SPEED, PlayerSpeedSliderMath.DEFAULT_SPEED));
+        boolean spModified = Math.abs(curSp - PlayerSpeedSliderMath.DEFAULT_SPEED) > 0.01f;
+        FrameLayout speedOrb = new FrameLayout(a);
+        speedOrb.setTag("mini-companion-speed");
+        speedOrb.setContentDescription("播放倍速 " + PlayerSpeedSliderMath.formatSpeed(curSp));
+        speedOrb.setBackground(detailPosterChipBg(a, spModified, 999f));
+        final MobileIcons.IconView speedIc =
+                MobileIcons.create(
+                        a,
+                        MobileIcons.IC_SPEED,
+                        16f,
+                        spModified ? DETAIL_INK_ACCENT : DETAIL_INK_PRIMARY);
+        speedOrb.addView(speedIc, new FrameLayout.LayoutParams(a.dp(16), a.dp(16), Gravity.CENTER));
+        MobileMotion.bindTactilePress(speedOrb, 0.92f);
+        speedOrb.setOnClickListener(
+                v -> {
+                    if (a.inlinePlayer != null && !isInlinePlayerClosed(a.inlinePlayer)) {
+                        a.inlinePlayer.showSpeedQuickPicker(
+                                () -> {
+                                    float nextSp =
+                                            PlayerSpeedSliderMath.clampAndQuantize(
+                                                    a.prefs.getFloat(
+                                                            Prefs.PLAY_SPEED,
+                                                            PlayerSpeedSliderMath.DEFAULT_SPEED));
+                                    boolean mod =
+                                            Math.abs(nextSp - PlayerSpeedSliderMath.DEFAULT_SPEED)
+                                                    > 0.01f;
+                                    speedIc.setTint(mod ? DETAIL_INK_ACCENT : DETAIL_INK_PRIMARY);
+                                    speedOrb.setBackground(detailPosterChipBg(a, mod, 999f));
+                                    speedOrb.setContentDescription(
+                                            "播放倍速 " + PlayerSpeedSliderMath.formatSpeed(nextSp));
+                                });
+                    }
+                });
+        LinearLayout.LayoutParams c2 = new LinearLayout.LayoutParams(orbSize, orbSize);
+        c2.rightMargin = orbGap;
+        ctrlBar.addView(speedOrb, c2);
+
+        // 3. Subtitle Icon Orb
+        FrameLayout subOrb = new FrameLayout(a);
+        subOrb.setTag("mini-companion-subtitle");
+        subOrb.setContentDescription("字幕样式与调校");
+        subOrb.setBackground(detailPosterChipBg(a, false, 999f));
+        MobileIcons.IconView subIc =
+                MobileIcons.create(a, MobileIcons.IC_SUBTITLE, 16f, DETAIL_INK_PRIMARY);
+        subOrb.addView(subIc, new FrameLayout.LayoutParams(a.dp(16), a.dp(16), Gravity.CENTER));
+        MobileMotion.bindTactilePress(subOrb, 0.92f);
+        subOrb.setOnClickListener(
+                v -> {
+                    if (a.inlinePlayer != null && !isInlinePlayerClosed(a.inlinePlayer)) {
+                        a.inlinePlayer.showSubtitleQuickSheet();
+                    }
+                });
+        LinearLayout.LayoutParams c3 = new LinearLayout.LayoutParams(orbSize, orbSize);
+        c3.rightMargin = orbGap;
+        ctrlBar.addView(subOrb, c3);
+
+        // 4. Short Drama Portrait Mode Icon Orb
         FrameLayout shortOrb = new FrameLayout(a);
         shortOrb.setTag("mini-companion-short");
-        shortOrb.setContentDescription("短剧竖屏");
+        shortOrb.setContentDescription("短剧竖屏模式");
         shortOrb.setBackground(detailPosterChipBg(a, false, 999f));
         MobileIcons.IconView sdIc =
                 MobileIcons.create(a, MobileIcons.IC_SHORT_DRAMA, 15.5f, DETAIL_INK_PRIMARY);
@@ -11765,17 +12468,64 @@ final class MobileDetailScreen {
                         a.inlinePlayer.expandToShortDramaMode();
                     }
                 });
-        LinearLayout.LayoutParams o2 = new LinearLayout.LayoutParams(a.dp(34), a.dp(34));
-        o2.rightMargin = a.dp(7);
-        topRow.addView(shortOrb, o2);
+        LinearLayout.LayoutParams c4 = new LinearLayout.LayoutParams(orbSize, orbSize);
+        c4.rightMargin = orbGap;
+        ctrlBar.addView(shortOrb, c4);
 
+        // 5. Floating Mini Window (PiP) Icon Orb
+        FrameLayout pipOrb = new FrameLayout(a);
+        pipOrb.setTag("mini-companion-pip");
+        pipOrb.setContentDescription("切换悬浮小窗");
+        pipOrb.setBackground(detailPosterChipBg(a, false, 999f));
+        MobileIcons.IconView pipIc =
+                MobileIcons.create(a, MobileIcons.IC_PIP, 15.5f, DETAIL_INK_PRIMARY);
+        pipOrb.addView(
+                pipIc, new FrameLayout.LayoutParams(a.dp(15.5f), a.dp(15.5f), Gravity.CENTER));
+        MobileMotion.bindTactilePress(pipOrb, 0.92f);
+        pipOrb.setOnClickListener(
+                v -> {
+                    if (a.inlinePlayer != null && !isInlinePlayerClosed(a.inlinePlayer)) {
+                        if (!a.inlinePlayer.shrinkToFloatingMiniPlayer()) {
+                            a.toast("视频画面就绪后即可切换悬浮小窗");
+                        }
+                    }
+                });
+        LinearLayout.LayoutParams c5 = new LinearLayout.LayoutParams(orbSize, orbSize);
+        c5.rightMargin = orbGap;
+        ctrlBar.addView(pipOrb, c5);
+
+        // 6. Cast Icon Orb (hidden in private mode / cast target mode)
+        if (!a.privateMode && !a.isCast()) {
+            FrameLayout castOrb = new FrameLayout(a);
+            castOrb.setTag("mini-companion-cast");
+            castOrb.setContentDescription("投屏到电视");
+            castOrb.setBackground(detailPosterChipBg(a, false, 999f));
+            MobileIcons.IconView castIc =
+                    MobileIcons.create(
+                            a, MobileInlinePlayer.COMPANION_ICON_CAST, 15.5f, DETAIL_INK_PRIMARY);
+            castOrb.addView(
+                    castIc, new FrameLayout.LayoutParams(a.dp(15.5f), a.dp(15.5f), Gravity.CENTER));
+            MobileMotion.bindTactilePress(castOrb, 0.92f);
+            castOrb.setOnClickListener(
+                    v -> {
+                        if (a.inlinePlayer != null && !isInlinePlayerClosed(a.inlinePlayer)) {
+                            a.inlinePlayer.castActiveEpisode();
+                        }
+                    });
+            LinearLayout.LayoutParams c6 = new LinearLayout.LayoutParams(orbSize, orbSize);
+            c6.rightMargin = orbGap;
+            ctrlBar.addView(castOrb, c6);
+        }
+
+        // 7. More Playback Settings Icon Orb
         FrameLayout cfgOrb = new FrameLayout(a);
         cfgOrb.setTag("mini-companion-more");
-        cfgOrb.setContentDescription("播放偏好");
+        cfgOrb.setContentDescription("播放设置");
         cfgOrb.setBackground(detailPosterChipBg(a, false, 999f));
         MobileIcons.IconView cfgIc =
-                MobileIcons.create(a, MobileIcons.IC_SLIDERS, 15f, DETAIL_INK_PRIMARY);
-        cfgOrb.addView(cfgIc, new FrameLayout.LayoutParams(a.dp(15), a.dp(15), Gravity.CENTER));
+                MobileIcons.create(a, MobileIcons.IC_SLIDERS, 15.5f, DETAIL_INK_PRIMARY);
+        cfgOrb.addView(
+                cfgIc, new FrameLayout.LayoutParams(a.dp(15.5f), a.dp(15.5f), Gravity.CENTER));
         MobileMotion.bindTactilePress(cfgOrb, 0.92f);
         cfgOrb.setOnClickListener(
                 v -> {
@@ -11783,134 +12533,15 @@ final class MobileDetailScreen {
                         a.inlinePlayer.showInlineMoreSheet();
                     }
                 });
-        topRow.addView(cfgOrb, new LinearLayout.LayoutParams(a.dp(34), a.dp(34)));
+        ctrlBar.addView(cfgOrb, new LinearLayout.LayoutParams(orbSize, orbSize));
 
-        wrap.addView(topRow, new LinearLayout.LayoutParams(-1, -2));
-
-        // Row 2: Balanced 4-Slot Spatial Control Bar ([弹幕 开 | ▴] [倍速] [字幕] [全屏观影])
-        LinearLayout ctrlBar = a.row();
-        ctrlBar.setTag("detail-mini-control-bar");
-        ctrlBar.setGravity(Gravity.CENTER_VERTICAL);
-        int ctrlH = a.dp(36);
-
-        // Slot 1: Split Danmaku Toggle + Drawer Capsule
-        final boolean[] dmOn = {a.prefs.getBoolean(Prefs.DANMAKU_DEFAULT, true)};
-        LinearLayout dmSplit = a.row();
-        dmSplit.setGravity(Gravity.CENTER_VERTICAL);
-        dmSplit.setBackground(detailPosterChipBg(a, dmOn[0], 999f));
-
-        final TextView dmToggleTv =
-                a.text(
-                        dmOn[0] ? "弹幕 开" : "弹幕 关",
-                        11.6f,
-                        dmOn[0] ? DETAIL_INK_ACCENT : DETAIL_INK_SECONDARY);
-        dmToggleTv.setTypeface(null, Typeface.BOLD);
-        dmToggleTv.setGravity(Gravity.CENTER);
-        dmToggleTv.setSingleLine(true);
-        dmToggleTv.setPadding(a.dp(8), 0, a.dp(4), 0);
-        dmToggleTv.setOnClickListener(
-                v -> {
-                    dmOn[0] = !dmOn[0];
-                    a.prefs.edit().putBoolean(Prefs.DANMAKU_DEFAULT, dmOn[0]).apply();
-                    dmToggleTv.setText(dmOn[0] ? "弹幕 开" : "弹幕 关");
-                    dmToggleTv.setTextColor(dmOn[0] ? DETAIL_INK_ACCENT : DETAIL_INK_SECONDARY);
-                    dmSplit.setBackground(detailPosterChipBg(a, dmOn[0], 999f));
-                    a.toast(dmOn[0] ? "已开启弹幕" : "已关闭弹幕");
-                });
-        dmSplit.addView(dmToggleTv, new LinearLayout.LayoutParams(0, -1, 1f));
-
-        View dmDiv = new View(a);
-        dmDiv.setBackgroundColor(0x33FFFFFF);
-        dmSplit.addView(dmDiv, new LinearLayout.LayoutParams(MobileTheme.hairlinePx(a), a.dp(14)));
-
-        FrameLayout dmCfgBtn = new FrameLayout(a);
-        dmCfgBtn.setContentDescription("弹幕设置");
-        MobileIcons.IconView dmChev =
-                MobileIcons.create(a, MobileIcons.IC_SLIDERS, 11.5f, DETAIL_INK_SECONDARY);
-        dmCfgBtn.addView(
-                dmChev, new FrameLayout.LayoutParams(a.dp(11.5f), a.dp(11.5f), Gravity.CENTER));
-        dmCfgBtn.setOnClickListener(v -> DanmuSettingsPanel.showDialog(a, false, null));
-        dmSplit.addView(dmCfgBtn, new LinearLayout.LayoutParams(a.dp(24), -1));
-
-        LinearLayout.LayoutParams s1 = new LinearLayout.LayoutParams(0, ctrlH, 1.18f);
-        s1.rightMargin = a.dp(7);
-        ctrlBar.addView(dmSplit, s1);
-
-        // Slot 2: Speed Capsule
-        float curSp =
-                PlayerSpeedSliderMath.clampAndQuantize(
-                        a.prefs.getFloat(Prefs.PLAY_SPEED, PlayerSpeedSliderMath.DEFAULT_SPEED));
-        final TextView speedBtn =
-                a.text("倍速 " + PlayerSpeedSliderMath.formatSpeed(curSp), 11.6f, DETAIL_INK_PRIMARY);
-        speedBtn.setTag("mini-companion-speed");
-        speedBtn.setTypeface(null, Typeface.BOLD);
-        speedBtn.setGravity(Gravity.CENTER);
-        speedBtn.setSingleLine(true);
-        speedBtn.setBackground(detailPosterChipBg(a, false, 999f));
-        MobileMotion.bindTactilePress(speedBtn, 0.94f);
-        speedBtn.setOnClickListener(
-                v -> {
-                    if (a.inlinePlayer != null && !isInlinePlayerClosed(a.inlinePlayer)) {
-                        a.inlinePlayer.showSpeedQuickPicker(
-                                () -> {
-                                    float nextSp =
-                                            PlayerSpeedSliderMath.clampAndQuantize(
-                                                    a.prefs.getFloat(
-                                                            Prefs.PLAY_SPEED,
-                                                            PlayerSpeedSliderMath.DEFAULT_SPEED));
-                                    speedBtn.setText(
-                                            "倍速 " + PlayerSpeedSliderMath.formatSpeed(nextSp));
-                                });
-                    }
-                });
-        LinearLayout.LayoutParams s2 = new LinearLayout.LayoutParams(0, ctrlH, 1f);
-        s2.rightMargin = a.dp(7);
-        ctrlBar.addView(speedBtn, s2);
-
-        // Slot 3: Subtitle Capsule
-        TextView subBtn = a.text("字幕", 11.6f, DETAIL_INK_PRIMARY);
-        subBtn.setTag("mini-companion-subtitle");
-        subBtn.setTypeface(null, Typeface.BOLD);
-        subBtn.setGravity(Gravity.CENTER);
-        subBtn.setSingleLine(true);
-        subBtn.setBackground(detailPosterChipBg(a, false, 999f));
-        MobileMotion.bindTactilePress(subBtn, 0.94f);
-        subBtn.setOnClickListener(
-                v -> {
-                    if (a.inlinePlayer != null && !isInlinePlayerClosed(a.inlinePlayer)) {
-                        a.inlinePlayer.showSubtitleQuickSheet();
-                    }
-                });
-        LinearLayout.LayoutParams s3 = new LinearLayout.LayoutParams(0, ctrlH, 0.80f);
-        s3.rightMargin = a.dp(7);
-        ctrlBar.addView(subBtn, s3);
-
-        // Slot 4: Fullscreen Primary CTA
-        LinearLayout fsBtn = a.row();
-        fsBtn.setTag("mini-companion-fullscreen");
-        fsBtn.setGravity(Gravity.CENTER);
-        fsBtn.setBackground(MobileTheme.accentPillBg(a, 999f));
-        MobileIcons.IconView fsIc =
-                MobileIcons.create(a, MobileIcons.IC_FULLSCREEN, 13f, p.accentOnFill);
-        LinearLayout.LayoutParams fsiLp = new LinearLayout.LayoutParams(a.dp(13), a.dp(13));
-        fsiLp.rightMargin = a.dp(4);
-        fsBtn.addView(fsIc, fsiLp);
-        TextView fsTv = a.text("全屏", 11.8f, p.accentOnFill);
-        fsTv.setTypeface(null, Typeface.BOLD);
-        fsTv.setSingleLine(true);
-        fsBtn.addView(fsTv);
-        MobileMotion.bindTactilePress(fsBtn, 0.94f);
-        fsBtn.setOnClickListener(
-                v -> {
-                    if (a.inlinePlayer != null && !isInlinePlayerClosed(a.inlinePlayer)) {
-                        a.inlinePlayer.expandToFullscreen();
-                    }
-                });
-        ctrlBar.addView(fsBtn, new LinearLayout.LayoutParams(0, ctrlH, 0.95f));
-
+        HorizontalScrollView ctrlScroll = new HorizontalScrollView(a);
+        ctrlScroll.setHorizontalScrollBarEnabled(false);
+        ctrlScroll.setClipToPadding(false);
+        ctrlScroll.addView(ctrlBar);
         LinearLayout.LayoutParams cbLp = new LinearLayout.LayoutParams(-1, -2);
         cbLp.topMargin = a.dp(10);
-        wrap.addView(ctrlBar, cbLp);
+        wrap.addView(ctrlScroll, cbLp);
 
         View sep = new View(a);
         sep.setBackgroundColor(p.hairline);

@@ -27,6 +27,7 @@ import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.SeekBar;
 import android.widget.TextView;
+
 import java.io.File;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -40,8 +41,8 @@ import java.util.Set;
  * Pure Android Mobile & Tablet Settings Center ({@code MobileSettingsScreen}):
  *
  * <ul>
- *   <li>Clean iOS / BieCuiLe Inset Grouped Section architecture via {@link MobileSectionGroup}
- *       with full Day/Night {@link MobileTheme} tokens and pure {@link MobileIcons} vectors.
+ *   <li>Clean iOS / BieCuiLe Inset Grouped Section architecture via {@link MobileSectionGroup} with
+ *       full Day/Night {@link MobileTheme} tokens and pure {@link MobileIcons} vectors.
  *   <li>Non-disruptive live theme/accent switching preserving exact scroll position via {@link
  *       MainActivity#pendingSettingsScrollY}.
  *   <li>Progressive disclosure folding advanced/debug options into collapsible {@code 高级与调试选项}
@@ -226,8 +227,7 @@ final class MobileSettingsScreen {
                         }));
         setNavRowBadgeValue(root, "ms-grp-6", CloudSyncDialog.compactSettingsBadge(a));
         int curDiskMb = a.prefs.getInt(Prefs.MEDIA_CACHE_MB, 256);
-        setNavRowBadgeValue(
-                root, "ms-grp-7", curDiskMb == 0 ? "缓存已关" : ("缓存 " + curDiskMb + "MB"));
+        setNavRowBadgeValue(root, "ms-grp-7", curDiskMb == 0 ? "缓存已关" : ("缓存 " + curDiskMb + "MB"));
         int liveStallSec =
                 LiveQualityPolicy.normalizeStallSwitchSeconds(
                         a.mobilePrefs()
@@ -235,13 +235,8 @@ final class MobileSettingsScreen {
                                         Prefs.LIVE_STALL_SWITCH_SECONDS,
                                         LiveQualityPolicy.DEFAULT_STALL_SWITCH_SECONDS));
         setNavRowBadgeValue(
-                root,
-                "ms-grp-8",
-                "卡顿切源 " + LiveQualityPolicy.formatStallSwitchLabel(liveStallSec));
-        setNavRowBadgeValue(
-                root,
-                "ms-grp-9",
-                AiBetaGate.isUnlocked(a) ? "已解锁" : "实验功能");
+                root, "ms-grp-8", "卡顿切源 " + LiveQualityPolicy.formatStallSwitchLabel(liveStallSec));
+        setNavRowBadgeValue(root, "ms-grp-9", AiBetaGate.isUnlocked(a) ? "已解锁" : "实验功能");
         setNavRowBadgeValue(root, "ms-grp-10", formatUpdateBadge(a));
     }
 
@@ -369,7 +364,7 @@ final class MobileSettingsScreen {
                 renderSubSourcesAndLive(shell, body, sv, activeHighlightKey);
                 break;
             case MobileSettingsIndex.SUB_LIVE:
-                renderSubLiveTv(shell, body, sv);
+                renderSubLiveTv(shell, body, sv, activeHighlightKey);
                 break;
             case MobileSettingsIndex.SUB_APPEARANCE:
                 renderSubAppearanceAndNav(shell, body, sv, activeHighlightKey);
@@ -596,82 +591,8 @@ final class MobileSettingsScreen {
                         shell, () -> reloadPreservingScroll(shell, sv));
         walletEntryCard.setTag("ms-wallet-hub");
         LinearLayout.LayoutParams wsLp = new LinearLayout.LayoutParams(-1, -2);
-        wsLp.bottomMargin = a.dp(12);
+        wsLp.bottomMargin = a.dp(16);
         groupsBox.addView(walletEntryCard, wsLp);
-
-        // Quick Inline Action Bento (1-tap direct theme cycle & 1-tap engine picker, never duplicating
-        // the sub-page navigation rows below!)
-        LinearLayout quickBento = a.row();
-        quickBento.setTag("settings-visual-bento");
-        final int curThemeMode = MobileTheme.themeMode(a);
-        View themeBento =
-                buildVisualTileCard(
-                        a,
-                        p,
-                        "settings-bento-theme",
-                        curThemeMode == MobileTheme.MODE_LIGHT
-                                ? MobileIcons.IC_SUN
-                                : (curThemeMode == MobileTheme.MODE_DARK
-                                        ? MobileIcons.IC_MOON
-                                        : MobileIcons.IC_THEME_AUTO),
-                        p.accent,
-                        "快速切换日夜",
-                        MobileTheme.themeModeLabel(curThemeMode) + " · 点按切换",
-                        curThemeMode != MobileTheme.MODE_SYSTEM,
-                        () -> {
-                            int nextMode =
-                                    curThemeMode == MobileTheme.MODE_SYSTEM
-                                            ? MobileTheme.MODE_DARK
-                                            : (curThemeMode == MobileTheme.MODE_DARK
-                                                    ? MobileTheme.MODE_LIGHT
-                                                    : MobileTheme.MODE_SYSTEM);
-                            a.mobilePrefs().edit().putInt(Prefs.THEME_MODE, nextMode).apply();
-                            applyThemePreservingScroll(a, sv);
-                        });
-        final int curRootEngine = a.prefs.getInt(Prefs.PLAYER_ENGINE, 0);
-        View engineBento =
-                buildVisualTileCard(
-                        a,
-                        p,
-                        "settings-bento-engine",
-                        MobileIcons.IC_ENGINE,
-                        TINT_BLUE,
-                        "快速切换内核",
-                        shortEngineName(curRootEngine) + " · 点按选核",
-                        false,
-                        () -> {
-                            String[] engLabels = {
-                                "Media3（智能推荐）",
-                                "系统原生（轻量省电）",
-                                "IJK（高兼容）",
-                                "MPV（影院高画质）"
-                            };
-                            int[] engVals = {0, 1, 2, 3};
-                            int selIdx = 0;
-                            for (int i = 0; i < engVals.length; i++) {
-                                if (engVals[i] == curRootEngine) selIdx = i;
-                            }
-                            MobileBottomSheet.showPicker(
-                                    a,
-                                    "默认播放内核",
-                                    null,
-                                    engLabels,
-                                    selIdx,
-                                    idx -> {
-                                        a.prefs
-                                                .edit()
-                                                .putInt(Prefs.PLAYER_ENGINE, engVals[idx])
-                                                .apply();
-                                        reloadPreservingScroll(shell, sv);
-                                    });
-                        });
-        LinearLayout.LayoutParams qb1 = new LinearLayout.LayoutParams(0, -2, 1f);
-        qb1.rightMargin = a.dp(10);
-        quickBento.addView(themeBento, qb1);
-        quickBento.addView(engineBento, new LinearLayout.LayoutParams(0, -2, 1f));
-        LinearLayout.LayoutParams qbWrapLp = new LinearLayout.LayoutParams(-1, -2);
-        qbWrapLp.bottomMargin = a.dp(16);
-        groupsBox.addView(quickBento, qbWrapLp);
 
         // Adaptive 1-column (phone) vs 2-column (unfolded foldable / landscape tablet) overview
         LinearLayout leftCol = groupsBox;
@@ -727,14 +648,17 @@ final class MobileSettingsScreen {
                                     a.mobilePrefs()
                                             .getInt(
                                                     Prefs.LIVE_STALL_SWITCH_SECONDS,
-                                                    LiveQualityPolicy.DEFAULT_STALL_SWITCH_SECONDS));
+                                                    LiveQualityPolicy
+                                                            .DEFAULT_STALL_SWITCH_SECONDS));
                     return tagged(
                             MobileSectionGroup.navRow(
                                     a,
                                     MobileIcons.IC_LIVE,
                                     TINT_CORAL,
                                     "电视直播",
-                                    "卡顿切源 " + LiveQualityPolicy.formatStallSwitchLabel(liveStallSec),
+                                    "卡顿切源 "
+                                            + LiveQualityPolicy.formatStallSwitchLabel(
+                                                    liveStallSec),
                                     () -> openSubPage(shell, MobileSettingsIndex.SUB_LIVE, "")),
                             "ms-grp-8");
                 }
@@ -1585,6 +1509,18 @@ final class MobileSettingsScreen {
                 tagged(
                         MobileSectionGroup.navRow(
                                 a,
+                                MobileIcons.IC_SPARKLE,
+                                TINT_AMBER,
+                                "首页大海报推荐",
+                                MobileHeroRecommendConfig.formatSummary(a),
+                                () ->
+                                        MobileHeroRecommendConfig.showConfigSheet(
+                                                a, shell, () -> reloadPreservingScroll(shell, sv))),
+                        "ms-hero-recommend"));
+        homeNavRows.add(
+                tagged(
+                        MobileSectionGroup.navRow(
+                                a,
                                 MobileIcons.IC_LIBRARY,
                                 TINT_VIOLET,
                                 "首页栏目与排序",
@@ -1613,7 +1549,7 @@ final class MobileSettingsScreen {
     }
 
     // =========================================================================
-    // SUB 1: 片源与直播 (Cluster 2 — 内容与观影)
+    // SUB 1: 点播片源与搜索 (Deduplicated single-entrance layout)
     // =========================================================================
     private static void renderSubSourcesAndLive(
             MobileRootShell shell,
@@ -1621,61 +1557,55 @@ final class MobileSettingsScreen {
             final ScrollView sv,
             String activeHighlightKey) {
         final MainActivity a = shell.a;
-        final MobileTheme.Palette p = MobileTheme.of(a);
 
-        // Section ①: 订阅与默认片源 (with 1-tap gateway into standalone 3D Wallet Hub)
         int activeDepots =
                 (a.config != null && a.config.depots != null) ? a.config.depots.length() : 0;
         int removedDepots = a.config != null ? SourcePicker.countRemovedDepots(a, a.config) : 0;
         boolean hasMultiDepots = activeDepots > 1 || (activeDepots > 0 && removedDepots > 0);
         int activeSites = (a.config != null && a.config.sites != null) ? a.config.sites.size() : 0;
         int removedSites = a.config != null ? SourcePicker.countRemovedSites(a, a.config) : 0;
+        String activeSiteName =
+                (shell.activeSite != null && !shell.activeSite.name.trim().isEmpty())
+                        ? trimCompact(shell.activeSite.name.trim(), 10)
+                        : "";
+        String routesCountText =
+                removedSites > 0
+                        ? (activeSites + " 条 · 已删 " + removedSites)
+                        : (activeSites + " 条线路");
         String routesSummary =
                 a.config == null
-                        ? "未导入"
-                        : (removedSites > 0
-                                ? (activeSites + " 条 · 已删 " + removedSites)
-                                : (activeSites + " 条线路"));
+                        ? "未导入 · 点此导入"
+                        : (activeSiteName.isEmpty()
+                                ? routesCountText
+                                : (activeSiteName + " · " + routesCountText));
         String depotsSummary =
-                hasMultiDepots
-                        ? (removedDepots > 0
-                                ? (activeDepots + " 子仓 · 已删 " + removedDepots)
-                                : (activeDepots + " 个子仓"))
-                        : "历史订阅";
-        String lastAuto = a.prefs.getString(Prefs.SUBSCRIPTION_LAST_AUTO_STATUS, "").trim();
-        String epg = a.prefs.getString(Prefs.LIVE_EPG_URL, "").trim();
+                a.config == null
+                        ? "导入 / 历史订阅"
+                        : (hasMultiDepots
+                                ? (removedDepots > 0
+                                        ? (activeDepots + " 子仓 · 已删 " + removedDepots)
+                                        : (activeDepots + " 个子仓"))
+                                : "导入 / 刷新 / 切换");
 
-        // Section ①: 片源与订阅（单入口集中管理，不再重复设置首页的 3D 卡包卡片）
-        List<View> cfgRows = new ArrayList<>();
-        cfgRows.add(
-                tagged(
-                        MobileSectionGroup.navRow(
-                                a,
-                                MobileIcons.IC_LINK,
-                                TINT_TEAL,
-                                "导入订阅或片源",
-                                a.configOrigin.isEmpty() ? "网址 / 扫码 / 文件" : "已导入 · 更换",
-                                () -> UiWidgets.showMobileImportDialog(a)),
-                        "ms-url-import"));
+        // Section ①: 片源与订阅（合并重复的导入、换源与刷新入口，一处完成选源/线路整理与多仓订阅管理）
+        List<View> cfgRows = new ArrayList<>(3);
         cfgRows.add(
                 tagged(
                         MobileSectionGroup.navRow(
                                 a,
                                 MobileIcons.IC_SWITCH_SOURCE,
                                 TINT_GREEN,
-                                "默认首页片源",
-                                shell.activeSite == null ? "未选择" : shell.activeSite.name,
-                                shell::showQuickSourceAndModeSheet),
-                        "ms-switch-site"));
-        cfgRows.add(
-                tagged(
-                        MobileSectionGroup.navRow(
-                                a,
-                                MobileIcons.IC_SLIDERS,
-                                TINT_VIOLET,
                                 "片源与线路管理",
                                 routesSummary,
-                                () -> SourcePicker.showMobileFullSourceSheet(a, "全部")),
+                                () -> {
+                                    if (a.config == null
+                                            || a.config.sites == null
+                                            || a.config.sites.isEmpty()) {
+                                        UiWidgets.showMobileImportDialog(a);
+                                    } else {
+                                        SourcePicker.showMobileFullSourceSheet(a, "全部");
+                                    }
+                                }),
                         "ms-manage-sources"));
         cfgRows.add(
                 tagged(
@@ -1683,22 +1613,12 @@ final class MobileSettingsScreen {
                                 a,
                                 MobileIcons.IC_FOLDER,
                                 TINT_AMBER,
-                                "订阅源与多仓管理",
+                                "多仓与订阅管理",
                                 depotsSummary,
                                 () ->
                                         SourcePicker.showMobileDepotCardsSheet(
                                                 a, hasMultiDepots ? 0 : 1)),
                         "ms-saved-configs"));
-        cfgRows.add(
-                tagged(
-                        MobileSectionGroup.navRow(
-                                a,
-                                MobileIcons.IC_ENGINE,
-                                TINT_GREEN,
-                                "模块管理",
-                                MobileModuleManagerSheet.statusSummary(a),
-                                () -> MobileModuleManagerSheet.show(a, a::refresh)),
-                        "ms-module-manager"));
         cfgRows.add(
                 coreToggleRow(
                         a,
@@ -1709,24 +1629,10 @@ final class MobileSettingsScreen {
                         Prefs.SUBSCRIPTION_AUTO_UPDATE,
                         true,
                         null));
-        cfgRows.add(
-                tagged(
-                        MobileSectionGroup.actionRow(
-                                a,
-                                MobileIcons.IC_REFRESH,
-                                TINT_BLUE,
-                                "立即刷新订阅源",
-                                lastAuto.isEmpty() ? "立即拉取" : trimCompact(lastAuto, 12),
-                                p.accent,
-                                () -> {
-                                    a.toast("正在后台刷新订阅源…");
-                                    SourceController.runDailyAutoUpdateIfNeeded(a, true);
-                                }),
-                        "ms-sub-refresh-now"));
         addSection(a, body, "片源与订阅", null, cfgRows);
 
-        // Section ②: 聚合搜索与盘搜
-        List<View> searchRows = new ArrayList<>();
+        // Section ②: 搜索与盘搜
+        List<View> searchRows = new ArrayList<>(4);
         if (!a.privateMode) {
             int panConfiguredCount = PanSearchHub.totalConfiguredCount(a);
             searchRows.add(
@@ -1735,10 +1641,10 @@ final class MobileSettingsScreen {
                                     a,
                                     MobileIcons.IC_NETDISK,
                                     TINT_BLUE,
-                                    "盘搜与 PanSou 接口配置",
+                                    "盘搜与 PanSou 接口",
                                     panConfiguredCount > 0
-                                            ? ("自配 " + panConfiguredCount + " 个 + 订阅自动提取")
-                                            : "自配 PanSou / 自定义接口 / 订阅提取",
+                                            ? ("自配 " + panConfiguredCount + " 个")
+                                            : "订阅自动提取",
                                     () ->
                                             PanSearchHub.showConfigDialog(
                                                     a, () -> reloadPreservingScroll(shell, sv))),
@@ -1758,32 +1664,32 @@ final class MobileSettingsScreen {
                                                 a, () -> reloadPreservingScroll(shell, sv))),
                         "ms-search-groups"));
         searchRows.add(
-                mobileToggleRow(
-                        a,
-                        "ms-search-sidebar",
-                        MobileIcons.IC_SEARCH,
-                        TINT_TEAL,
-                        "搜索页左侧片源筛选栏",
-                        Prefs.SEARCH_PLATFORM_SIDEBAR,
-                        true,
-                        null));
-        searchRows.add(
                 coreIntRow(
                         shell,
                         sv,
                         "ms-search-threads",
                         MobileIcons.IC_SPEED,
                         TINT_CORAL,
-                        "聚合搜索并发片源数",
+                        "聚合搜索并发数",
                         Prefs.SEARCH_THREADS,
                         new String[] {"4 个片源 · 省电", "6 个片源 · 均衡", "10 个片源 · 极速（推荐）", "14 个片源 · 满速"},
                         new String[] {"4 个", "6 个", "10 个", "14 个"},
                         new int[] {4, 6, 10, 14},
                         10,
                         false));
-        addSection(a, body, "聚合搜索与盘搜", null, searchRows);
+        searchRows.add(
+                mobileToggleRow(
+                        a,
+                        "ms-search-sidebar",
+                        MobileIcons.IC_SEARCH,
+                        TINT_TEAL,
+                        "搜索页左侧筛选栏",
+                        Prefs.SEARCH_PLATFORM_SIDEBAR,
+                        true,
+                        null));
+        addSection(a, body, "搜索与盘搜", null, searchRows);
 
-        // Collapsible Section ③: 高级与扩展内核 (progressive disclosure)
+        // Collapsible Section ③: 扩展运行环境 (模块管理与脚本运行时开关统一收纳)
         boolean cspOn = a.prefs.getBoolean(Prefs.EXPERIMENTAL_CSP, true);
         boolean jsOn = a.prefs.getBoolean(Prefs.WEBVIEW_JS_FALLBACK, true);
         boolean pyOn = a.prefs.getBoolean(Prefs.NATIVE_PYTHON_ENABLED, true);
@@ -1794,12 +1700,23 @@ final class MobileSettingsScreen {
                         EXPANDED_ADVANCED.contains(MobileSettingsIndex.SUB_SOURCES),
                         nonDefault,
                         activeHighlightKey,
+                        "ms-module-manager",
                         "ms-ext-csp",
                         "ms-ext-js",
                         "ms-ext-py",
                         "ms-https-only");
 
-        List<View> advRows = new ArrayList<>();
+        List<View> advRows = new ArrayList<>(5);
+        advRows.add(
+                tagged(
+                        MobileSectionGroup.navRow(
+                                a,
+                                MobileIcons.IC_ENGINE,
+                                TINT_GREEN,
+                                "模块管理",
+                                MobileModuleManagerSheet.statusSummary(a),
+                                () -> MobileModuleManagerSheet.show(a, a::refresh)),
+                        "ms-module-manager"));
         advRows.add(
                 coreToggleRow(
                         a,
@@ -1808,16 +1725,6 @@ final class MobileSettingsScreen {
                         TINT_AMBER,
                         "第三方 JAR 扩展源",
                         Prefs.EXPERIMENTAL_CSP,
-                        true,
-                        a::closeEngines));
-        advRows.add(
-                coreToggleRow(
-                        a,
-                        "ms-ext-js",
-                        MobileIcons.IC_LINK,
-                        TINT_BLUE,
-                        "WebView JS 兼容兜底",
-                        Prefs.WEBVIEW_JS_FALLBACK,
                         true,
                         a::closeEngines));
         advRows.add(
@@ -1833,6 +1740,16 @@ final class MobileSettingsScreen {
         advRows.add(
                 coreToggleRow(
                         a,
+                        "ms-ext-js",
+                        MobileIcons.IC_LINK,
+                        TINT_BLUE,
+                        "WebView JS 兼容兜底",
+                        Prefs.WEBVIEW_JS_FALLBACK,
+                        true,
+                        a::closeEngines));
+        advRows.add(
+                coreToggleRow(
+                        a,
                         "ms-https-only",
                         MobileIcons.IC_PRIVACY,
                         TINT_ROSE,
@@ -1841,14 +1758,26 @@ final class MobileSettingsScreen {
                         false,
                         a::closeEngines));
         addCollapsibleAdvancedSection(
-                a, body, MobileSettingsIndex.SUB_SOURCES, expandAdv, nonDefault, null, advRows);
+                a,
+                body,
+                MobileSettingsIndex.SUB_SOURCES,
+                MobileIcons.IC_ENGINE,
+                TINT_SLATE,
+                "扩展运行环境",
+                expandAdv,
+                nonDefault,
+                null,
+                advRows);
     }
 
     // =========================================================================
     // SUB 8: 电视直播 (Dedicated Single-Purpose Live TV Settings Page)
     // =========================================================================
     private static void renderSubLiveTv(
-            final MobileRootShell shell, LinearLayout body, final ScrollView sv) {
+            final MobileRootShell shell,
+            LinearLayout body,
+            final ScrollView sv,
+            String activeHighlightKey) {
         final MainActivity a = shell.a;
         String epg = a.prefs.getString(Prefs.LIVE_EPG_URL, "").trim();
         String udpxy = a.prefs.getString(Prefs.LIVE_UDPXY_URL, "").trim();
@@ -1859,6 +1788,15 @@ final class MobileSettingsScreen {
                                         Prefs.LIVE_STALL_SWITCH_SECONDS,
                                         LiveQualityPolicy.DEFAULT_STALL_SWITCH_SECONDS));
 
+        List<LiveCatalog.Source> allLiveSources = LiveController.allSourcesFor(a);
+        int enabledLiveCount = 0;
+        for (LiveCatalog.Source ls : allLiveSources) {
+            if (ls != null && ls.enabled) enabledLiveCount++;
+        }
+        String liveManageSummary =
+                allLiveSources.isEmpty()
+                        ? "M3U / TXT / JSON"
+                        : ("已启用 " + enabledLiveCount + " / 共 " + allLiveSources.size() + " 个");
         List<View> liveRows = new ArrayList<>();
         liveRows.add(
                 tagged(
@@ -1867,8 +1805,10 @@ final class MobileSettingsScreen {
                                 MobileIcons.IC_LIVE,
                                 TINT_CORAL,
                                 "电视直播源管理",
-                                "M3U / TXT / JSON",
-                                () -> SourceController.showLiveImportDialog(a)),
+                                liveManageSummary,
+                                () ->
+                                        SourceController.showLiveImportDialog(
+                                                a, () -> reloadPreservingScroll(shell, sv))),
                         "ms-live-import"));
         liveRows.add(
                 tagged(
@@ -1914,7 +1854,14 @@ final class MobileSettingsScreen {
                         "ms-live-stall-timeout"));
         addSection(a, body, "频道源与播放策略", null, liveRows);
 
-        List<View> netRows = new ArrayList<>();
+        boolean hasUdpxy = !udpxy.isEmpty();
+        boolean expandLiveAdv =
+                shouldAutoExpandAdvanced(
+                        EXPANDED_ADVANCED.contains(MobileSettingsIndex.SUB_LIVE),
+                        hasUdpxy,
+                        activeHighlightKey,
+                        "ms-live-udpxy");
+        List<View> netRows = new ArrayList<>(1);
         netRows.add(
                 tagged(
                         MobileSectionGroup.navRow(
@@ -1922,10 +1869,20 @@ final class MobileSettingsScreen {
                                 MobileIcons.IC_TV_LINK,
                                 TINT_TEAL,
                                 "组播转单播 (udpxy)",
-                                udpxy.isEmpty() ? "未配置" : "已配置",
+                                hasUdpxy ? "已配置" : "未配置",
                                 () -> SourceController.showUdpxyDialog(a)),
                         "ms-live-udpxy"));
-        addSection(a, body, "组播与网络代理", null, netRows);
+        addCollapsibleAdvancedSection(
+                a,
+                body,
+                MobileSettingsIndex.SUB_LIVE,
+                MobileIcons.IC_TV_LINK,
+                TINT_SLATE,
+                "高级网络代理",
+                expandLiveAdv,
+                hasUdpxy,
+                null,
+                netRows);
     }
 
     // =========================================================================
@@ -1971,7 +1928,39 @@ final class MobileSettingsScreen {
         addVisualTileGrid(a, engineWrap, "默认播放引擎", null, engineCards);
         body.addView(engineWrap, new LinearLayout.LayoutParams(-1, -2));
 
-        List<View> coreRows = new ArrayList<>();
+        float curSpeed = a.prefs.getFloat(Prefs.PLAY_SPEED, 1.0f);
+        boolean nonDefaultAv =
+                Math.abs(curSpeed - 1.0f) >= 0.05f
+                        || a.prefs.getInt(Prefs.ASPECT, 0) != 0
+                        || !a.prefs.getBoolean(Prefs.HDR_TONE_MAPPING, true)
+                        || a.prefs.getBoolean(Prefs.ANIME4K_ENABLED, false)
+                        || a.mobilePrefs().getInt(Prefs.MOTION_INTERPOLATION_MODE, 0) != 0
+                        || a.prefs.getBoolean(Prefs.LETTERBOX_BLUR, false)
+                        || a.prefs.getInt(Prefs.LOUDNESS_BOOST, 0) != 0
+                        || a.prefs.getInt(Prefs.PICTURE_EFFECT, 0) != 0
+                        || a.prefs.getInt(Prefs.AUDIO_EFFECT, 0) != 0
+                        || a.prefs.getInt(Prefs.BUFFER_SECONDS, 30) != 30;
+        int sIntro = Prefs.clampSkipSeconds(a.prefs.getInt(Prefs.SKIP_INTRO, 0));
+        int sOutro = Prefs.clampSkipSeconds(a.prefs.getInt(Prefs.SKIP_OUTRO, 0));
+        boolean reconciledSlimOn =
+                com.pilipala.marcomovie.hud.PlayerHudPrefs.isUnifiedSlimProgressEnabled(
+                        a, a.mobilePrefs());
+        boolean nonDefaultExtra =
+                a.mobilePrefs().getInt(Prefs.EPISODE_CLEAN_MODE, 0) != 0
+                        || a.prefs.getInt(Prefs.REPEAT_MODE, 0) != 0
+                        || sIntro != 0
+                        || sOutro != 0
+                        || a.mobilePrefs().getBoolean(Prefs.BACKGROUND_PLAY, false)
+                        || a.mobilePrefs().getBoolean(Prefs.SWIPE_SWAP_LR, false)
+                        || a.mobilePrefs().getBoolean(Prefs.REMEMBER_SOURCE_BRIGHTNESS, false)
+                        || a.mobilePrefs().getInt(Prefs.VERTICAL_SWIPE_EPISODE, 1) != 1
+                        || !reconciledSlimOn
+                        || !a.mobilePrefs().getBoolean(Prefs.FOLDABLE_TABLETOP_SPLIT_HUD, true);
+        int interpMode =
+                Prefs.clampMotionInterpolationMode(
+                        a.mobilePrefs().getInt(Prefs.MOTION_INTERPOLATION_MODE, 0));
+
+        List<View> coreRows = new ArrayList<>(5);
         coreRows.add(
                 mobileToggleRow(
                         a,
@@ -1996,9 +1985,136 @@ final class MobileSettingsScreen {
                         new int[] {0, 1, 2},
                         0,
                         false));
-        addSection(a, body, "解码策略", null, coreRows);
+        coreRows.add(
+                tagged(
+                        MobileSectionGroup.navRow(
+                                a,
+                                MobileIcons.IC_SPEED,
+                                TINT_GREEN,
+                                "60 帧视频插帧",
+                                Prefs.motionInterpolationShortLabel(interpMode),
+                                () ->
+                                        MobileBottomSheet.showPicker(
+                                                a,
+                                                "视频插帧 (60帧流畅)",
+                                                null,
+                                                new String[] {"关闭（原生帧率）", "标准 60 帧（推荐）", "丝滑 60 帧"},
+                                                interpMode,
+                                                idx -> {
+                                                    a.mobilePrefs()
+                                                            .edit()
+                                                            .putInt(
+                                                                    Prefs.MOTION_INTERPOLATION_MODE,
+                                                                    idx)
+                                                            .apply();
+                                                    reloadPreservingScroll(shell, sv);
+                                                })),
+                        "ms-motion-interp"));
+        coreRows.add(
+                tagged(
+                        MobileSectionGroup.navRow(
+                                a,
+                                MobileIcons.IC_SPARKLE,
+                                TINT_AMBER,
+                                "音画增强与缓冲",
+                                nonDefaultAv ? "已自定义" : (formatSpeed(curSpeed) + " · 默认"),
+                                () -> showPlaybackAvSheet(shell, sv, null)),
+                        "ms-av-drawer"));
+        coreRows.add(
+                coreToggleRow(
+                        a,
+                        "ms-hls-ad",
+                        MobileIcons.IC_FILTER,
+                        TINT_CORAL,
+                        "自动跳过贴片广告",
+                        Prefs.HLS_AD_STRIP,
+                        false,
+                        () ->
+                                MediaDiskCache.hlsAdStripEnabled =
+                                        a.prefs.getBoolean(Prefs.HLS_AD_STRIP, false)));
+        addSection(a, body, "解码与画质增强", null, coreRows);
 
-        // Section ②: 交互式全屏手势图解 + 状态栏抽屉
+        // Section ②: 起播与连播规则
+        List<View> startRows = new ArrayList<>(6);
+        startRows.add(
+                mobileIntRow(
+                        shell,
+                        sv,
+                        "ms-detail-tap",
+                        MobileIcons.IC_PLAY,
+                        TINT_BLUE,
+                        "点选剧集起播方式",
+                        Prefs.DETAIL_TAP_MODE,
+                        new String[] {"顶部内嵌小窗（推荐）", "直接横屏全屏", "仅选中剧集"},
+                        new String[] {"内嵌小窗", "直接全屏", "仅选中"},
+                        new int[] {0, 1, 2},
+                        0,
+                        false));
+        startRows.add(
+                coreToggleRow(
+                        a,
+                        "ms-auto-next",
+                        MobileIcons.IC_NEXT_EP,
+                        TINT_GREEN,
+                        "播完自动连播",
+                        Prefs.AUTO_NEXT,
+                        true,
+                        () -> {
+                            if (a.prefs.getBoolean(Prefs.AUTO_NEXT, true)
+                                    && a.prefs.getInt(Prefs.REPEAT_MODE, 0) == 1) {
+                                a.prefs.edit().putInt(Prefs.REPEAT_MODE, 0).apply();
+                                if (a.player != null) {
+                                    try {
+                                        a.player.setRepeatOne(false);
+                                    } catch (Throwable ignored) {
+                                    }
+                                }
+                                a.toast("已开启自动连播，已自动关闭单集循环");
+                            }
+                        }));
+        startRows.add(
+                mobileToggleRow(
+                        a,
+                        "ms-skip-intro",
+                        MobileIcons.IC_SKIP,
+                        TINT_BLUE,
+                        "自动跳过片头",
+                        Prefs.THEINTRODB_AUTO_SKIP,
+                        true,
+                        null));
+        startRows.add(
+                mobileToggleRow(
+                        a,
+                        "ms-history-cross-source",
+                        MobileIcons.IC_HISTORY,
+                        TINT_TEAL,
+                        "跨源进度自动合并",
+                        Prefs.HISTORY_CROSS_SOURCE_MERGE,
+                        true,
+                        () -> WatchHistory.bumpRevision()));
+        startRows.add(
+                mobileToggleRow(
+                        a,
+                        "ms-pip-bg",
+                        MobileIcons.IC_PIP,
+                        TINT_GREEN,
+                        "返回桌面自动画中画",
+                        Prefs.AUTO_PIP,
+                        true,
+                        () -> a.syncAutoPip()));
+        startRows.add(
+                tagged(
+                        MobileSectionGroup.navRow(
+                                a,
+                                MobileIcons.IC_GESTURE,
+                                TINT_VIOLET,
+                                "集名、后台与折叠屏",
+                                nonDefaultExtra ? "已自定义" : "更多偏好",
+                                () -> showPlaybackExtraSheet(shell, sv, null)),
+                        "ms-extra-drawer"));
+        addSection(a, body, "起播与连播", "开启跨源合并后，同部影片在不同站点的进度会自动打通续播。", startRows);
+
+        // Section ③: 交互式全屏手势图解 + HUD 界面控制
         LinearLayout gestureDiagramCard = a.vertical();
         gestureDiagramCard.setTag("ms-zone-gestures");
         gestureDiagramCard.setPadding(a.dp(12), a.dp(12), a.dp(12), a.dp(10));
@@ -2065,7 +2181,7 @@ final class MobileSettingsScreen {
                                         Prefs.PLAYER_ARTISTIC_WATERMARK_SCALE,
                                         MobilePlayerOverlay.WATERMARK_SCALE_DEFAULT));
 
-        List<View> hudGestureRows = new ArrayList<>();
+        List<View> hudGestureRows = new ArrayList<>(5);
         hudGestureRows.add(
                 tagged(
                         MobileSectionGroup.navRow(
@@ -2149,176 +2265,7 @@ final class MobileSettingsScreen {
                                                         MobilePlayerHudButtons.TOGGLE_ALL)),
                                 () -> showPlayerButtonOrderDialog(shell, sv)),
                         "ms-btn-order"));
-        hudGestureRows.add(
-                mobileToggleRow(
-                        a,
-                        "ms-pip-bg",
-                        MobileIcons.IC_PIP,
-                        TINT_GREEN,
-                        "返回桌面自动画中画",
-                        Prefs.AUTO_PIP,
-                        true,
-                        () -> a.syncAutoPip()));
-        addSection(a, body, "手势与 HUD 面板", null, hudGestureRows);
-
-        // Section ③: 起播与连播规则
-        List<View> startRows = new ArrayList<>();
-        startRows.add(
-                mobileIntRow(
-                        shell,
-                        sv,
-                        "ms-detail-tap",
-                        MobileIcons.IC_PLAY,
-                        TINT_BLUE,
-                        "点选剧集起播方式",
-                        Prefs.DETAIL_TAP_MODE,
-                        new String[] {"顶部内嵌小窗（推荐）", "直接横屏全屏", "仅选中剧集"},
-                        new String[] {"内嵌小窗", "直接全屏", "仅选中"},
-                        new int[] {0, 1, 2},
-                        0,
-                        false));
-        startRows.add(
-                coreToggleRow(
-                        a,
-                        "ms-auto-next",
-                        MobileIcons.IC_NEXT_EP,
-                        TINT_GREEN,
-                        "播完自动连播",
-                        Prefs.AUTO_NEXT,
-                        true,
-                        () -> {
-                            if (a.prefs.getBoolean(Prefs.AUTO_NEXT, true)
-                                    && a.prefs.getInt(Prefs.REPEAT_MODE, 0) == 1) {
-                                a.prefs.edit().putInt(Prefs.REPEAT_MODE, 0).apply();
-                                if (a.player != null) {
-                                    try {
-                                        a.player.setRepeatOne(false);
-                                    } catch (Throwable ignored) {
-                                    }
-                                }
-                                a.toast("已开启自动连播，已自动关闭单集循环");
-                            }
-                        }));
-        startRows.add(
-                mobileToggleRow(
-                        a,
-                        "ms-skip-intro",
-                        MobileIcons.IC_SKIP,
-                        TINT_BLUE,
-                        "自动跳过片头",
-                        Prefs.THEINTRODB_AUTO_SKIP,
-                        true,
-                        null));
-        startRows.add(
-                mobileToggleRow(
-                        a,
-                        "ms-history-cross-source",
-                        MobileIcons.IC_HISTORY,
-                        TINT_TEAL,
-                        "跨源进度自动合并",
-                        Prefs.HISTORY_CROSS_SOURCE_MERGE,
-                        true,
-                        () -> WatchHistory.bumpRevision()));
-        addSection(a, body, "起播与连播", "开启跨源合并后，同部影片在不同站点的进度会自动打通续播。", startRows);
-
-        // Section ④: 进阶画质与调校抽屉 (Visual 2x2 Bento + Drawers)
-        float curSpeed = a.prefs.getFloat(Prefs.PLAY_SPEED, 1.0f);
-        boolean nonDefaultAv =
-                Math.abs(curSpeed - 1.0f) >= 0.05f
-                        || a.prefs.getInt(Prefs.ASPECT, 0) != 0
-                        || !a.prefs.getBoolean(Prefs.HDR_TONE_MAPPING, true)
-                        || a.prefs.getBoolean(Prefs.ANIME4K_ENABLED, false)
-                        || a.mobilePrefs().getInt(Prefs.MOTION_INTERPOLATION_MODE, 0) != 0
-                        || a.prefs.getBoolean(Prefs.LETTERBOX_BLUR, false)
-                        || a.prefs.getInt(Prefs.LOUDNESS_BOOST, 0) != 0
-                        || a.prefs.getInt(Prefs.PICTURE_EFFECT, 0) != 0
-                        || a.prefs.getInt(Prefs.AUDIO_EFFECT, 0) != 0
-                        || a.prefs.getInt(Prefs.BUFFER_SECONDS, 30) != 30;
-        int sIntro = Prefs.clampSkipSeconds(a.prefs.getInt(Prefs.SKIP_INTRO, 0));
-        int sOutro = Prefs.clampSkipSeconds(a.prefs.getInt(Prefs.SKIP_OUTRO, 0));
-        boolean reconciledSlimOn =
-                com.pilipala.marcomovie.hud.PlayerHudPrefs.isUnifiedSlimProgressEnabled(
-                        a, a.mobilePrefs());
-        boolean nonDefaultExtra =
-                a.mobilePrefs().getInt(Prefs.EPISODE_CLEAN_MODE, 0) != 0
-                        || a.prefs.getInt(Prefs.REPEAT_MODE, 0) != 0
-                        || sIntro != 0
-                        || sOutro != 0
-                        || a.mobilePrefs().getBoolean(Prefs.BACKGROUND_PLAY, false)
-                        || a.mobilePrefs().getBoolean(Prefs.SWIPE_SWAP_LR, false)
-                        || a.mobilePrefs().getBoolean(Prefs.REMEMBER_SOURCE_BRIGHTNESS, false)
-                        || a.mobilePrefs().getInt(Prefs.VERTICAL_SWIPE_EPISODE, 1) != 1
-                        || !reconciledSlimOn
-                        || !a.mobilePrefs().getBoolean(Prefs.FOLDABLE_TABLETOP_SPLIT_HUD, true);
-
-        int interpMode =
-                Prefs.clampMotionInterpolationMode(
-                        a.mobilePrefs().getInt(Prefs.MOTION_INTERPOLATION_MODE, 0));
-        boolean adStripOn = a.prefs.getBoolean(Prefs.HLS_AD_STRIP, false);
-        List<View> tuneTiles = new ArrayList<>(4);
-        tuneTiles.add(
-                buildVisualTileCard(
-                        a,
-                        p,
-                        "ms-motion-interp",
-                        MobileIcons.IC_SPEED,
-                        TINT_GREEN,
-                        "60 帧视频插帧",
-                        Prefs.motionInterpolationShortLabel(interpMode),
-                        interpMode > 0,
-                        () ->
-                                MobileBottomSheet.showPicker(
-                                        a,
-                                        "视频插帧 (60帧流畅)",
-                                        null,
-                                        new String[] {"关闭（原生帧率）", "标准 60 帧（推荐）", "丝滑 60 帧"},
-                                        interpMode,
-                                        idx -> {
-                                            a.mobilePrefs()
-                                                    .edit()
-                                                    .putInt(Prefs.MOTION_INTERPOLATION_MODE, idx)
-                                                    .apply();
-                                            reloadPreservingScroll(shell, sv);
-                                        })));
-        tuneTiles.add(
-                buildVisualTileCard(
-                        a,
-                        p,
-                        "ms-av-drawer",
-                        MobileIcons.IC_SPARKLE,
-                        TINT_AMBER,
-                        "音画增强与缓冲",
-                        nonDefaultAv ? "已自定义" : formatSpeed(curSpeed) + " · 默认",
-                        nonDefaultAv,
-                        () -> showPlaybackAvSheet(shell, sv, null)));
-        tuneTiles.add(
-                buildVisualTileCard(
-                        a,
-                        p,
-                        "ms-extra-drawer",
-                        MobileIcons.IC_GESTURE,
-                        TINT_VIOLET,
-                        "集名、后台与折叠屏",
-                        nonDefaultExtra ? "已自定义" : "抽屉展开",
-                        nonDefaultExtra,
-                        () -> showPlaybackExtraSheet(shell, sv, null)));
-        tuneTiles.add(
-                buildVisualTileCard(
-                        a,
-                        p,
-                        "ms-hls-ad",
-                        MobileIcons.IC_FILTER,
-                        TINT_CORAL,
-                        "自动跳过贴片广告",
-                        adStripOn ? "已开启" : "已关闭",
-                        adStripOn,
-                        () -> {
-                            boolean next = !adStripOn;
-                            a.prefs.edit().putBoolean(Prefs.HLS_AD_STRIP, next).apply();
-                            MediaDiskCache.hlsAdStripEnabled = next;
-                            reloadPreservingScroll(shell, sv);
-                        }));
-        addVisualTileGrid(a, body, "画质增强与调校抽屉", null, tuneTiles);
+        addSection(a, body, "手势与播放界面", null, hudGestureRows);
 
         // Collapsible Section ⑤: 高级内核调试 (progressive disclosure)
         boolean tunneled = a.prefs.getBoolean(Prefs.TUNNELED_PLAYBACK, false);
@@ -2894,81 +2841,22 @@ final class MobileSettingsScreen {
         stLp.bottomMargin = a.dp(14);
         body.addView(stagePreview, stLp);
 
-        // 2x2 Visual Control Tiles
-        List<OnlineSubtitleDanmakuService.DanmakuSource> dmList =
-                OnlineSubtitleDanmakuService.loadDanmakuSources(a);
-        List<View> tiles = new ArrayList<>(4);
-        tiles.add(
-                buildVisualTileCard(
-                        a,
-                        p,
-                        "ms-sub-adjust",
-                        MobileIcons.IC_SUBTITLE,
-                        TINT_VIOLET,
-                        "字幕样式调校",
-                        "字号 " + subSize + " · 距底 " + subBot + "dp",
-                        false,
-                        () ->
-                                PlaybackControls.showSubtitleAdjuster(
-                                        a, null, () -> reloadPreservingScroll(shell, sv))));
-        tiles.add(
-                buildVisualTileCard(
-                        a,
-                        p,
-                        "ms-danmu-panel",
-                        MobileIcons.IC_SLIDERS,
-                        TINT_BLUE,
-                        "弹幕样式与屏蔽",
-                        DanmuSettingsPanel.formatCompactStatus(
-                                DanmuSettingsPanel.loadConfig(a, false)),
-                        false,
-                        () -> {
-                            Dialog dlg = DanmuSettingsPanel.showDialog(a, false, null);
-                            dlg.setOnDismissListener(
-                                    d -> {
-                                        if (!a.isFinishing()
-                                                && (Build.VERSION.SDK_INT < 17
-                                                        || !a.isDestroyed())) {
-                                            reloadPreservingScroll(shell, sv);
-                                        }
-                                    });
-                        }));
-        tiles.add(
-                buildVisualTileCard(
-                        a,
-                        p,
-                        "ms-danmaku-def",
-                        MobileIcons.IC_DANMAKU,
-                        TINT_GREEN,
-                        "默认开启弹幕",
-                        danmakuOn ? "开播自动加载" : "默认关闭",
-                        danmakuOn,
-                        () -> {
-                            boolean next = !danmakuOn;
-                            a.prefs.edit().putBoolean(Prefs.DANMAKU_DEFAULT, next).apply();
-                            DanmuSettingsPanel.DanmuConfig cur =
-                                    DanmuSettingsPanel.loadConfig(a, false);
-                            DanmuSettingsPanel.DanmuConfig.Builder b = cur.toBuilder();
-                            b.enabled = next;
-                            DanmuSettingsPanel.saveConfig(a, b.build());
-                            reloadPreservingScroll(shell, sv);
-                        }));
-        tiles.add(
-                buildVisualTileCard(
-                        a,
-                        p,
-                        "ms-danmaku-src",
-                        MobileIcons.IC_REFRESH,
-                        TINT_CORAL,
-                        "弹幕源与测速",
-                        dmList.size() + " 个接口",
-                        false,
-                        () -> showDanmakuSourcesDialog(shell, sv)));
-        addVisualTileGrid(a, body, "实时效果与模块", null, tiles);
-
-        List<View> subExtraRows = new ArrayList<>();
+        // Section ①: 字幕样式与在线字幕
+        List<View> subRows = new ArrayList<>(3);
+        subRows.add(
+                tagged(
+                        MobileSectionGroup.navRow(
+                                a,
+                                MobileIcons.IC_SUBTITLE,
+                                TINT_VIOLET,
+                                "字幕样式与预览调校",
+                                "字号 " + subSize + " · 距底 " + subBot + "dp",
+                                () ->
+                                        PlaybackControls.showSubtitleAdjuster(
+                                                a, null, () -> reloadPreservingScroll(shell, sv))),
+                        "ms-sub-adjust"));
         if (aiUnlocked) {
-            subExtraRows.add(
+            subRows.add(
                     mobileToggleRow(
                             a,
                             "ms-sub-bilingual",
@@ -2979,7 +2867,7 @@ final class MobileSettingsScreen {
                             true,
                             () -> reloadPreservingScroll(shell, sv)));
         }
-        subExtraRows.add(
+        subRows.add(
                 tagged(
                         MobileSectionGroup.navRow(
                                 a,
@@ -2989,7 +2877,62 @@ final class MobileSettingsScreen {
                                 hasSubKeys ? "已配置" : "未配置",
                                 () -> showOnlineSubtitleCredentialDialog(shell, sv)),
                         "ms-online-sub"));
-        addSection(a, body, "在线与扩展字幕", null, subExtraRows);
+        addSection(a, body, "字幕", null, subRows);
+
+        // Section ②: 弹幕控制与弹幕源
+        List<OnlineSubtitleDanmakuService.DanmakuSource> dmList =
+                OnlineSubtitleDanmakuService.loadDanmakuSources(a);
+        List<View> danmuRows = new ArrayList<>(3);
+        danmuRows.add(
+                coreToggleRow(
+                        a,
+                        "ms-danmaku-def",
+                        MobileIcons.IC_DANMAKU,
+                        TINT_GREEN,
+                        "播放时默认开启弹幕",
+                        Prefs.DANMAKU_DEFAULT,
+                        true,
+                        () -> {
+                            boolean next = a.prefs.getBoolean(Prefs.DANMAKU_DEFAULT, true);
+                            DanmuSettingsPanel.DanmuConfig cur =
+                                    DanmuSettingsPanel.loadConfig(a, false);
+                            DanmuSettingsPanel.DanmuConfig.Builder b = cur.toBuilder();
+                            b.enabled = next;
+                            DanmuSettingsPanel.saveConfig(a, b.build());
+                            reloadPreservingScroll(shell, sv);
+                        }));
+        danmuRows.add(
+                tagged(
+                        MobileSectionGroup.navRow(
+                                a,
+                                MobileIcons.IC_SLIDERS,
+                                TINT_BLUE,
+                                "弹幕样式与屏蔽设置",
+                                DanmuSettingsPanel.formatCompactStatus(
+                                        DanmuSettingsPanel.loadConfig(a, false)),
+                                () -> {
+                                    Dialog dlg = DanmuSettingsPanel.showDialog(a, false, null);
+                                    dlg.setOnDismissListener(
+                                            d -> {
+                                                if (!a.isFinishing()
+                                                        && (Build.VERSION.SDK_INT < 17
+                                                                || !a.isDestroyed())) {
+                                                    reloadPreservingScroll(shell, sv);
+                                                }
+                                            });
+                                }),
+                        "ms-danmu-panel"));
+        danmuRows.add(
+                tagged(
+                        MobileSectionGroup.navRow(
+                                a,
+                                MobileIcons.IC_REFRESH,
+                                TINT_CORAL,
+                                "弹幕源管理与测速",
+                                dmList.size() + " 个接口",
+                                () -> showDanmakuSourcesDialog(shell, sv)),
+                        "ms-danmaku-src"));
+        addSection(a, body, "弹幕", null, danmuRows);
     }
 
     // =========================================================================
@@ -3000,52 +2943,46 @@ final class MobileSettingsScreen {
         final MainActivity a = shell.a;
         final MobileTheme.Palette p = MobileTheme.of(a);
 
-        // Section ①: 配置中心与私有媒体库 (Subscription Config Center + AList + Emby)
+        // Section ①: 配置中心、私有媒体库与网盘转存策略（统一收纳，消除不对称残缺卡片网格）
         List<Cms.Site> subConfigSites = SourceController.findSubscriptionConfigSites(a);
         int alistCount = AlistAccounts.list(a).size();
         int embyCount = MobileEmbyAccounts.listSaved(a).size();
-        List<View> cloudTiles = new ArrayList<>(3);
-        cloudTiles.add(
-                buildVisualTileCard(
-                        a,
-                        p,
-                        "ms-source-config-center",
-                        MobileIcons.IC_SLIDERS,
-                        TINT_BLUE,
-                        "订阅源配置中心",
-                        !subConfigSites.isEmpty()
-                                ? ("已识别 " + subConfigSites.size() + " 个配置站")
-                                : "进入订阅内置配置",
-                        !subConfigSites.isEmpty(),
-                        () -> MobileRootShell.openSubscriptionConfigCenter(a, shell)));
-        cloudTiles.add(
-                buildVisualTileCard(
-                        a,
-                        p,
-                        "ms-alist",
-                        MobileIcons.IC_FOLDER,
-                        TINT_GREEN,
-                        "AList 挂载",
-                        alistCount > 0 ? (alistCount + " 个服务") : "未挂载",
-                        alistCount > 0,
-                        () ->
-                                AlistAccounts.openManager(
-                                        a, () -> reloadPreservingScroll(shell, sv))));
-        cloudTiles.add(
-                buildVisualTileCard(
-                        a,
-                        p,
-                        "ms-emby",
-                        MobileIcons.IC_LIVE,
-                        TINT_VIOLET,
-                        "Emby 媒体库",
-                        embyCount > 0 ? (embyCount + " 台服务器") : "未连接",
-                        embyCount > 0,
-                        () -> EmbyEngine.openManager(a)));
-        addVisualTileGrid(a, body, "配置中心与私有媒体库", null, cloudTiles);
-
-        List<View> cloudTransferRows = new ArrayList<>(2);
-        cloudTransferRows.add(
+        List<View> cloudAndMediaRows = new ArrayList<>(5);
+        cloudAndMediaRows.add(
+                tagged(
+                        MobileSectionGroup.navRow(
+                                a,
+                                MobileIcons.IC_SLIDERS,
+                                TINT_BLUE,
+                                "订阅源配置中心",
+                                !subConfigSites.isEmpty()
+                                        ? ("已识别 " + subConfigSites.size() + " 个")
+                                        : "进入内置配置",
+                                () -> MobileRootShell.openSubscriptionConfigCenter(a, shell)),
+                        "ms-source-config-center"));
+        cloudAndMediaRows.add(
+                tagged(
+                        MobileSectionGroup.navRow(
+                                a,
+                                MobileIcons.IC_FOLDER,
+                                TINT_GREEN,
+                                "AList 网盘挂载",
+                                alistCount > 0 ? (alistCount + " 个服务") : "未挂载",
+                                () ->
+                                        AlistAccounts.openManager(
+                                                a, () -> reloadPreservingScroll(shell, sv))),
+                        "ms-alist"));
+        cloudAndMediaRows.add(
+                tagged(
+                        MobileSectionGroup.navRow(
+                                a,
+                                MobileIcons.IC_LIVE,
+                                TINT_VIOLET,
+                                "Emby 私有媒体库",
+                                embyCount > 0 ? (embyCount + " 台服务器") : "未连接",
+                                () -> EmbyEngine.openManager(a)),
+                        "ms-emby"));
+        cloudAndMediaRows.add(
                 mobileToggleRow(
                         a,
                         "ms-cloud-transfer-auto",
@@ -3059,7 +2996,7 @@ final class MobileSettingsScreen {
                                         .edit()
                                         .putBoolean(Prefs.CLOUD_TRANSFER_PROMPTED, true)
                                         .apply()));
-        cloudTransferRows.add(
+        cloudAndMediaRows.add(
                 mobileToggleRow(
                         a,
                         "ms-cloud-transfer-cleanup",
@@ -3069,7 +3006,7 @@ final class MobileSettingsScreen {
                         Prefs.CLOUD_TRANSFER_CLEANUP_DEFAULT,
                         true,
                         null));
-        addSection(a, body, "网盘播放转存策略", null, cloudTransferRows);
+        addSection(a, body, "配置中心与网盘媒体库", null, cloudAndMediaRows);
 
         // Live Rating & Media Badge Preview Banner above metadata settings
         LinearLayout badgePreviewCard = a.row();
@@ -3112,11 +3049,9 @@ final class MobileSettingsScreen {
         String traktTokenSaved =
                 TrackingRatingService.sanitizeTraktToken(
                         a.secretsPrefs().getString(Prefs.SECRET_TRAKT_TOKEN, ""));
-        String traktUserSaved =
-                a.secretsPrefs().getString(Prefs.SECRET_TRAKT_USERNAME, "").trim();
+        String traktUserSaved = a.secretsPrefs().getString(Prefs.SECRET_TRAKT_USERNAME, "").trim();
         boolean traktBound = !traktClientSaved.isEmpty() && !traktTokenSaved.isEmpty();
-        int boundTrackers =
-                (bgmUser.isEmpty() ? 0 : 1) + (!traktClientSaved.isEmpty() ? 1 : 0);
+        int boundTrackers = (bgmUser.isEmpty() ? 0 : 1) + (!traktClientSaved.isEmpty() ? 1 : 0);
         String trackerSummary =
                 traktBound && !traktUserSaved.isEmpty()
                         ? ("Trakt @" + traktUserSaved + (bgmUser.isEmpty() ? "" : " · Bangumi"))
@@ -3267,58 +3202,56 @@ final class MobileSettingsScreen {
         final MainActivity a = shell.a;
         final MobileTheme.Palette p = MobileTheme.of(a);
 
-        // Section ①: 2x2 Visual Sync & Transfer Cards
+        // Section ①: 多端同步与互传
         String syncStatus = CloudSyncDialog.compactSettingsBadge(a);
-        List<View> syncTiles = new ArrayList<>(4);
-        syncTiles.add(
-                buildVisualTileCard(
-                        a,
-                        p,
-                        "ms-cloud-sync",
-                        MobileIcons.IC_CLOUD_SYNC,
-                        TINT_TEAL,
-                        "WebDAV 云同步",
-                        syncStatus,
-                        !a.prefs.getString(Prefs.WEBDAV_URL, "").trim().isEmpty(),
-                        () -> CloudSyncDialog.show(a, () -> reloadPreservingScroll(shell, sv))));
-        syncTiles.add(
-                buildVisualTileCard(
-                        a,
-                        p,
-                        "ms-lan-sync",
-                        MobileIcons.IC_SWITCH_SOURCE,
-                        TINT_BLUE,
-                        "局域网快传",
-                        "免云盘直传",
-                        false,
-                        () ->
-                                CloudSyncDialog.showLanConnectDialog(
-                                        a, () -> reloadPreservingScroll(shell, sv))));
-        syncTiles.add(
-                buildVisualTileCard(
-                        a,
-                        p,
-                        "ms-lan-scan-bind",
-                        MobileIcons.IC_TV_LINK,
-                        TINT_GREEN,
-                        "扫码绑定同步",
-                        "一扫互通",
-                        false,
-                        () ->
-                                CloudSyncDialog.startScanToBindPeer(
-                                        a, () -> reloadPreservingScroll(shell, sv))));
-        syncTiles.add(
-                buildVisualTileCard(
-                        a,
-                        p,
-                        "ms-push-tv",
-                        MobileIcons.IC_CAST,
-                        TINT_VIOLET,
-                        "扫码推源至电视",
-                        "推源 / 同步码",
-                        false,
-                        () -> EditionImpl.showMobileLanTransferSheet(a)));
-        addVisualTileGrid(a, body, "多端同步与互传", null, syncTiles);
+        List<View> syncRows = new ArrayList<>(4);
+        syncRows.add(
+                tagged(
+                        MobileSectionGroup.navRow(
+                                a,
+                                MobileIcons.IC_CLOUD_SYNC,
+                                TINT_TEAL,
+                                "WebDAV 云同步",
+                                syncStatus,
+                                () ->
+                                        CloudSyncDialog.show(
+                                                a, () -> reloadPreservingScroll(shell, sv))),
+                        "ms-cloud-sync"));
+        syncRows.add(
+                tagged(
+                        MobileSectionGroup.navRow(
+                                a,
+                                MobileIcons.IC_SWITCH_SOURCE,
+                                TINT_BLUE,
+                                "局域网互传同步",
+                                "免云盘直传",
+                                () ->
+                                        CloudSyncDialog.showLanConnectDialog(
+                                                a, () -> reloadPreservingScroll(shell, sv))),
+                        "ms-lan-sync"));
+        syncRows.add(
+                tagged(
+                        MobileSectionGroup.navRow(
+                                a,
+                                MobileIcons.IC_TV_LINK,
+                                TINT_GREEN,
+                                "扫码绑定同步",
+                                "一扫互通",
+                                () ->
+                                        CloudSyncDialog.startScanToBindPeer(
+                                                a, () -> reloadPreservingScroll(shell, sv))),
+                        "ms-lan-scan-bind"));
+        syncRows.add(
+                tagged(
+                        MobileSectionGroup.navRow(
+                                a,
+                                MobileIcons.IC_CAST,
+                                TINT_VIOLET,
+                                "扫码推源至电视",
+                                "推源 / 同步码",
+                                () -> EditionImpl.showMobileLanTransferSheet(a)),
+                        "ms-push-tv"));
+        addSection(a, body, "多端同步与互传", null, syncRows);
 
         // Section ②: 投屏与隐私空间
         addSection(
@@ -3389,7 +3322,6 @@ final class MobileSettingsScreen {
         final MainActivity a = shell.a;
         final MobileTheme.Palette p = MobileTheme.of(a);
 
-        // 2x2 Visual Backup & Storage Bento Tiles
         long tmdbKb = TmdbService.cacheBytes(a) / 1024L;
         long aiKb = AiAssistantService.cacheBytes(a) / 1024L;
         long mediaBytes = estimateMediaCacheBytes(a);
@@ -3399,78 +3331,76 @@ final class MobileSettingsScreen {
                         ? (mediaMb + " MB")
                         : ((tmdbKb + aiKb) > 0 ? ((tmdbKb + aiKb) + " KB") : "轻盈");
         int curDiskMb = a.prefs.getInt(Prefs.MEDIA_CACHE_MB, 256);
-        List<View> storageTiles = new ArrayList<>(4);
-        storageTiles.add(
-                buildVisualTileCard(
-                        a,
-                        p,
-                        "ms-backup-export",
-                        MobileIcons.IC_DOWNLOAD,
-                        TINT_BLUE,
-                        "导出配置备份",
-                        "本地 / 网盘 / WebDAV",
-                        false,
-                        () -> BackupManager.showBackupDestinationSheet(a)));
-        storageTiles.add(
-                buildVisualTileCard(
-                        a,
-                        p,
-                        "ms-backup-restore",
-                        MobileIcons.IC_REFRESH,
-                        TINT_GREEN,
-                        "恢复配置备份",
-                        "一键还原",
-                        false,
-                        () -> BackupManager.showRestoreSourceSheet(a)));
-        storageTiles.add(
-                buildVisualTileCard(
-                        a,
-                        p,
-                        "ms-disk-cache",
-                        MobileIcons.IC_STORAGE,
-                        TINT_AMBER,
-                        "视频缓存上限",
-                        curDiskMb == 0 ? "已关闭" : (curDiskMb + " MB"),
-                        curDiskMb > 0,
-                        () -> {
-                            int[] vals = {0, 128, 256, 512, 1024};
-                            String[] lbls = {"关闭缓存", "128 MB", "256 MB · 推荐", "512 MB", "1024 MB"};
-                            int sel = 2;
-                            for (int i = 0; i < vals.length; i++) {
-                                if (vals[i] == curDiskMb) sel = i;
-                            }
-                            MobileBottomSheet.showPicker(
-                                    a,
-                                    "视频缓存上限",
-                                    null,
-                                    lbls,
-                                    sel,
-                                    idx -> {
-                                        a.prefs
-                                                .edit()
-                                                .putInt(Prefs.MEDIA_CACHE_MB, vals[idx])
-                                                .apply();
-                                        reloadPreservingScroll(shell, sv);
-                                    });
-                        }));
-        storageTiles.add(
-                buildVisualTileCard(
-                        a,
-                        p,
-                        "ms-clear-caches",
-                        MobileIcons.IC_TRASH,
-                        TINT_ROSE,
-                        "清理缓存空间",
-                        cacheBadge,
-                        false,
-                        () -> showCacheCleanupSheet(shell, sv, tmdbKb, aiKb, mediaMb)));
-        addVisualTileGrid(a, body, "备份与存储空间", null, storageTiles);
+        List<View> storageRows = new ArrayList<>(4);
+        storageRows.add(
+                tagged(
+                        MobileSectionGroup.navRow(
+                                a,
+                                MobileIcons.IC_DOWNLOAD,
+                                TINT_BLUE,
+                                "导出配置备份",
+                                "本地 / 网盘 / WebDAV",
+                                () -> BackupManager.showBackupDestinationSheet(a)),
+                        "ms-backup-export"));
+        storageRows.add(
+                tagged(
+                        MobileSectionGroup.navRow(
+                                a,
+                                MobileIcons.IC_REFRESH,
+                                TINT_GREEN,
+                                "恢复配置备份",
+                                "一键还原",
+                                () -> BackupManager.showRestoreSourceSheet(a)),
+                        "ms-backup-restore"));
+        storageRows.add(
+                tagged(
+                        MobileSectionGroup.navRow(
+                                a,
+                                MobileIcons.IC_STORAGE,
+                                TINT_AMBER,
+                                "视频缓存上限",
+                                curDiskMb == 0 ? "已关闭" : (curDiskMb + " MB"),
+                                () -> {
+                                    int[] vals = {0, 128, 256, 512, 1024};
+                                    String[] lbls = {
+                                        "关闭缓存", "128 MB", "256 MB · 推荐", "512 MB", "1024 MB"
+                                    };
+                                    int sel = 2;
+                                    for (int i = 0; i < vals.length; i++) {
+                                        if (vals[i] == curDiskMb) sel = i;
+                                    }
+                                    MobileBottomSheet.showPicker(
+                                            a,
+                                            "视频缓存上限",
+                                            null,
+                                            lbls,
+                                            sel,
+                                            idx -> {
+                                                a.prefs
+                                                        .edit()
+                                                        .putInt(Prefs.MEDIA_CACHE_MB, vals[idx])
+                                                        .apply();
+                                                reloadPreservingScroll(shell, sv);
+                                            });
+                                }),
+                        "ms-disk-cache"));
+        storageRows.add(
+                tagged(
+                        MobileSectionGroup.navRow(
+                                a,
+                                MobileIcons.IC_TRASH,
+                                TINT_ROSE,
+                                "清理缓存与观看记录",
+                                cacheBadge,
+                                () -> showCacheCleanupSheet(shell, sv, tmdbKb, aiKb, mediaMb)),
+                        "ms-clear-caches"));
+        addSection(a, body, "配置备份与缓存空间", null, storageRows);
 
         int crashCount = CrashReportStore.loadReports(a.getFilesDir()).size();
         addSection(
                 a,
                 body,
-                "故障诊断与日志",
+                "故障诊断与重置",
                 null,
                 Arrays.<View>asList(
                         tagged(
@@ -3490,14 +3420,7 @@ final class MobileSettingsScreen {
                                         "运行诊断日志",
                                         "诊断",
                                         () -> showDiagnosticLogsDialog(a)),
-                                "ms-logs")));
-
-        addSection(
-                a,
-                body,
-                "重置",
-                null,
-                Arrays.<View>asList(
+                                "ms-logs"),
                         tagged(
                                 MobileSectionGroup.actionRow(
                                         a,
@@ -4091,7 +4014,8 @@ final class MobileSettingsScreen {
                             MobileBottomSheet.showPicker(
                                     a,
                                     "选择 AI 大模型服务商",
-                                    "原生支持 OpenAI 兼容、Anthropic Claude 与 Google Gemini 协议；密钥按服务商与来源域严格隔离",
+                                    "原生支持 OpenAI 兼容、Anthropic Claude 与 Google Gemini"
+                                            + " 协议；密钥按服务商与来源域严格隔离",
                                     AiAssistantService.PROVIDER_LABELS,
                                     Math.max(0, idx),
                                     sel -> {
@@ -4234,7 +4158,8 @@ final class MobileSettingsScreen {
 
         TextView oauthScopeNote =
                 a.text(
-                        "当前版本仅开放已实证标准的 OpenRouter 官方 PKCE 登录（无需自备 Client ID）。如需使用 OpenAI / Claude / Gemini / DeepSeek / Moonshot Kimi，请切换上方「API 密钥 (BYOK)」标签接入。",
+                        "当前版本仅开放已实证标准的 OpenRouter 官方 PKCE 登录（无需自备 Client ID）。如需使用 OpenAI / Claude /"
+                                + " Gemini / DeepSeek / Moonshot Kimi，请切换上方「API 密钥 (BYOK)」标签接入。",
                         11.5f,
                         p.textSecondary);
         oauthScopeNote.setLineSpacing(a.dp(2f), 1f);
@@ -4545,9 +4470,7 @@ final class MobileSettingsScreen {
         final TextView traktStatusTv =
                 a.text(
                         isTraktOauthBound
-                                ? (savedTraktUser.isEmpty()
-                                        ? "已授权"
-                                        : ("已绑定 @" + savedTraktUser))
+                                ? (savedTraktUser.isEmpty() ? "已授权" : ("已绑定 @" + savedTraktUser))
                                 : "未绑定",
                         11.8f,
                         isTraktOauthBound ? p.success : p.textSecondary);
@@ -4557,7 +4480,9 @@ final class MobileSettingsScreen {
 
         TextView traktGuide =
                 a.text(
-                        "在 trakt.tv/oauth/applications 创建应用（Redirect URI 填 urn:ietf:wg:oauth:2.0:oob），填入 Client ID 后点击下方「一键设备码授权绑定」即可在网页端输入 8 位授权码完成绑定。",
+                        "在 trakt.tv/oauth/applications 创建应用（Redirect URI 填"
+                                + " urn:ietf:wg:oauth:2.0:oob），填入 Client ID 后点击下方「一键设备码授权绑定」即可在网页端输入 8"
+                                + " 位授权码完成绑定。",
                         11.5f,
                         p.textSecondary);
         traktGuide.setLineSpacing(a.dp(2f), 1.02f);
@@ -4637,8 +4562,7 @@ final class MobileSettingsScreen {
                                                     traktStatusTv.setText(
                                                             pollRes.username.isEmpty()
                                                                     ? "已授权"
-                                                                    : ("已绑定 @"
-                                                                            + pollRes.username));
+                                                                    : ("已绑定 @" + pollRes.username));
                                                     traktStatusTv.setTextColor(p.success);
                                                     reloadPreservingScroll(shell, sv);
                                                 });
@@ -4782,7 +4706,8 @@ final class MobileSettingsScreen {
             final String clientId,
             final String clientSecret,
             final TrackingRatingService.TraktDeviceCodeResult dc,
-            final TrackingRatingService.Callback<TrackingRatingService.TraktPollResult> onAuthorized) {
+            final TrackingRatingService.Callback<TrackingRatingService.TraktPollResult>
+                    onAuthorized) {
         try {
             android.content.ClipboardManager cm =
                     (android.content.ClipboardManager)
@@ -4996,10 +4921,17 @@ final class MobileSettingsScreen {
                 r.setGravity(Gravity.CENTER_VERTICAL);
                 r.setPadding(a.dp(12), a.dp(9), a.dp(10), a.dp(9));
                 r.setBackground(MobileTheme.subtleBg(a, 12));
-                String lat =
-                        s.latencyMs > 0
-                                ? (s.latencyMs >= 9999 ? "超时" : (s.latencyMs + "ms"))
-                                : "未测速";
+                String lat;
+                if (s.statusText != null && !s.statusText.isEmpty()) {
+                    lat = s.statusText;
+                } else if (s.latencyMs == 9999L
+                        || s.latencyMs >= OnlineSubtitleDanmakuService.FAILED_LATENCY_MS) {
+                    lat = "超时";
+                } else if (s.latencyMs > 0) {
+                    lat = s.latencyMs + "ms";
+                } else {
+                    lat = "未测速";
+                }
                 LinearLayout col = a.vertical();
                 TextView nameTv = a.text((i + 1) + ". " + s.name + " · " + lat, 13f, p.textPrimary);
                 nameTv.setTypeface(null, Typeface.BOLD);
@@ -5070,8 +5002,10 @@ final class MobileSettingsScreen {
                     DanmuSourceManager.addOrUpdateSource(
                             a, n.isEmpty() ? DanmuSourceManager.defaultSourceName(u) : n, u, -1L);
                     if (hRef[0] != null) hRef[0].dismiss();
-                    a.toast("已添加弹幕源（设置与自动播放已同步）");
+                    a.toast("已添加弹幕源，正在后台测速校验…");
                     reloadPreservingScroll(shell, sv);
+                    OnlineSubtitleDanmakuService.benchmarkDanmakuSourcesAsync(
+                            a, sorted -> reloadPreservingScroll(shell, sv));
                 };
         Runnable onDiscover =
                 () -> {
@@ -5269,7 +5203,8 @@ final class MobileSettingsScreen {
         LinearLayout content = a.vertical();
         TextView desc =
                 a.text(
-                        "悬浮信息随播放栏 (HUD) 一起显示，各项采用独立固定空间位置，网速或参数波动不影响其他项；关闭「HUD 隐藏后保持显示」即可随播放控件显示或隐藏。",
+                        "悬浮信息随播放栏 (HUD) 一起显示，各项采用独立固定空间位置，网速或参数波动不影响其他项；关闭「HUD"
+                                + " 隐藏后保持显示」即可随播放控件显示或隐藏。",
                         12.5f,
                         p.textSecondary);
         desc.setPadding(a.dp(4), 0, a.dp(4), a.dp(10));
@@ -5802,8 +5737,7 @@ final class MobileSettingsScreen {
         GradientDrawable builtInBg =
                 a.bg(MobileTheme.withAlpha(p.accent, p.isDark ? 0x22 : 0x12), 14);
         builtInBg.setStroke(
-                MobileTheme.hairlinePx(a),
-                MobileTheme.withAlpha(p.accent, p.isDark ? 0x48 : 0x30));
+                MobileTheme.hairlinePx(a), MobileTheme.withAlpha(p.accent, p.isDark ? 0x48 : 0x30));
         builtInProxyCard.setBackground(builtInBg);
         TextView builtInTitle = a.text("智能双栈 TMDB 通道（自动兼容代理与直连）", 12.5f, p.accent);
         builtInTitle.setTypeface(null, Typeface.BOLD);
@@ -5812,7 +5746,8 @@ final class MobileSettingsScreen {
                 a.text(
                         "默认图片镜像："
                                 + TmdbService.BUILTIN_DEFAULT_IMAGE_PROXY
-                                + " · 自动识别 VPN Fake-IP（不抢跑系统代理），直连自动切换防污染 Global DoH；国内无代理建议 1 分钟免费部署下方 Cloudflare Worker 自建专属反代（单域名同时反代 API 与图片，最稳定）。",
+                                + " · 自动识别 VPN Fake-IP（不抢跑系统代理），直连自动切换防污染 Global DoH；国内无代理建议 1"
+                                + " 分钟免费部署下方 Cloudflare Worker 自建专属反代（单域名同时反代 API 与图片，最稳定）。",
                         11.5f,
                         p.textSecondary);
         builtInSub.setPadding(0, a.dp(3), 0, 0);
@@ -5850,7 +5785,8 @@ final class MobileSettingsScreen {
                         false);
         imgProxyInput.setTag("tmdb-image-proxy-input");
 
-        // 1-tap copy personal Cloudflare Worker reverse-proxy script (single domain serves /3/* & /t/p/*)
+        // 1-tap copy personal Cloudflare Worker reverse-proxy script (single domain serves /3/* &
+        // /t/p/*)
         TextView copyWorkerBtn =
                 buildSheetActionPill(
                         a,
@@ -5932,9 +5868,7 @@ final class MobileSettingsScreen {
                             testStatus.setVisibility(View.VISIBLE);
                             testStatus.setTextColor(p.textSecondary);
                             testStatus.setText(
-                                    effectiveKey.isEmpty()
-                                            ? "正在测试双栈默认通道连接…"
-                                            : "正在测试连接…");
+                                    effectiveKey.isEmpty() ? "正在测试双栈默认通道连接…" : "正在测试连接…");
                             final int ticket = a.generation;
                             a.worker.execute(
                                     () -> {
@@ -5956,8 +5890,10 @@ final class MobileSettingsScreen {
                                                                 keyless
                                                                         ? "✓ 连接成功（双栈智能通道与图片镜像正常）"
                                                                         : (usingProxy
-                                                                                ? "✓ 连接成功（已通过自定义反代连通 TMDB）"
-                                                                                : "✓ 连接成功（已通过双栈智能通道连通 TMDB）"));
+                                                                                ? "✓ 连接成功（已通过自定义反代连通"
+                                                                                        + " TMDB）"
+                                                                                : "✓ 连接成功（已通过双栈智能通道连通"
+                                                                                        + " TMDB）"));
                                                     } else {
                                                         testStatus.setTextColor(p.danger);
                                                         testStatus.setText("✕ " + err);
@@ -6008,7 +5944,8 @@ final class MobileSettingsScreen {
                 };
         TextView hint =
                 a.text(
-                        "获取密钥：登录 TMDB 官网，打开「账户设置 → API」，复制 API Key 或 Read Access Token。若直连受阻，可填写个人自建的 API 与图片反代域名（与 TV 版规则一致，自动补全 /3 与 /t/p）。",
+                        "获取密钥：登录 TMDB 官网，打开「账户设置 → API」，复制 API Key 或 Read Access"
+                                + " Token。若直连受阻，可填写个人自建的 API 与图片反代域名（与 TV 版规则一致，自动补全 /3 与 /t/p）。",
                         12.5f,
                         p.textSecondary);
         hint.setLineSpacing(a.dp(3), 1f);

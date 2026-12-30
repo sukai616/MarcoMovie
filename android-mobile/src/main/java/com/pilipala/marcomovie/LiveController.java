@@ -6,6 +6,7 @@ import android.view.View;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.TextView;
+
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
@@ -24,8 +25,8 @@ import java.util.zip.GZIPInputStream;
 import java.util.zip.GZIPOutputStream;
 
 /**
- * Live TV source/group/channel browsing, HD multi-source aggregation, udpxy multicast rewrite,
- * Emby Live TV, XMLTV EPG/Catchup, numeric keypad overlay, and remote key bindings.
+ * Live TV source/group/channel browsing, HD multi-source aggregation, udpxy multicast rewrite, Emby
+ * Live TV, XMLTV EPG/Catchup, numeric keypad overlay, and remote key bindings.
  */
 final class LiveController {
     private static final long CATALOG_CACHE_TTL_MS = 30L * 60L * 1000L;
@@ -103,18 +104,45 @@ final class LiveController {
 
     private LiveController() {}
 
+    static final int MAX_MERGED_LIVE_SOURCES = 16;
+
     static int catalogRevision() {
         return CATALOG_REVISION.get();
     }
 
+    static void initSnapshotDir(android.content.Context ctx) {
+        if (ctx == null || lastSnapshotDir != null) return;
+        try {
+            File cacheBase = ctx.getCacheDir();
+            if (cacheBase != null) {
+                lastSnapshotDir = new File(cacheBase, SNAPSHOT_DIR_NAME);
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
     static void clearCatalogCache() {
+        clearCatalogCache(null);
+    }
+
+    static void clearCatalogCache(android.content.Context ctx) {
         synchronized (CATALOG_CACHE) {
             CATALOG_CACHE.clear();
         }
         LiveEpgService.clearCache();
         LiveQualityPolicy.clearCanonicalNameCache();
         CATALOG_REVISION.incrementAndGet();
-        final File dir = lastSnapshotDir;
+        File targetDir = lastSnapshotDir;
+        if (targetDir == null && ctx != null) {
+            try {
+                File cacheBase = ctx.getCacheDir();
+                if (cacheBase != null) {
+                    targetDir = new File(cacheBase, SNAPSHOT_DIR_NAME);
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        final File dir = targetDir;
         if (dir != null) {
             LIVE_EXECUTOR.execute(() -> deleteSnapshotFiles(dir));
         }
@@ -163,13 +191,13 @@ final class LiveController {
         return url + "@" + pluginKey + "@" + name + "@" + origin + "@" + inlineSig;
     }
 
-    private static String sourceFingerprint(MainActivity a, LiveCatalog.Source source) {
+    static String sourceFingerprint(MainActivity a, LiveCatalog.Source source) {
         if (source == null) return "";
         String url = source.url != null ? source.url : "";
         if (LiveQualityPolicy.MERGED_SOURCE_URL.equals(url)) {
             List<LiveCatalog.Source> raw = rawSourcesFor(a);
             StringBuilder sb = new StringBuilder(url);
-            int cap = Math.min(raw.size(), 6);
+            int cap = Math.min(raw.size(), MAX_MERGED_LIVE_SOURCES);
             for (int i = 0; i < cap; i++) {
                 LiveCatalog.Source item = raw.get(i);
                 if (item == null) continue;
@@ -341,7 +369,7 @@ final class LiveController {
         }
     }
 
-    static List<LiveCatalog.Source> rawSourcesFor(MainActivity a) {
+    static List<LiveCatalog.Source> allSourcesFor(MainActivity a) {
         if (a == null) return java.util.Collections.emptyList();
         String raw = a.config != null ? a.config.raw : "";
         String origin =
@@ -351,12 +379,14 @@ final class LiveController {
         String customJson = a.prefs != null ? a.prefs.getString(Prefs.LIVE_SOURCES_JSON, "") : "";
         String customUrl = a.prefs != null ? a.prefs.getString(Prefs.LIVE_URL, "") : "";
         String customName = a.prefs != null ? a.prefs.getString(Prefs.LIVE_NAME, "自定义直播源") : "";
-        List<LiveCatalog.Source> out =
-                new java.util.ArrayList<>(
-                        LiveCatalog.sourcesFor(raw, origin, customJson, customUrl, customName));
+        String overridesJson =
+                a.prefs != null ? a.prefs.getString(Prefs.LIVE_SOURCE_OVERRIDES_JSON, "") : "";
+        java.util.Map<String, LiveQualityPolicy.LiveSourceOverride> overrides =
+                LiveQualityPolicy.parseLiveSourceOverrides(overridesJson);
+
+        List<LiveCatalog.Source> out = new java.util.ArrayList<>();
         if (a.config != null && a.config.sites != null) {
             java.util.Set<String> seenEmby = new java.util.HashSet<>();
-            int insertPos = 0;
             for (Cms.Site site : a.config.sites) {
                 if (site == null
                         || site.api == null
@@ -370,11 +400,84 @@ final class LiveController {
                                         : site.name.trim())
                                 + " · 直播";
                 embyLive.url = MobileEmbyLibrary.LIVE_CATALOG_PREFIX + acct;
+                embyLive.rawUrl = embyLive.url;
                 embyLive.origin = embyLive.url;
-                out.add(insertPos++, embyLive);
+                embyLive.sourceId = "emby:" + embyLive.url;
+                applyBuiltinLiveOverride(embyLive, overrides.get(embyLive.sourceId));
+                out.add(embyLive);
+            }
+        }
+
+        List<LiveQualityPolicy.CustomLiveSource> customs =
+                LiveQualityPolicy.parseCustomSources(customJson, customUrl, customName);
+        for (LiveQualityPolicy.CustomLiveSource item : customs) {
+            if (item.url.isEmpty()) continue;
+            LiveCatalog.Source custom = new LiveCatalog.Source();
+            custom.name = item.name.isEmpty() ? "自定义直播源" : item.name;
+            custom.url = item.url;
+            custom.rawUrl = item.url;
+            custom.origin = item.url;
+            custom.sourceId = "custom:" + item.url;
+            custom.custom = true;
+            custom.enabled = item.enabled;
+            custom.headers.put("User-Agent", Cms.USER_AGENT);
+            out.add(custom);
+        }
+
+        // 接入应用内置直播源，并应用用户的启停与编辑设置
+        for (LiveCatalog.Source b : LiveCatalog.insertBuiltinLive(out)) {
+            applyBuiltinLiveOverride(b, overrides.get(b.sourceId));
+        }
+
+        if (raw != null && !raw.isEmpty()) {
+            try {
+                List<LiveCatalog.Source> builtins = LiveCatalog.sources(raw, origin);
+                for (int i = 0; i < builtins.size(); i++) {
+                    LiveCatalog.Source s = builtins.get(i);
+                    if (s == null) continue;
+                    if (s.sourceId == null || s.sourceId.isEmpty()) {
+                        s.rawUrl = s.url == null ? "" : s.url;
+                        s.sourceId =
+                                LiveQualityPolicy.builtinLiveSourceId(
+                                        s.origin,
+                                        s.rawUrl,
+                                        s.plugin != null ? s.plugin.key : "",
+                                        s.name,
+                                        i);
+                    }
+                    applyBuiltinLiveOverride(s, overrides.get(s.sourceId));
+                    out.add(s);
+                }
+            } catch (Exception ignored) {
             }
         }
         return out;
+    }
+
+    private static void applyBuiltinLiveOverride(
+            LiveCatalog.Source src, LiveQualityPolicy.LiveSourceOverride ov) {
+        if (src == null || ov == null) return;
+        if (ov.enabled != null) {
+            src.enabled = ov.enabled.booleanValue();
+        }
+        if (!ov.name.isEmpty()) {
+            src.name = ov.name;
+        }
+        if (!ov.url.isEmpty() && src.inline == null && src.plugin == null) {
+            src.url = ov.url;
+        }
+    }
+
+    static List<LiveCatalog.Source> rawSourcesFor(MainActivity a) {
+        List<LiveCatalog.Source> all = allSourcesFor(a);
+        if (all.isEmpty()) return all;
+        List<LiveCatalog.Source> active = new java.util.ArrayList<>(all.size());
+        for (LiveCatalog.Source s : all) {
+            if (s != null && s.enabled) {
+                active.add(s);
+            }
+        }
+        return active;
     }
 
     static List<LiveCatalog.Source> sourcesFor(MainActivity a) {
@@ -576,8 +679,9 @@ final class LiveController {
      *       finish (+650 ms sibling-coalesce window) so one slow/dead subscription never blocks
      *       entry for 8.5 s, and cancels stragglers cleanly at 4.5 s via per-worker {@link
      *       RequestScope}.
-     *   <li>Decouples XMLTV EPG downloads completely from interactive channel-list display (applying
-     *       warm cached EPG in &lt;1 ms and enriching asynchronously on {@link #EPG_EXECUTOR}).
+     *   <li>Decouples XMLTV EPG downloads completely from interactive channel-list display
+     *       (applying warm cached EPG in &lt;1 ms and enriching asynchronously on {@link
+     *       #EPG_EXECUTOR}).
      * </ol>
      */
     static LiveCatalog.Catalog loadCatalogProgressive(
@@ -609,7 +713,7 @@ final class LiveController {
         try {
             if (LiveQualityPolicy.MERGED_SOURCE_URL.equals(source.url)) {
                 final List<LiveCatalog.Source> all = rawSourcesFor(a);
-                final int cap = Math.min(all.size(), 6);
+                final int cap = Math.min(all.size(), MAX_MERGED_LIVE_SOURCES);
                 if (cap == 0) throw new IOException("当前没有可用的直播源");
                 final LiveCatalog.Catalog[] results = new LiveCatalog.Catalog[cap];
                 final Exception[] firstError = {null};

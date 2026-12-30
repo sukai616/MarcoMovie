@@ -455,8 +455,8 @@ public final class MobileUiRedesignChecks {
                 hasHit(
                         MobileSettingsIndex.search("片源"),
                         MobileSettingsIndex.SUB_SOURCES,
-                        "ms-switch-site"),
-                "Pillar 4: MobileSettingsIndex.search(\"片源\") matches sources sub-page");
+                        "ms-manage-sources"),
+                "Pillar 4: MobileSettingsIndex.search(\"片源\") matches unified sources entry in sources sub-page");
 
         // Static icon/emoji hygiene
         String settingsSrc =
@@ -1141,6 +1141,24 @@ public final class MobileUiRedesignChecks {
                         && !MobileHomePage.shouldAutoLoadNextPage(
                                 2000, 1000, 600, 600, false, false, 3, 3),
                 "Pillar 7: MobileHomePage.shouldAutoLoadNextPage triggers at the bottom only when idle");
+
+        // 内置直播源接入逐项管理：排在最前、带固定标识，且不与自定义源重复
+        java.util.List<LiveCatalog.Source> liveList = new java.util.ArrayList<>();
+        LiveCatalog.Source customLive = new LiveCatalog.Source();
+        customLive.url = LiveCatalog.BUILTIN_LIVE_URLS[0];
+        customLive.custom = true;
+        liveList.add(customLive);
+        java.util.List<LiveCatalog.Source> appLive = LiveCatalog.insertBuiltinLive(liveList);
+        check(
+                appLive.size() == LiveCatalog.BUILTIN_LIVE_URLS.length - 1
+                        && liveList.get(0) == appLive.get(0)
+                        && LiveCatalog.isAppBuiltinLive(appLive.get(0))
+                        && !appLive.get(0).custom
+                        && appLive.get(0).url.equals(appLive.get(0).rawUrl)
+                        && !LiveCatalog.isAppBuiltinLive(customLive)
+                        && readUtf8(root, javaBase + "LiveController.java")
+                                .contains("LiveCatalog.insertBuiltinLive(out)"),
+                "Pillar 7: app built-in live sources join the per-source live management list");
 
         // 2. Zero legacy emojis & zero "60fps" in redesigned mobile UI / HUD files
         String[] emojiCleanFiles = {
@@ -3784,8 +3802,9 @@ public final class MobileUiRedesignChecks {
                         && MobileCuratedDiscovery.heroEyebrowFor(vv).contains("综艺")
                         && parsedBili.size() == 1
                         && "胆大党".equals(parsedBili.get(0).title)
-                        && mobileHomeSrc.contains(
-                                "MobileCuratedDiscovery.buildMultiCategoryHeroItems()")
+                        && (mobileHomeSrc.contains(
+                                        "MobileCuratedDiscovery.buildMultiCategoryHeroItems()")
+                                || mobileHomeSrc.contains("buildConfiguredCuratedHeroItems("))
                         && mobileHomeSrc.contains("MobileCuratedDiscovery.heroEyebrowFor(")
                         && mobileCuratedSecSrc.contains("MobileCuratedDiscovery.ID_HOT_ANIME")
                         && mobileCuratedSecSrc.contains("buildDynamicSpotlightItems()"),

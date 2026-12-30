@@ -3,7 +3,13 @@ package com.pilipala.marcomovie;
 import android.content.Context;
 import android.os.Environment;
 import android.os.SystemClock;
+
 import com.pilipala.source.MediaRequestHeaders;
+
+import org.json.JSONArray;
+import org.json.JSONException;
+import org.json.JSONObject;
+
 import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
 import java.io.ByteArrayOutputStream;
@@ -44,19 +50,17 @@ import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+
 import javax.crypto.Cipher;
 import javax.crypto.spec.IvParameterSpec;
 import javax.crypto.spec.SecretKeySpec;
 import javax.net.ssl.SSLException;
-import org.json.JSONArray;
-import org.json.JSONException;
-import org.json.JSONObject;
 
 /**
  * Offline downloads for the phone and tablet interface. Direct media files resume with HTTP Range
  * requests; HLS playlists are fetched segment by segment (AES-128 supported) and joined into one
- * local file. Tasks persist in the app files directory and media is stored in app-specific
- * storage, so no runtime permission is required. The TV interface never opens this manager.
+ * local file. Tasks persist in the app files directory and media is stored in app-specific storage,
+ * so no runtime permission is required. The TV interface never opens this manager.
  */
 final class DownloadManager {
     static final int WAITING = 0;
@@ -860,7 +864,9 @@ final class DownloadManager {
         return paused;
     }
 
-    /** Atomically resumes/retries all matching paused/failed tasks with a single persistence flush. */
+    /**
+     * Atomically resumes/retries all matching paused/failed tasks with a single persistence flush.
+     */
     int resumeBatch(java.util.Collection<String> ids) {
         if (ids == null || ids.isEmpty()) return 0;
         java.util.Set<String> targetIds = new java.util.HashSet<>(ids);
@@ -1549,7 +1555,7 @@ final class DownloadManager {
     // ---------------------------------------------------------------------
 
     private static final Pattern CONTENT_RANGE =
-            Pattern.compile("(?i)bytes +([0-9]+)-([0-9]+)/([0-9]+)");
+            Pattern.compile("(?i)bytes[ =]+([0-9]+)-([0-9]+)/([0-9]+|\\*)");
 
     /** Require an exact slice of a known representation, not merely an HTTP 206. */
     private static boolean validSlice(
@@ -1559,36 +1565,86 @@ final class DownloadManager {
     }
 
     /**
-     * Validates an {@code HTTP 206 Partial Content} response whose {@code Content-Range} starts at
-     * {@code expectedStart} within a known positive total representation length (matching {@code
-     * expectedTotal} when {@code expectedTotal >= 0}), and whose {@code Content-Length} (when
-     * present) matches {@code end - start + 1}. Returns the validated slice byte length, or {@code
-     * -1} if invalid.
+     * Parses and validates a {@code Content-Range} header starting at {@code expectedStart}.
+     * Returns {@code long[] { start, end, total, sliceLength }} (where {@code total == -1L} only
+     * when {@code /*} is reported and {@code allowUnknownTotal} is enabled), or {@code null} if
+     * missing, misaligned, or mismatched against {@code Content-Length}.
+     */
+    static long[] parseValidatedContentRange(
+            String contentRangeHeader,
+            String contentLengthHeader,
+            long expectedStart,
+            long expectedTotal,
+            boolean allowUnknownTotal) {
+        if (expectedStart < 0) return null;
+        Matcher m = CONTENT_RANGE.matcher(text(contentRangeHeader).trim());
+        if (!m.matches()) return null;
+        long start = number(m.group(1));
+        long end = number(m.group(2));
+        String totalToken = m.group(3);
+        if (start != expectedStart || end < start) return null;
+        long total;
+        if ("*".equals(totalToken)) {
+            if (!allowUnknownTotal || expectedTotal >= 0L) {
+                return null;
+            }
+            total = -1L;
+        } else {
+            total = number(totalToken);
+            if (total <= 0 || end >= total) return null;
+            if (expectedTotal >= 0 && total != expectedTotal) return null;
+        }
+        long sliceLength = (end - start) + 1L;
+        if (sliceLength <= 0) return null;
+        if (contentLengthHeader != null && !contentLengthHeader.trim().isEmpty()) {
+            long declared = number(contentLengthHeader);
+            if (declared != sliceLength) return null;
+        }
+        return new long[] {start, end, total, sliceLength};
+    }
+
+    private static boolean isPartialRangeResponse(HttpURLConnection c) throws IOException {
+        int code = c.getResponseCode();
+        return code == 206 || (code == 200 && c.getHeaderField("Content-Range") != null);
+    }
+
+    /**
+     * Validates an {@code HTTP 206} (or disguised {@code HTTP 200} carrying an explicit {@code
+     * Content-Range}) response whose {@code Content-Range} starts at {@code expectedStart} and
+     * whose {@code Content-Length} (when present) matches {@code end - start + 1}. Returns the
+     * validated slice byte length, or {@code -1} if invalid.
      */
     private static long parseValidSliceLength(
             HttpURLConnection c, long expectedStart, long expectedTotal) throws IOException {
-        if (c.getResponseCode() != 206 || expectedStart < 0) return -1L;
-        Matcher m = CONTENT_RANGE.matcher(text(c.getHeaderField("Content-Range")));
-        if (!m.matches()) return -1L;
-        long start = number(m.group(1));
-        long end = number(m.group(2));
-        long total = number(m.group(3));
-        if (start != expectedStart || total <= 0 || end < start || end >= total) return -1L;
-        if (expectedTotal >= 0 && total != expectedTotal) return -1L;
-        long sliceLength = (end - start) + 1L;
-        if (sliceLength <= 0) return -1L;
-        String declared = c.getHeaderField("Content-Length");
-        if (declared != null && number(declared) != sliceLength) return -1L;
-        return sliceLength;
+        return parseValidSliceLength(
+                c, expectedStart, expectedTotal, expectedStart == 0L && expectedTotal < 0L);
     }
 
-    private static boolean matchesValidatorHeaders(
+    private static long parseValidSliceLength(
+            HttpURLConnection c, long expectedStart, long expectedTotal, boolean allowUnknownTotal)
+            throws IOException {
+        if (!isPartialRangeResponse(c) || expectedStart < 0) return -1L;
+        long[] parsed =
+                parseValidatedContentRange(
+                        c.getHeaderField("Content-Range"),
+                        c.getHeaderField("Content-Length"),
+                        expectedStart,
+                        expectedTotal,
+                        allowUnknownTotal);
+        return parsed == null ? -1L : parsed[3];
+    }
+
+    static boolean matchesValidatorHeaders(
             Resume validator, HttpURLConnection c, String entryAddress) {
         if (validator == null || !validator.matches(c.getURL(), entryAddress)) return false;
         String respTag = text(c.getHeaderField("ETag"));
         if (!validator.tag.isEmpty()) {
-            if (!validator.tag.equals(c.getHeaderField("ETag"))) return false;
-        } else if (!respTag.isEmpty()) {
+            if (strongTag(validator.tag)) {
+                if (!validator.tag.equals(respTag)) return false;
+            } else if (!respTag.isEmpty() && !validator.tag.equals(respTag)) {
+                return false;
+            }
+        } else if (!respTag.isEmpty() && strongTag(respTag)) {
             return false;
         }
         String respLm = text(c.getHeaderField("Last-Modified"));
@@ -1601,16 +1657,26 @@ final class DownloadManager {
         final boolean playlist;
         final long total;
         final Resume chunkValidator;
+        final boolean unknownTotalRange;
 
         SliceOutcome(boolean playlist, long total, Resume chunkValidator) {
+            this(playlist, total, chunkValidator, false);
+        }
+
+        SliceOutcome(
+                boolean playlist, long total, Resume chunkValidator, boolean unknownTotalRange) {
             this.playlist = playlist;
             this.total = total;
             this.chunkValidator = chunkValidator;
+            this.unknownTotalRange = unknownTotalRange;
         }
     }
 
-    private static boolean strongTag(String tag) {
-        return tag.length() <= 1024 && tag.matches("\"[!#-~]*\"");
+    static boolean strongTag(String tag) {
+        return tag != null
+                && tag.length() >= 3
+                && tag.length() <= 1024
+                && tag.matches("\"[!#-~]+\"");
     }
 
     private static String vendorOrOriginKey(URL url) {
@@ -1623,8 +1689,11 @@ final class DownloadManager {
         return proto + "://" + host + ":" + port;
     }
 
-    /** Bind persisted bytes to the exact final URL without writing signed URLs to the part directory. */
-    private static final class Resume {
+    /**
+     * Bind persisted bytes to the exact final URL without writing signed URLs to the part
+     * directory.
+     */
+    static final class Resume {
         final String urlId, entryUrlId, familyId, tag, lastModified;
         final long total;
 
@@ -1714,9 +1783,10 @@ final class DownloadManager {
             if (resume != null) {
                 try {
                     c = open(run, address, "bytes=" + offset + "-", resume);
-                    if (c.getResponseCode() == 206
+                    if (isPartialRangeResponse(c)
                             && (!matchesValidatorHeaders(resume, c, address)
-                                    || parseValidSliceLength(c, offset, resume.total) <= 0)) {
+                                    || parseValidSliceLength(c, offset, resume.total, false)
+                                            <= 0)) {
                         release(run, c);
                         c = null;
                     }
@@ -1729,6 +1799,12 @@ final class DownloadManager {
                 offset = 0;
                 try {
                     c = open(run, address, null);
+                    // Some CatVod / GoProxy spider adapters expect Range: bytes=0- to populate
+                    // Content-Range and return bare 206 without Content-Range when Range is absent.
+                    if (c.getResponseCode() == 206 && c.getHeaderField("Content-Range") == null) {
+                        release(run, c);
+                        c = open(run, address, "bytes=0-");
+                    }
                 } catch (HttpStatusException e) {
                     if (!shouldRetryWithZeroRange(run, address, e.status)) throw e;
                     try {
@@ -1753,9 +1829,9 @@ final class DownloadManager {
             downloadHls(run, address);
             return;
         }
-        // Multi-chunk HTTP 206 continuation for netdisk / spider proxies that cap individual
-        // responses to fixed byte windows (e.g. bytes 0-10485759/2018508800).
-        while (outcome.total > 0 && part.length() < outcome.total) {
+        // Multi-chunk HTTP 206 (or disguised 200 + Content-Range / unknown-total /*) continuation
+        // for netdisk / spider proxies that cap individual responses to fixed byte windows.
+        while ((outcome.total > 0 && part.length() < outcome.total) || outcome.unknownTotalRange) {
             check(run);
             long nextOffset = part.length();
             Resume stepValidator = Resume.read(meta, nextOffset);
@@ -1767,10 +1843,24 @@ final class DownloadManager {
             }
             HttpURLConnection chunkConn = null;
             try {
-                chunkConn = open(run, address, "bytes=" + nextOffset + "-", stepValidator);
-                if (chunkConn.getResponseCode() != 206
+                try {
+                    chunkConn = open(run, address, "bytes=" + nextOffset + "-", stepValidator);
+                } catch (HttpStatusException hse) {
+                    if (outcome.unknownTotalRange && hse.status == 416 && nextOffset > 0) {
+                        outcome =
+                                new SliceOutcome(false, nextOffset, outcome.chunkValidator, false);
+                        break;
+                    }
+                    throw hse;
+                }
+                if (!isPartialRangeResponse(chunkConn)
                         || !matchesValidatorHeaders(stepValidator, chunkConn, address)
-                        || parseValidSliceLength(chunkConn, nextOffset, outcome.total) <= 0) {
+                        || parseValidSliceLength(
+                                        chunkConn,
+                                        nextOffset,
+                                        outcome.total,
+                                        outcome.unknownTotalRange)
+                                <= 0) {
                     throw new IncompleteTransferException("服务器未返回后续视频分片");
                 }
                 outcome =
@@ -1831,39 +1921,55 @@ final class DownloadManager {
         Task t = run.task;
         int status = c.getResponseCode();
         String type = mediaType(c);
-        boolean append = resume != null && status == 206;
+        boolean append = resume != null && isPartialRangeResponse(c);
         long start;
         long total;
         long expectedSliceBytes;
+        boolean unknownTotalRange = false;
         if (append) {
-            start = offset;
-            total = resume.total;
-            expectedSliceBytes = parseValidSliceLength(c, offset, total);
-            if (expectedSliceBytes <= 0) {
+            long[] parsedCr =
+                    parseValidatedContentRange(
+                            c.getHeaderField("Content-Range"),
+                            c.getHeaderField("Content-Length"),
+                            offset,
+                            resume.total,
+                            resume.total < 0L);
+            if (parsedCr == null || parsedCr[3] <= 0) {
                 throw new DownloadException("服务器未返回完整视频");
             }
+            start = offset;
+            total = parsedCr[2];
+            expectedSliceBytes = parsedCr[3];
+            unknownTotalRange = total < 0L;
         } else {
             start = 0;
-            if (status == 200 && c.getHeaderField("Content-Range") == null) {
+            String rawCr = c.getHeaderField("Content-Range");
+            if (status == 200 && rawCr == null) {
                 total = number(c.getHeaderField("Content-Length"));
                 if (total == 0 || (total < 0 && c.getHeaderField("Content-Length") != null)) {
                     throw new DownloadException("视频长度无效");
                 }
                 expectedSliceBytes = total;
-            } else if (status == 206) {
-                long sliceLen = parseValidSliceLength(c, 0L, -1L);
-                if (sliceLen <= 0) {
+            } else if ((status == 206 || status == 200) && rawCr != null) {
+                // Accept 0-based Content-Range on both 206 and spider/CDN 200 responses while
+                // strictly rejecting any unsolicited non-zero byte offset.
+                long[] parsedCr =
+                        parseValidatedContentRange(
+                                rawCr, c.getHeaderField("Content-Length"), 0L, -1L, true);
+                if (parsedCr == null) {
                     throw new DownloadException("服务器未返回完整视频");
                 }
-                Matcher m = CONTENT_RANGE.matcher(text(c.getHeaderField("Content-Range")));
-                if (!m.matches()) {
-                    throw new DownloadException("服务器未返回完整视频");
-                }
-                total = number(m.group(3));
-                if (total <= 0) {
+                total = parsedCr[2];
+                if (total == 0L) {
                     throw new DownloadException("视频长度无效");
                 }
-                expectedSliceBytes = sliceLen;
+                expectedSliceBytes = parsedCr[3];
+                unknownTotalRange = total < 0L;
+            } else if (status == 206) {
+                // LocalProxy already normalizes valid 0-based 3-tuple CatVod spider streams to
+                // HTTP 200; any remaining bare 206 lacks total-length proof and must never be
+                // silently saved as a complete file.
+                throw new IncompleteTransferException("服务器返回不完整分片（缺少 Content-Range）");
             } else {
                 throw new DownloadException("服务器未返回完整视频");
             }
@@ -1935,8 +2041,16 @@ final class DownloadManager {
         }
         Resume chunkValidator =
                 append
-                        ? resume
-                        : (total > 0
+                        ? (total > 0 && resume.total < 0
+                                ? new Resume(
+                                        resume.urlId,
+                                        resume.entryUrlId,
+                                        resume.familyId,
+                                        resume.tag,
+                                        resume.lastModified,
+                                        total)
+                                : resume)
+                        : ((total > 0 || unknownTotalRange)
                                 ? new Resume(
                                         urlFingerprint,
                                         entryFingerprint,
@@ -1945,7 +2059,7 @@ final class DownloadManager {
                                         lastMod,
                                         total)
                                 : null);
-        return new SliceOutcome(false, total, chunkValidator);
+        return new SliceOutcome(false, total, chunkValidator, unknownTotalRange);
     }
 
     private static boolean isPlaylist(BufferedInputStream in) throws IOException {
@@ -2251,8 +2365,8 @@ final class DownloadManager {
     /**
      * Downloads both video and separated audio HLS renditions with full segment-level resume,
      * decrypts any AES-128 segments, preserves every distinct {@code #EXT-X-MAP} per segment,
-     * verifies every required track file, and atomically publishes a self-contained offline
-     * {@code .hls/master.m3u8} bundle playable with zero network.
+     * verifies every required track file, and atomically publishes a self-contained offline {@code
+     * .hls/master.m3u8} bundle playable with zero network.
      */
     private void downloadSeparatedHlsBundle(Run run, Task t, Media videoMedia, File parts)
             throws Exception {
@@ -2630,6 +2744,7 @@ final class DownloadManager {
     /**
      * Parses an HLS master playlist, selects the highest-bandwidth video variant, and resolves its
      * {@code AUDIO} group against {@code #EXT-X-MEDIA:TYPE=AUDIO} tags:
+     *
      * <ul>
      *   <li>If the selected audio rendition has NO {@code URI}, audio is muxed inside the video
      *       variant ({@code audio == null}).

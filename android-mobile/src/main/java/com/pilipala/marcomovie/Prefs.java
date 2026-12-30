@@ -78,6 +78,7 @@ final class Prefs {
     static final String LIVE_URL = "live_url";
     static final String LIVE_NAME = "live_name";
     static final String LIVE_SOURCES_JSON = "live_sources_json";
+    static final String LIVE_SOURCE_OVERRIDES_JSON = "live_source_overrides_json";
     static final String LIVE_UDPXY_URL = "live_udpxy_url";
     static final String LIVE_EPG_URL = "live_epg_url";
     static final String LIVE_STREAM_METRICS = "live_stream_metrics";
@@ -237,6 +238,9 @@ final class Prefs {
     static final String MEDIA_BADGE_SHOW_IN_CARDS = "media_badge_show_in_cards";
     static final String MEDIA_BADGE_ACTIVE_PACK = "media_badge_active_pack";
     static final String MEDIA_BADGE_IMPORTED_PACKS = "media_badge_imported_packs";
+    static final String MOBILE_HERO_RECOMMEND_JSON = "mobile_hero_recommend_json";
+    static final String GO_SERVICE_ENABLED = "go_service_enabled";
+    static final String GO_SERVICE_SILENT_TOAST = "go_service_silent_toast";
 
     // Device-local credentials stored ONLY in SECRETS_FILE ("movie_secrets"), never plain-exported.
     static final String SECRET_TMDB_API_KEY = "tmdb_api_key";
@@ -401,7 +405,10 @@ final class Prefs {
         MEDIA_BADGE_FOLLOW_PLAYER_CONTROLS,
         MEDIA_BADGE_SHOW_IN_CARDS,
         MEDIA_BADGE_ACTIVE_PACK,
-        MEDIA_BADGE_IMPORTED_PACKS
+        MEDIA_BADGE_IMPORTED_PACKS,
+        MOBILE_HERO_RECOMMEND_JSON,
+        GO_SERVICE_ENABLED,
+        GO_SERVICE_SILENT_TOAST
     };
 
     static final Set<String> CROSS_FORM_SAFE_KEYS =
@@ -450,7 +457,9 @@ final class Prefs {
                                     DETAIL_RATING_DOUBAN,
                                     DETAIL_RATING_TMDB,
                                     DETAIL_RATING_MDBLIST,
-                                    DETAIL_RATING_RT)));
+                                    DETAIL_RATING_RT,
+                                    GO_SERVICE_ENABLED,
+                                    GO_SERVICE_SILENT_TOAST)));
 
     private static final Map<String, int[]> MOBILE_INT_RANGES;
     private static final Set<String> ALLOWED_BUTTON_TOKENS =
@@ -817,6 +826,12 @@ final class Prefs {
                         ? text
                         : null;
             }
+            if (MOBILE_HERO_RECOMMEND_JSON.equals(key)) {
+                if (text.isEmpty()) return "";
+                return (text.startsWith("{") && text.endsWith("}") && text.length() <= 4096)
+                        ? text
+                        : null;
+            }
         }
         return null;
     }
@@ -978,8 +993,11 @@ final class Prefs {
         }
         if (LIVE_SOURCES_JSON.equals(key)) {
             if (text.isEmpty()) return "[]";
-            if (text.startsWith("[") && text.endsWith("]") && text.length() <= 65536) return text;
-            return null;
+            return sanitizeLiveSourcesJson(text);
+        }
+        if (LIVE_SOURCE_OVERRIDES_JSON.equals(key)) {
+            if (text.isEmpty()) return "{}";
+            return sanitizeLiveSourceOverridesJson(text);
         }
         if (WATCH_HISTORY.equals(key)) {
             if (text.isEmpty()) return "[]";
@@ -1201,6 +1219,174 @@ final class Prefs {
             while (pos[0] < len && Character.isDigit(s.charAt(pos[0]))) pos[0]++;
         }
         return pos[0] > start;
+    }
+
+    private static boolean isSafeRestorableLiveUrl(String raw) {
+        if (raw == null) return false;
+        String u = raw.trim();
+        if (u.isEmpty() || u.length() > 2048) return false;
+        for (int i = 0; i < u.length(); i++) {
+            if (u.charAt(i) <= 0x20) return false;
+        }
+        String lower = u.toLowerCase(java.util.Locale.ROOT);
+        if (lower.startsWith("http://") || lower.startsWith("https://")) {
+            return sanitizeHttpUrl(u) != null;
+        }
+        String[] allowedCustomSchemes = {
+            "rtp://", "udp://", "rtsp://", "rtmp://", "rtmps://", "mms://", "webview://"
+        };
+        for (String prefix : allowedCustomSchemes) {
+            if (lower.startsWith(prefix)) {
+                String rest = u.substring(prefix.length()).trim();
+                if (rest.isEmpty() || rest.startsWith("/")) return false;
+                String lowerRest = rest.toLowerCase(java.util.Locale.ROOT);
+                return !lowerRest.startsWith("file:")
+                        && !lowerRest.startsWith("content:")
+                        && !lowerRest.startsWith("javascript:")
+                        && !lowerRest.startsWith("data:");
+            }
+        }
+        return false;
+    }
+
+    private static String sanitizeLiveSourcesJson(String rawJson) {
+        if (rawJson == null) return null;
+        String s = rawJson.trim();
+        if (s.isEmpty()) return "[]";
+        if (s.length() > 65536 || !s.startsWith("[") || !s.endsWith("]")) return null;
+        int len = s.length();
+        int[] pos = {1};
+        StringBuilder out = new StringBuilder(len);
+        out.append('[');
+        boolean firstIn = true;
+        boolean firstOut = true;
+        while (true) {
+            skipJsonWs(s, pos);
+            if (pos[0] >= len) return null;
+            char c = s.charAt(pos[0]);
+            if (c == ']') {
+                pos[0]++;
+                skipJsonWs(s, pos);
+                return pos[0] == len ? out.append(']').toString() : null;
+            }
+            if (!firstIn) {
+                if (c != ',') return null;
+                pos[0]++;
+                skipJsonWs(s, pos);
+                if (pos[0] >= len) return null;
+                c = s.charAt(pos[0]);
+            }
+            firstIn = false;
+            if (c != '{') return null;
+            int objStart = pos[0];
+            String extractedUrl = parseLiveJsonObjectAndExtractUrl(s, pos, true);
+            if (extractedUrl == null) return null;
+            int objEnd = pos[0];
+            if (!extractedUrl.isEmpty() && isSafeRestorableLiveUrl(extractedUrl)) {
+                if (!firstOut) out.append(',');
+                out.append(s, objStart, objEnd);
+                firstOut = false;
+            }
+        }
+    }
+
+    private static String sanitizeLiveSourceOverridesJson(String rawJson) {
+        if (rawJson == null) return null;
+        String s = rawJson.trim();
+        if (s.isEmpty()) return "{}";
+        if (s.length() > 65536 || !s.startsWith("{") || !s.endsWith("}")) return null;
+        int len = s.length();
+        int[] pos = {1};
+        StringBuilder out = new StringBuilder(len);
+        out.append('{');
+        boolean firstIn = true;
+        boolean firstOut = true;
+        while (true) {
+            skipJsonWs(s, pos);
+            if (pos[0] >= len) return null;
+            char c = s.charAt(pos[0]);
+            if (c == '}') {
+                pos[0]++;
+                skipJsonWs(s, pos);
+                return pos[0] == len ? out.append('}').toString() : null;
+            }
+            if (!firstIn) {
+                if (c != ',') return null;
+                pos[0]++;
+                skipJsonWs(s, pos);
+                if (pos[0] >= len) return null;
+            }
+            firstIn = false;
+            int keyStart = pos[0];
+            String sourceId = readJsonStringToken(s, pos);
+            if (sourceId == null) return null;
+            int keyEnd = pos[0];
+            skipJsonWs(s, pos);
+            if (pos[0] >= len || s.charAt(pos[0]) != ':') return null;
+            pos[0]++;
+            skipJsonWs(s, pos);
+            if (pos[0] >= len || s.charAt(pos[0]) != '{') return null;
+            int valStart = pos[0];
+            String ovUrl = parseLiveJsonObjectAndExtractUrl(s, pos, false);
+            if (ovUrl == null) return null;
+            int valEnd = pos[0];
+            if (!sourceId.trim().isEmpty() && (ovUrl.isEmpty() || isSafeRestorableLiveUrl(ovUrl))) {
+                if (!firstOut) out.append(',');
+                out.append(s, keyStart, keyEnd).append(':').append(s, valStart, valEnd);
+                firstOut = false;
+            }
+        }
+    }
+
+    /**
+     * Parses a JSON object starting at {@code pos[0]} and returns its {@code "url"} string value
+     * (or {@code ""} when absent/empty when {@code urlRequired == false}). Returns {@code null} on
+     * any JSON syntax or type error.
+     */
+    private static String parseLiveJsonObjectAndExtractUrl(
+            String s, int[] pos, boolean urlRequired) {
+        int len = s.length();
+        if (pos[0] >= len || s.charAt(pos[0]) != '{') return null;
+        pos[0]++;
+        boolean first = true;
+        String foundUrl = "";
+        boolean hasUrlField = false;
+        while (true) {
+            skipJsonWs(s, pos);
+            if (pos[0] >= len) return null;
+            if (s.charAt(pos[0]) == '}') {
+                pos[0]++;
+                if (urlRequired && !hasUrlField) return "";
+                return foundUrl;
+            }
+            if (!first) {
+                if (s.charAt(pos[0]) != ',') return null;
+                pos[0]++;
+                skipJsonWs(s, pos);
+            }
+            first = false;
+            String k = readJsonStringToken(s, pos);
+            if (k == null) return null;
+            skipJsonWs(s, pos);
+            if (pos[0] >= len || s.charAt(pos[0]) != ':') return null;
+            pos[0]++;
+            skipJsonWs(s, pos);
+            if ("url".equals(k)) {
+                hasUrlField = true;
+                if (pos[0] < len && s.charAt(pos[0]) == '"') {
+                    String u = readJsonStringToken(s, pos);
+                    if (u == null) return null;
+                    foundUrl = u.trim();
+                } else if (s.startsWith("null", pos[0])) {
+                    pos[0] += 4;
+                    foundUrl = "";
+                } else {
+                    return null;
+                }
+            } else {
+                if (!skipJsonValue(s, pos)) return null;
+            }
+        }
     }
 
     static String sanitizeHttpUrl(String raw) {

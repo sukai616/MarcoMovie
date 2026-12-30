@@ -14,6 +14,7 @@ import android.graphics.drawable.LayerDrawable;
 import android.text.TextUtils;
 import android.view.*;
 import android.widget.*;
+
 import com.pilipala.marcomovie.hud.PlaybackStateProbe;
 import com.pilipala.marcomovie.hud.PlayerHudPrefs;
 import com.pilipala.marcomovie.hud.SkipCountdownPill;
@@ -440,7 +441,7 @@ final class PlaybackControls {
 
     private long outroPosition(int duration) {
         int tail = getVideoOutro(a, site, video) * 1000;
-        long legacy = tail > 0 && tail < duration ? duration - tail : 0;
+        long legacy = tail > 0 && duration > tail + 5000 ? duration - tail : 0;
         return a.isTvDevice() && !a.isLive() && !a.isCast()
                 ? markers().effective(false, a.player == null ? 0 : a.player.getDuration(), legacy)
                 : legacy;
@@ -2871,9 +2872,7 @@ final class PlaybackControls {
         dlgRef[0] = openMobilePlayerSheet(title, body);
     }
 
-    /**
-     * Unified 3-in-1 Mobile Subtitle Sheet: [内封/外挂轨 | 在线字幕搜索 | AI 双语字幕] + [样式调校] footer.
-     */
+    /** Unified 3-in-1 Mobile Subtitle Sheet: [内封/外挂轨 | 在线字幕搜索 | AI 双语字幕] + [样式调校] footer. */
     void showMobileSubtitleSheet() {
         showMobileSubtitleSheet(0);
     }
@@ -3332,7 +3331,8 @@ final class PlaybackControls {
         if (!AiAssistantService.isConfigured(a)) {
             String hintMsg =
                     AiBetaGate.isUnlocked(a)
-                            ? "尚未配置 AI 模型凭据。请前往「设置 → 媒体库、刮削与 AI」填写 API Key 或登录 OpenRouter 账号后，即可为整集在线字幕实时生成滑动窗口双语译文。"
+                            ? "尚未配置 AI 模型凭据。请前往「设置 → 媒体库、刮削与 AI」填写 API Key 或登录 OpenRouter"
+                                    + " 账号后，即可为整集在线字幕实时生成滑动窗口双语译文。"
                             : "AI 全片双语字幕属于「AI 观影实验室」内测功能。请前往「设置 → 媒体库、刮削与 AI」输入内测口令开启。";
             TextView hint = a.text(hintMsg, 12.5f, 0xFFB8C0CE);
             hint.setLineSpacing(a.dp(4), 1f);
@@ -4360,7 +4360,10 @@ final class PlaybackControls {
         dlgRef[0] = openMobilePlayerSheet("画面与音轨", body, this::showMobileMoreSheet);
     }
 
-    /** Level 2 — Corner HUD switches (one-click master off incl. battery & TV-style progress), position & slim bar. */
+    /**
+     * Level 2 — Corner HUD switches (one-click master off incl. battery & TV-style progress),
+     * position & slim bar.
+     */
     private void showMobileHudDisplaySubSheet() {
         final boolean live = "live".equals(site.key);
         final Dialog[] dlgRef = new Dialog[1];
@@ -5524,7 +5527,6 @@ final class PlaybackControls {
                     }
                     if (crossSearchIndex >= 0 && i == crossSearchIndex) {
                         clearSleepTimerOnLeave();
-                        a.leavePlayback();
                         a.crossSearch(Cms.searchTitle(video));
                         return;
                     }
@@ -7905,7 +7907,7 @@ final class PlaybackControls {
     }
 
     static int resolveEffectiveSkipSeconds(int perVideoSeconds, int globalSeconds) {
-        int per = Prefs.clampSkipSeconds(perVideoSeconds);
+        int per = VideoSkipStore.clampSkipSeconds(perVideoSeconds);
         if (per > 0) return per;
         return Prefs.clampSkipSeconds(globalSeconds);
     }
@@ -8440,6 +8442,9 @@ final class PlaybackControls {
                     int clamped = VideoSkipStore.clampSkipSeconds(sec);
                     mutatedRef[0] = true;
                     setVideoSkip(a, site, video, intro, clamped);
+                    if (!intro && owner != null && clamped > 0) {
+                        owner.outroSkipCancelledForEpisode = false;
+                    }
                     if (a.isTvDevice() && owner != null && !a.isLive() && !a.isCast()) {
                         owner.markers().inheritLegacy(intro);
                     }
@@ -8715,10 +8720,8 @@ final class PlaybackControls {
         long tailNode = outroPosition(duration);
         if (a.prefs.getInt(Prefs.REPEAT_MODE, 0) == 1) {
             int target = introPosition(duration);
-            if (a.isTvDevice()) {
-                if (tailNode > 0 && target >= tailNode) target = 0;
-                recordUserSeek(target);
-            }
+            if (tailNode > 0 && target >= tailNode) target = 0;
+            recordUserSeek(target);
             a.player.seekTo(target);
         } else if (!step(1)) {
             transitioning = true;
@@ -9729,6 +9732,15 @@ final class PlaybackControls {
         if (duration <= 0) timeline.setProgress(0);
         timeline.setKeyProgressIncrement(15000);
         long prePositionedMs = a.player != null ? a.player.getAppliedInitialStartPositionMs() : 0L;
+        if (!skipInitialSeek && prePositionedMs > 0L && duration > 0) {
+            long preTailCap = outroPosition(duration);
+            if (preTailCap > 0
+                    && prePositionedMs >= Math.min((long) duration - 1000L, preTailCap - 5000L)) {
+                prePositionedMs = 0L;
+                recordUserSeek(0);
+                a.player.seekTo(0);
+            }
+        }
         if (skipInitialSeek || prePositionedMs > 0L) {
             a.resumeAt = 0;
             pendingResumeMs = 0;
@@ -9751,7 +9763,12 @@ final class PlaybackControls {
             a.resumeAt = 0;
             if (seek > 0) {
                 if (duration > 0) {
-                    if (seek < duration - 1000) {
+                    long tailCap = outroPosition(duration);
+                    long introCap =
+                            tailCap > 0
+                                    ? Math.min((long) duration - 1000L, tailCap - 5000L)
+                                    : ((long) duration - 1000L);
+                    if (historyResume ? (seek < duration - 1000) : (seek < introCap)) {
                         pendingResumeMs = 0;
                         if (!historyResume
                                 && !a.miniMode
@@ -9889,27 +9906,31 @@ final class PlaybackControls {
         if (a.controlsVisible) {
             syncTimelineView(position, duration);
         }
+        long tailNode = outroPosition(duration);
         if (pendingIntroSkipMs > 0 && duration > 0) {
-            boolean countdown =
-                    skipCountdownPill != null && PlayerHudPrefs.isSkipCountdownEnabled(a);
-            DeferredIntro action =
-                    deferredIntro(pendingIntroSkipMs, duration, actualPosition, countdown);
-            if (action == DeferredIntro.DROP) {
+            if (tailNode > 0 && pendingIntroSkipMs >= tailNode - 5000L) {
                 clearPendingIntro();
-            } else if (action == DeferredIntro.COUNTDOWN
-                    && !skipCountdownPill.isActive()
-                    && canRunSkipCountdown()) {
-                boolean hasModalDialog = activeDialog != null && activeDialog.isShowing();
-                skipCountdownPill.start(
-                        true, pendingIntroSkipMs, !a.controlsVisible, hasModalDialog);
-            } else if (action == DeferredIntro.SEEK && canRunSkipCountdown()) {
-                int target = pendingIntroSkipMs;
-                recordUserSeek(target);
-                a.player.seekTo(target);
-                return;
+            } else {
+                boolean countdown =
+                        skipCountdownPill != null && PlayerHudPrefs.isSkipCountdownEnabled(a);
+                DeferredIntro action =
+                        deferredIntro(pendingIntroSkipMs, duration, actualPosition, countdown);
+                if (action == DeferredIntro.DROP) {
+                    clearPendingIntro();
+                } else if (action == DeferredIntro.COUNTDOWN
+                        && !skipCountdownPill.isActive()
+                        && canRunSkipCountdown()) {
+                    boolean hasModalDialog = activeDialog != null && activeDialog.isShowing();
+                    skipCountdownPill.start(
+                            true, pendingIntroSkipMs, !a.controlsVisible, hasModalDialog);
+                } else if (action == DeferredIntro.SEEK && canRunSkipCountdown()) {
+                    int target = pendingIntroSkipMs;
+                    recordUserSeek(target);
+                    a.player.seekTo(target);
+                    return;
+                }
             }
         }
-        long tailNode = outroPosition(duration);
         markerTail.node(tailNode);
         markerTail.observe(actualPosition);
         if (!transitioning

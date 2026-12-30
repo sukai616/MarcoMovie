@@ -24,6 +24,7 @@ import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
+
 import java.io.File;
 import java.util.ArrayList;
 import java.util.List;
@@ -33,10 +34,10 @@ import java.util.List;
  * navigation bar + Apple-grade interruptible {@link MotionSpring} physics:
  *
  * <ul>
- *   <li>{@code 4 + 1} Material 3 Expressive floating stadium bar ({@code 发现 · 直播 · 片库 · 设置})
- *       with icon-hugging elastic spring pill indicator + detached circular Search FAB that morphs
- *       into a rounded squircle when active; unified full-width 5-tab bar in style 1; vertical
- *       tonal side rail on landscape tablets.
+ *   <li>{@code 4 + 1} Material 3 Expressive floating stadium bar ({@code 发现 · 直播 · 片库 · 设置}) with
+ *       icon-hugging elastic spring pill indicator + detached circular Search FAB that morphs into
+ *       a rounded squircle when active; unified full-width 5-tab bar in style 1; vertical tonal
+ *       side rail on landscape tablets.
  *   <li>Fixed-bounds {@link FrameLayout} dock stage with single-spring strictly non-overlapping
  *       two-phase cross-morph ({@link #computeDockMorphAlphas(float)}) and hysteresis scroll
  *       tracker ({@link DockScrollTracker}) — mathematically guaranteeing zero layout jitter and
@@ -334,9 +335,9 @@ final class MobileRootShell {
      * Pure-JVM large-screen tablet &amp; foldable detector.
      *
      * <p>Returns {@code true} for Android tablets, unfolded book-style foldables, and devices
-     * advertising {@code android.hardware.sensor.hinge_angle} (even while folded on the outer
-     * cover screen), while staying {@code false} for ordinary bar phones in both portrait and
-     * landscape orientations.
+     * advertising {@code android.hardware.sensor.hinge_angle} (even while folded on the outer cover
+     * screen), while staying {@code false} for ordinary bar phones in both portrait and landscape
+     * orientations.
      */
     static boolean isTabletOrFoldableDevice(
             int smallestScreenWidthDp,
@@ -827,10 +828,11 @@ final class MobileRootShell {
         boolean postureTierChanged =
                 !lastAdaptiveLayoutSig.isEmpty() && !lastAdaptiveLayoutSig.equals(nextSig);
         lastAdaptiveLayoutSig = nextSig;
-        if (nextDockPos != activeDockPosition || (postureTierChanged && activeTab != TAB_HOME)) {
+        if (nextDockPos != activeDockPosition || postureTierChanged) {
             if (pendingPostureRebuild) return;
             pendingPostureRebuild = true;
             MobileHomePage.captureHeroStateForRelayout();
+            final boolean walletOverlayWasOpen = MobileWalletCardDeck.isOverlayActive();
             a.ui.post(
                     () -> {
                         pendingPostureRebuild = false;
@@ -840,6 +842,9 @@ final class MobileRootShell {
                                 && a.current != null
                                 && a.current.home) {
                             show(a);
+                            if (walletOverlayWasOpen) {
+                                MobileWalletCardDeck.remountOverlayForShellRebuild(a);
+                            }
                         }
                     });
             return;
@@ -2450,8 +2455,7 @@ final class MobileRootShell {
             miniMedallion.setBackground(
                     new MobileTheme.SculptedActionDrawable(p.isDark, false, p.accent, stroke));
             UiCompat.setElevation(miniMedallion, a.dp(p.isDark ? 1.5f : 2.5f));
-            collapsedSearchIcon =
-                    MobileIcons.create(a, MobileIcons.IC_SEARCH, 18f, p.textPrimary);
+            collapsedSearchIcon = MobileIcons.create(a, MobileIcons.IC_SEARCH, 18f, p.textPrimary);
             collapsedSearchIcon.setStrokeWidthUnits(1.9f);
             miniMedallion.addView(
                     collapsedSearchIcon,
@@ -2518,6 +2522,7 @@ final class MobileRootShell {
 
     /**
      * Unified tactile Dock gesture controller bound to EVERY Dock tab &amp; Search FAB:
+     *
      * <ul>
      *   <li><b>Tap</b>: switches immediately to {@code tabIdx}.
      *   <li><b>Long-press (~360ms) or inward pull (&gt;= 28dp)</b>: blooms a sleek frosted
@@ -3369,8 +3374,7 @@ final class MobileRootShell {
                                     v -> {
                                         if (handleRef[0] != null) handleRef[0].dismiss();
                                         SourcePicker.commitSelectedSiteForCrashGuard(a, s.key);
-                                        activeSite = s;
-                                        switchTab(TAB_HOME);
+                                        switchActiveVodSiteInPlace(s);
                                     });
                             row.addView(chip, clp);
                         } else {
@@ -3573,8 +3577,7 @@ final class MobileRootShell {
                                                         SourcePicker
                                                                 .commitSelectedSiteForCrashGuard(
                                                                         a, s.key);
-                                                        activeSite = s;
-                                                        switchTab(TAB_HOME);
+                                                        switchActiveVodSiteInPlace(s);
                                                     },
                                                     () -> {
                                                         a.prefs
@@ -3790,6 +3793,43 @@ final class MobileRootShell {
             return cachedLibrarySubTab != librarySubTab || cachedLibraryLayoutMode != curLayout;
         }
         return false;
+    }
+
+    /**
+     * Switches the active VOD site while keeping the Dynamic Pill card, "片源片单" badge, and the
+     * user's current Home scroll position completely synchronized in place (never snapping back to
+     * the top of the page).
+     */
+    void syncMountedHomeWithActiveSite() {
+        refreshDynamicPill(false);
+        if (activeSite != null) {
+            FrameLayout homeSlot = slotForTab(TAB_HOME);
+            if (homeSlot != null
+                    && MobileHomePage.switchSiteInPlaceIfAttached(homeSlot, activeSite)) {
+                cachedHomeSiteKey = activeSite.key != null ? activeSite.key : "";
+                return;
+            }
+        }
+        cachedHomeSiteKey = null;
+        primaryPageRendered[0] = false;
+        if (activeTab == TAB_HOME) {
+            switchTab(TAB_HOME, true);
+        }
+    }
+
+    void switchActiveVodSiteInPlace(Cms.Site nextSite) {
+        if (nextSite == null) return;
+        this.activeSite = nextSite;
+        refreshDynamicPill(false);
+        FrameLayout homeSlot = slotForTab(TAB_HOME);
+        if (homeSlot != null && MobileHomePage.switchSiteInPlaceIfAttached(homeSlot, nextSite)) {
+            cachedHomeSiteKey = nextSite.key != null ? nextSite.key : "";
+            if (activeTab != TAB_HOME) {
+                switchTab(TAB_HOME);
+            }
+            return;
+        }
+        switchTab(TAB_HOME);
     }
 
     private FrameLayout slotForTab(int tab) {
@@ -4009,9 +4049,7 @@ final class MobileRootShell {
         }
         if (dynamicPill != null) {
             dynamicPill.syncActiveTab(index);
-            if (MobileDynamicPill.hasPendingPlaybackReturn() || forceRebuild) {
-                dynamicPill.refreshState(MobileDynamicPill.hasPendingPlaybackReturn());
-            }
+            dynamicPill.refreshState(MobileDynamicPill.hasPendingPlaybackReturn());
         }
         if (switched) {
             performTabHaptic(persistentTopBar != null ? persistentTopBar : shellRoot);
@@ -4241,8 +4279,7 @@ final class MobileRootShell {
             View targetBtn = searchBubbleMedallion != null ? searchBubbleMedallion : sb;
             targetBtn.setBackground(
                     new MobileTheme.SculptedActionDrawable(p.isDark, sSel, p.accent, actionStroke));
-            UiCompat.setElevation(
-                    targetBtn, a.dp(sSel ? 4f : (p.isDark ? 1.5f : 2.5f)));
+            UiCompat.setElevation(targetBtn, a.dp(sSel ? 4f : (p.isDark ? 1.5f : 2.5f)));
             if (searchBubbleIcon != null) {
                 searchBubbleIcon.setTint(sSel ? p.accentOnFill : p.textPrimary);
                 searchBubbleIcon.setFilled(sSel);
@@ -4257,8 +4294,7 @@ final class MobileRootShell {
             View targetBtn = collapsedSearchMedallion != null ? collapsedSearchMedallion : csb;
             targetBtn.setBackground(
                     new MobileTheme.SculptedActionDrawable(p.isDark, sSel, p.accent, actionStroke));
-            UiCompat.setElevation(
-                    targetBtn, a.dp(sSel ? 4f : (p.isDark ? 1.5f : 2.5f)));
+            UiCompat.setElevation(targetBtn, a.dp(sSel ? 4f : (p.isDark ? 1.5f : 2.5f)));
             if (collapsedSearchIcon != null) {
                 collapsedSearchIcon.setTint(sSel ? p.accentOnFill : p.textPrimary);
                 collapsedSearchIcon.setFilled(sSel);
@@ -4398,9 +4434,9 @@ final class MobileRootShell {
     }
 
     /**
-     * Refined Liquid Glass active-tab indicator track driven by asymmetric leading/trailing
-     * {@link MotionSpring} physics: embraces the full tab cell (icon + label) with a translucent
-     * vertical sheen and crisp rim highlight instead of an oversized icon-only oval.
+     * Refined Liquid Glass active-tab indicator track driven by asymmetric leading/trailing {@link
+     * MotionSpring} physics: embraces the full tab cell (icon + label) with a translucent vertical
+     * sheen and crisp rim highlight instead of an oversized icon-only oval.
      */
     static final class SpringNavTrackView extends LinearLayout {
         private static final float LEAD_SPRING_FREQ = 25.5f;
@@ -4629,8 +4665,8 @@ final class MobileRootShell {
     }
 
     /**
-     * Universal entry into the active subscription's built-in Config Center site(s) (OK / PG /
-     * FTY / Wex / DrPy / JS / Python / CatPaw / T4). Never hijacks to legacy My Cloud Drive UI.
+     * Universal entry into the active subscription's built-in Config Center site(s) (OK / PG / FTY
+     * / Wex / DrPy / JS / Python / CatPaw / T4). Never hijacks to legacy My Cloud Drive UI.
      */
     static void openSubscriptionConfigCenter(MainActivity a, MobileRootShell shell) {
         if (a == null || a.isFinishing()) return;
@@ -4651,8 +4687,7 @@ final class MobileRootShell {
         String[] labels = new String[cfgSites.size()];
         for (int i = 0; i < cfgSites.size(); i++) {
             Cms.Site cs = cfgSites.get(i);
-            labels[i] =
-                    (cs.name == null || cs.name.trim().isEmpty()) ? cs.key : cs.name.trim();
+            labels[i] = (cs.name == null || cs.name.trim().isEmpty()) ? cs.key : cs.name.trim();
         }
         MobileBottomSheet.showPicker(
                 a,
@@ -4716,9 +4751,7 @@ final class MobileRootShell {
         }
         if (target != null) {
             a.prefs.edit().putString(Prefs.SELECTED_SITE, target.key).apply();
-            if (shell != null
-                    && shell.shellRoot != null
-                    && UiCompat.isAttached(shell.shellRoot)) {
+            if (shell != null && shell.shellRoot != null && UiCompat.isAttached(shell.shellRoot)) {
                 shell.activeSite = target;
                 shell.switchTab(TAB_HOME, true);
             } else {

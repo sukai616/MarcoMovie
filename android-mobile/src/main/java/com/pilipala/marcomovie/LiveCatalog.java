@@ -1,12 +1,13 @@
 package com.pilipala.marcomovie;
 
+import org.json.*;
+
 import java.io.*;
 import java.net.*;
 import java.nio.charset.Charset;
 import java.util.*;
 import java.util.regex.*;
 import java.util.zip.GZIPInputStream;
-import org.json.*;
 
 /** Parses operator-supplied live lists. A parsed stream is not a playback success. */
 public final class LiveCatalog {
@@ -26,8 +27,10 @@ public final class LiveCatalog {
             Pattern.compile("^(?i:magnet|content|file|javascript):.*");
 
     public static final class Source {
-        public String name = "直播", url = "", origin = "";
+        public String name = "直播", url = "", origin = "", sourceId = "", rawUrl = "";
         public int timeoutMs = 15000;
+        public boolean custom = false;
+        public boolean enabled = true;
         public Object inline;
         public Cms.Site plugin;
         public final Map<String, String> headers = new LinkedHashMap<>(),
@@ -43,6 +46,10 @@ public final class LiveCatalog {
             c.name = name;
             c.url = url;
             c.origin = origin;
+            c.sourceId = sourceId;
+            c.rawUrl = rawUrl;
+            c.custom = custom;
+            c.enabled = enabled;
             c.timeoutMs = timeoutMs;
             c.inline = inline;
             c.plugin = plugin;
@@ -110,6 +117,35 @@ public final class LiveCatalog {
         return false;
     }
 
+    /** 应用内置直播源的固定标识前缀，用于保存启停与编辑覆盖。 */
+    static final String APP_BUILTIN_LIVE_PREFIX = "app-builtin:";
+
+    static boolean isAppBuiltinLive(Source src) {
+        return src != null
+                && src.sourceId != null
+                && src.sourceId.startsWith(APP_BUILTIN_LIVE_PREFIX);
+    }
+
+    /** 内置直播源：始终存在、不进入自定义列表，因此无法被移除。 */
+    static List<Source> insertBuiltinLive(List<Source> out) {
+        Set<String> seenUrls = new HashSet<>();
+        for (Source s : out) seenUrls.add(s.url);
+        List<Source> added = new ArrayList<>();
+        for (int i = 0; i < BUILTIN_LIVE_URLS.length; i++) {
+            if (!seenUrls.add(BUILTIN_LIVE_URLS[i])) continue;
+            Source b = new Source();
+            b.name = BUILTIN_LIVE_NAMES[i];
+            b.url = BUILTIN_LIVE_URLS[i];
+            b.rawUrl = b.url;
+            b.origin = b.url;
+            b.sourceId = APP_BUILTIN_LIVE_PREFIX + b.url;
+            b.headers.put("User-Agent", Cms.USER_AGENT);
+            added.add(b);
+        }
+        out.addAll(0, added);
+        return added;
+    }
+
     public static List<Source> sourcesFor(
             String configRaw, String configOrigin, String customUrl, String customName) {
         return sourcesFor(configRaw, configOrigin, "", customUrl, customName);
@@ -125,26 +161,19 @@ public final class LiveCatalog {
         List<LiveQualityPolicy.CustomLiveSource> customs =
                 LiveQualityPolicy.parseCustomSources(customSourcesJson, customUrl, customName);
         for (LiveQualityPolicy.CustomLiveSource item : customs) {
-            if (item.url.isEmpty()) continue;
+            if (!item.enabled || item.url.isEmpty()) continue;
             Source custom = new Source();
             custom.name = item.name.isEmpty() ? "自定义直播源" : item.name;
             custom.url = item.url;
+            custom.rawUrl = item.url;
             custom.origin = item.url;
+            custom.sourceId = "custom:" + item.url;
+            custom.custom = true;
+            custom.enabled = true;
             custom.headers.put("User-Agent", Cms.USER_AGENT);
             out.add(custom);
         }
-        // 内置直播源：始终存在、不进入自定义列表，因此无法被移除
-        java.util.Set<String> seenUrls = new java.util.HashSet<>();
-        for (Source s : out) seenUrls.add(s.url);
-        for (int i = 0; i < BUILTIN_LIVE_URLS.length; i++) {
-            if (!seenUrls.add(BUILTIN_LIVE_URLS[i])) continue;
-            Source b = new Source();
-            b.name = BUILTIN_LIVE_NAMES[i];
-            b.url = BUILTIN_LIVE_URLS[i];
-            b.origin = b.url;
-            b.headers.put("User-Agent", Cms.USER_AGENT);
-            out.add(i, b);
-        }
+        insertBuiltinLive(out);
         if (configRaw != null && !configRaw.isEmpty()) {
             try {
                 out.addAll(sources(configRaw, configOrigin));
@@ -223,6 +252,14 @@ public final class LiveCatalog {
                 }
             } else continue;
             if (!s.headers.containsKey("User-Agent")) s.headers.put("User-Agent", Cms.USER_AGENT);
+            s.rawUrl = s.url == null ? "" : s.url;
+            s.sourceId =
+                    LiveQualityPolicy.builtinLiveSourceId(
+                            s.origin,
+                            s.rawUrl,
+                            s.plugin != null ? s.plugin.key : "",
+                            s.name,
+                            out.size());
             if (s.inline != null && s.plugin == null)
                 s.inline = separateDirectories(s.inline, s, out, 0);
             if (s.inline != null || !s.url.isEmpty() || s.plugin != null) out.add(s);
