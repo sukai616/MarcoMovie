@@ -466,8 +466,11 @@ final class PlaybackController {
         boolean merge = CrossSourceHistoryMerger.isEnabled(a);
         if (!merge) {
             String key = s.key + "\n" + v.id;
+            WatchHistory.Entry probe = new WatchHistory.Entry();
+            probe.title = v.title == null ? "" : v.title;
             for (WatchHistory.Entry e : a.watchHistory()) {
-                if (e == null || !key.equals(e.key())) continue;
+                if (e == null || !key.equals(e.key()) || !WatchHistory.areEntriesSameWork(e, probe))
+                    continue;
                 int pos = HistoryResumeMatcher.resolveResumePositionMs(line, ep, epIdx, e);
                 if (pos > 0) {
                     return new CrossSourceHistoryMerger.EpisodeResumeMatch(
@@ -2695,12 +2698,13 @@ final class PlaybackController {
                                 ? -1
                                 : (savedMatch != null ? savedMatch.resumePositionMs : 0));
         int manualIntroSec = PlaybackControls.getVideoIntro(a, s, v);
+        boolean blockCommIntro = PlaybackControls.isCommunityIntroBlocked(a, s, v);
         boolean introDbEnabled = a.mobilePrefs().getBoolean(Prefs.THEINTRODB_AUTO_SKIP, true);
         TmdbService.IntroTimestamps prefetchedTs =
                 (introDbEnabled && preloaded != null) ? preloaded.prefetchedIntroDb : null;
         final int seamlessStartMs =
                 IntroSkipEvaluator.computeSeamlessNextStartMs(
-                        explicitOrSaved, manualIntroSec, prefetchedTs);
+                        explicitOrSaved, manualIntroSec, blockCommIntro ? null : prefetchedTs);
         final boolean autoPreSkippedIntro = explicitOrSaved == 0 && seamlessStartMs > 0;
         a.resumeAt = 0;
 

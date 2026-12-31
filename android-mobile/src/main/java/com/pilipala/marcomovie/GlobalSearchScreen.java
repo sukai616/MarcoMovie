@@ -596,7 +596,9 @@ public final class GlobalSearchScreen implements AutoCloseable {
         TvSearchContext.revokeAll();
         cache = null;
         activity.ui.removeCallbacks(activity.learnPendingTitles);
-        activity.pendingTitles.clear();
+        synchronized (activity.pendingTitles) {
+            activity.pendingTitles.clear();
+        }
         if (activity.searchScreen != null) activity.searchScreen.discardContext();
     }
 
